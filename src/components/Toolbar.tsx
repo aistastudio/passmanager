@@ -1,0 +1,132 @@
+import type { RefObject } from "react";
+import { Cloud, FolderPlus, KeyRound, Lock, Moon, Plus, Search, Sun, Timer, X } from "lucide-react";
+
+import { Button } from "./ui/Button";
+import type { Theme } from "../hooks/useTheme";
+
+interface ToolbarProps {
+  query: string;
+  onQueryChange: (value: string) => void;
+  searchRef: RefObject<HTMLInputElement | null>;
+  searching: boolean;
+  onAddVaults: () => void;
+  onCreateVault: () => void;
+  onOpenTotp: () => void;
+  onOpenCloud: () => void;
+  onLockAll: () => void;
+  canLockAll: boolean;
+  theme: Theme;
+  onCycleTheme: () => void;
+}
+
+const themeLabel: Record<Theme, string> = {
+  system: "Тема: как в системе",
+  light: "Тема: светлая",
+  dark: "Тема: тёмная",
+};
+
+export function Toolbar({
+  query,
+  onQueryChange,
+  searchRef,
+  searching,
+  onAddVaults,
+  onCreateVault,
+  onOpenTotp,
+  onOpenCloud,
+  onLockAll,
+  canLockAll,
+  theme,
+  onCycleTheme,
+}: ToolbarProps) {
+  return (
+    <header
+      // "deep": перетаскивание работает в любой точке панели, кроме кнопок и поля поиска.
+      data-tauri-drag-region="deep"
+      className="flex h-12 shrink-0 items-center gap-3 border-b border-border bg-sidebar pr-3 pl-[var(--titlebar-inset)] select-none"
+    >
+      <div className="flex items-center gap-2">
+        <span className="flex h-6 w-6 items-center justify-center rounded-md bg-primary text-primary-foreground">
+          <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
+        </span>
+        <span className="hidden text-sm font-semibold tracking-tight sm:inline">Passmanager</span>
+      </div>
+
+      <div className="relative mx-auto w-full max-w-md">
+        <Search
+          className="pointer-events-none absolute top-1/2 left-2.5 h-4 w-4 -translate-y-1/2 text-muted-foreground"
+          aria-hidden="true"
+        />
+        <input
+          ref={searchRef}
+          type="search"
+          value={query}
+          onChange={(event) => onQueryChange(event.target.value)}
+          placeholder="Поиск по всем открытым базам"
+          aria-label="Поиск по всем открытым базам"
+          spellCheck={false}
+          className="h-8 w-full rounded-md border border-input bg-background pr-8 pl-8 text-sm text-foreground placeholder:text-muted-foreground transition-colors duration-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-sidebar [&::-webkit-search-cancel-button]:hidden"
+        />
+        {query ? (
+          <button
+            type="button"
+            onClick={() => onQueryChange("")}
+            aria-label="Очистить поиск"
+            className="absolute top-1/2 right-1.5 -translate-y-1/2 rounded-sm p-1 text-muted-foreground transition-colors duration-100 hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <X className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+        ) : (
+          <kbd className="pointer-events-none absolute top-1/2 right-2 hidden -translate-y-1/2 rounded-sm border border-border px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground md:inline-block">
+            ⌘F
+          </kbd>
+        )}
+        <span className="sr-only" aria-live="polite">
+          {searching ? "Идёт поиск" : ""}
+        </span>
+      </div>
+
+      <div className="flex items-center gap-1">
+        <Button variant="ghost" size="sm" onClick={onCreateVault} title="Создать новую пустую базу">
+          <Plus className="h-4 w-4" aria-hidden="true" />
+          <span className="hidden xl:inline">Создать базу</span>
+        </Button>
+        <Button variant="ghost" size="sm" onClick={onAddVaults} title="Добавить существующий файл .kdbx">
+          <FolderPlus className="h-4 w-4" aria-hidden="true" />
+          <span className="hidden lg:inline">Добавить базу</span>
+        </Button>
+        <Button variant="ghost" size="sm" onClick={onOpenTotp} title="Генератор одноразового кода">
+          <Timer className="h-4 w-4" aria-hidden="true" />
+          <span className="hidden lg:inline">TOTP</span>
+        </Button>
+        <Button variant="ghost" size="sm" onClick={onOpenCloud} title="Облачная синхронизация">
+          <Cloud className="h-4 w-4" aria-hidden="true" />
+          <span className="hidden xl:inline">Облако</span>
+        </Button>
+        <Button
+          variant="ghost"
+          size="icon"
+          onClick={onLockAll}
+          disabled={!canLockAll}
+          title="Заблокировать все базы (⇧⌘L)"
+          aria-label="Заблокировать все базы"
+        >
+          <Lock className="h-4 w-4" aria-hidden="true" />
+        </Button>
+        <Button
+          variant="ghost"
+          size="icon"
+          onClick={onCycleTheme}
+          title={themeLabel[theme]}
+          aria-label={themeLabel[theme]}
+        >
+          {theme === "dark" ? (
+            <Moon className="h-4 w-4" aria-hidden="true" />
+          ) : (
+            <Sun className="h-4 w-4" aria-hidden="true" />
+          )}
+        </Button>
+      </div>
+    </header>
+  );
+}

@@ -1,0 +1,570 @@
+import { Fragment, useEffect, useRef, useState, type ChangeEvent, type FormEvent, type ReactNode } from "react";
+import { Eye, EyeOff, Plus, RefreshCw, Trash2 } from "lucide-react";
+
+import { api } from "../lib/api";
+import { cn } from "../lib/cn";
+import { errorMessage } from "../lib/errors";
+import {
+  ENTRY_KINDS,
+  TYPED_FIELDS,
+  fieldsForKind,
+  isEntryKind,
+  isTypedFieldKey,
+  normalizeTypedValue,
+  validateTypedValue,
+  type EntryKind,
+  type TypedField,
+} from "../lib/entryTypes";
+import {
+  SEED_PHRASE_KEY,
+  type CustomFieldInput,
+  type EntryDetail,
+  type EntryInput,
+  type GroupDto,
+  type PasswordOptions,
+} from "../lib/types";
+import { Button } from "./ui/Button";
+import { Dialog } from "./ui/Dialog";
+import { Field, Input, Textarea } from "./ui/Input";
+
+export type EditorState =
+  | { mode: "create"; vaultId: string; groupId: string }
+  | { mode: "edit"; vaultId: string; entry: EntryDetail };
+
+interface EntryEditorProps {
+  state: EditorState | null;
+  groups: GroupDto | null;
+  onClose: () => void;
+  /** Возвращает текст ошибки или null при успехе. */
+  onSubmit: (input: EntryInput, groupId: string) => Promise<string | null>;
+}
+
+const DEFAULT_GENERATOR: PasswordOptions = {
+  length: 20,
+  uppercase: true,
+  lowercase: true,
+  digits: true,
+  symbols: true,
+  excludeAmbiguous: true,
+};
+
+const BASE32 = /^[A-Za-z2-7\s-]+$/;
+
+interface GroupOption {
+  id: string;
+  label: string;
+}
+
+function flatten(group: GroupDto, depth = 0, out: GroupOption[] = []): GroupOption[] {
+  out.push({ id: group.id, label: depth === 0 ? "Корень базы" : `${"\u00A0\u00A0".repeat(depth)}${group.name}` });
+  for (const child of group.children) flatten(child, depth + 1, out);
+  return out;
+}
+
+export function EntryEditor({ state, groups, onClose, onSubmit }: EntryEditorProps) {
+  const [title, setTitle] = useState("");
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
+  const [url, setUrl] = useState("");
+  const [notes, setNotes] = useState("");
+  const [totp, setTotp] = useState("");
+  const [tagsText, setTagsText] = useState("");
+  const [kind, setKind] = useState<EntryKind>("login");
+  const [typedValues, setTypedValues] = useState<Record<string, string>>({});
+  const [customFields, setCustomFields] = useState<CustomFieldInput[]>([]);
+  const [groupId, setGroupId] = useState("");
+  const [revealed, setRevealed] = useState(false);
+  const [generatorOpen, setGeneratorOpen] = useState(false);
+  const [generator, setGenerator] = useState<PasswordOptions>(DEFAULT_GENERATOR);
+  const [errors, setErrors] = useState<Record<string, string>>({});
+  const [busy, setBusy] = useState(false);
+  const titleRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!state) return;
+    setErrors({});
+    setRevealed(false);
+    setGeneratorOpen(false);
+    setGenerator(DEFAULT_GENERATOR);
+
+    if (state.mode === "edit") {
+      const { entry } = state;
+      setTitle(entry.title);
+      setUsername(entry.username);
+      setPassword(entry.password);
+      setUrl(entry.url);
+      setNotes(entry.notes);
+      setTotp(entry.totp ?? "");
+      setTagsText(entry.tags.join(", "));
+
+      const typed: Record<string, string> = {};
+      const generic: CustomFieldInput[] = [];
+      for (const field of entry.customFields) {
+        if (isTypedFieldKey(field.key)) typed[field.key] = field.value;
+        else generic.push({ key: field.key, value: field.value, protected: field.protected });
+      }
+      setTypedValues(typed);
+      setCustomFields(generic);
+      setKind(isEntryKind(entry.kind) ? entry.kind : "login");
+      setGroupId(entry.groupId);
+    } else {
+      setTitle("");
+      setUsername("");
+      setPassword("");
+      setUrl("");
+      setNotes("");
+      setTotp("");
+      setTagsText("");
+      setTypedValues({});
+      setCustomFields([]);
+      setKind("login");
+      setGroupId(state.groupId);
+    }
+  }, [state]);
+
+  if (!state) return null;
+
+  const options = groups ? flatten(groups) : [];
+  const isEdit = state.mode === "edit";
+  const typedFieldsForKind = fieldsForKind(kind);
+  const seedWords = (typedValues[SEED_PHRASE_KEY] ?? "").split(/\s+/).filter(Boolean).length;
+
+  const setTypedValue = (key: string, value: string) => {
+    setTypedValues((current) => ({ ...current, [key]: value }));
+  };
+
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
+    if (busy) return;
+
+    const nextErrors: Record<string, string> = {};
+    if (!title.trim()) nextErrors.title = "Укажите название записи";
+
+    const trimmedTotp = totp.trim();
+    if (trimmedTotp && !trimmedTotp.toLowerCase().startsWith("otpauth://") && !BASE32.test(trimmedTotp)) {
+      nextErrors.totp = "Введите otpauth://-ссылку или секрет в формате Base32 (A–Z, 2–7)";
+    }
+
+    // Проверяем поля выбранного типа; поля остальных типов сохраняем как есть.
+    const currentKeys = new Set(typedFieldsForKind.map((field) => field.key));
+    const typedFields: CustomFieldInput[] = [];
+    for (const field of TYPED_FIELDS) {
+      const value = normalizeTypedValue(field, typedValues[field.key] ?? "");
+      if (!value) continue;
+      if (currentKeys.has(field.key)) {
+        const problem = validateTypedValue(field, value);
+        if (problem) nextErrors[field.key] = problem;
+      }
+      typedFields.push({ key: field.key, value, protected: Boolean(field.protected) });
+    }
+
+    if (Object.keys(nextErrors).length > 0) {
+      setErrors(nextErrors);
+      if (nextErrors.title) titleRef.current?.focus();
+      return;
+    }
+
+    setBusy(true);
+    setErrors({});
+    const message = await onSubmit(
+      {
+        title: title.trim(),
+        username,
+        password,
+        url,
+        notes,
+        totp: trimmedTotp || null,
+        kind,
+        tags: tagsText
+          .split(",")
+          .map((tag) => tag.trim())
+          .filter(Boolean),
+        customFields: [...customFields, ...typedFields],
+      },
+      groupId,
+    );
+    setBusy(false);
+    if (message) setErrors({ form: message });
+  };
+
+  const generatePassword = async () => {
+    try {
+      setPassword(await api.generatePassword(generator));
+      setRevealed(true);
+    } catch (cause) {
+      setErrors({ form: errorMessage(cause) });
+    }
+  };
+
+  const generateSecret = async () => {
+    try {
+      setTypedValue(SEED_PHRASE_KEY, await api.generateTotpSecret());
+      setErrors((current) => {
+        const next = { ...current };
+        delete next[SEED_PHRASE_KEY];
+        return next;
+      });
+    } catch (cause) {
+      setErrors({ form: errorMessage(cause) });
+    }
+  };
+
+  const updateField = (index: number, patch: Partial<CustomFieldInput>) => {
+    setCustomFields((current) => current.map((field, i) => (i === index ? { ...field, ...patch } : field)));
+  };
+
+  const seedHint = (
+    <span className="flex flex-wrap items-center gap-x-2">
+      <span>
+        {seedWords > 0 ? `Слов: ${seedWords}.` : "Слова через пробел."} Поле всегда защищено и не участвует в поиске.
+      </span>
+      <button
+        type="button"
+        onClick={() => void generateSecret()}
+        className="text-primary underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      >
+        {seedWords > 0 ? "Заменить на новый секрет" : "Сгенерировать секрет"}
+      </button>
+    </span>
+  );
+
+  return (
+    <Dialog
+      open
+      onClose={onClose}
+      size="lg"
+      title={isEdit ? "Изменить запись" : "Новая запись"}
+      description="Изменения попадут в базу сразу, но на диск их нужно сохранить отдельно (⌘S)."
+      footer={
+        <>
+          <Button variant="ghost" onClick={onClose} disabled={busy}>
+            Отмена
+          </Button>
+          <Button type="submit" form="entry-form" variant="primary" disabled={busy} aria-busy={busy}>
+            {busy ? "Сохраняем…" : isEdit ? "Сохранить" : "Создать"}
+          </Button>
+        </>
+      }
+    >
+      <form id="entry-form" onSubmit={(event) => void submit(event)} className="space-y-4" noValidate>
+        {errors.form ? (
+          <p role="alert" className="rounded-md bg-destructive/10 px-3 py-2 text-xs text-destructive">
+            {errors.form}
+          </p>
+        ) : null}
+
+        <Field label="Название" htmlFor="entry-title" error={errors.title}>
+          <Input
+            id="entry-title"
+            ref={titleRef}
+            value={title}
+            onChange={(event) => setTitle(event.target.value)}
+            data-autofocus
+            spellCheck={false}
+            aria-invalid={errors.title ? "true" : undefined}
+            aria-describedby={errors.title ? "entry-title-error" : undefined}
+            placeholder="Например: GitHub"
+          />
+        </Field>
+
+        <fieldset>
+          <legend className="mb-1.5 block text-xs font-medium text-muted-foreground">Тип записи</legend>
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
+            {ENTRY_KINDS.map((definition) => (
+              <label
+                key={definition.id}
+                className={cn(
+                  "cursor-pointer rounded-md border px-2.5 py-2 transition-colors duration-100",
+                  "focus-within:ring-2 focus-within:ring-ring focus-within:ring-offset-2 focus-within:ring-offset-background",
+                  kind === definition.id ? "border-primary bg-primary/5" : "border-border hover:bg-accent/60",
+                )}
+              >
+                <input
+                  type="radio"
+                  name="entry-kind"
+                  value={definition.id}
+                  checked={kind === definition.id}
+                  onChange={() => setKind(definition.id)}
+                  className="sr-only"
+                />
+                <span className="block text-sm font-medium">{definition.label}</span>
+                <span className="mt-0.5 block text-[11px] leading-snug text-muted-foreground">
+                  {definition.description}
+                </span>
+              </label>
+            ))}
+          </div>
+        </fieldset>
+
+        {kind === "login" ? (
+          <>
+            <div className="grid gap-4 sm:grid-cols-2">
+              <Field label="Логин" htmlFor="entry-username">
+                <Input
+                  id="entry-username"
+                  value={username}
+                  onChange={(event) => setUsername(event.target.value)}
+                  autoComplete="off"
+                  spellCheck={false}
+                  placeholder="octocat"
+                />
+              </Field>
+              <Field label="Сайт" htmlFor="entry-url">
+                <Input
+                  id="entry-url"
+                  type="url"
+                  inputMode="url"
+                  value={url}
+                  onChange={(event) => setUrl(event.target.value)}
+                  autoComplete="off"
+                  spellCheck={false}
+                  placeholder="https://github.com"
+                />
+              </Field>
+            </div>
+
+            <Field
+              label="Пароль"
+              htmlFor="entry-password"
+              hint={
+                <button
+                  type="button"
+                  onClick={() => setGeneratorOpen((current) => !current)}
+                  className="text-primary underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  {generatorOpen ? "Скрыть генератор" : "Сгенерировать пароль"}
+                </button>
+              }
+            >
+              <div className="relative">
+                <Input
+                  id="entry-password"
+                  type={revealed ? "text" : "password"}
+                  value={password}
+                  onChange={(event) => setPassword(event.target.value)}
+                  autoComplete="new-password"
+                  spellCheck={false}
+                  className="pr-10 font-mono"
+                />
+                <button
+                  type="button"
+                  onClick={() => setRevealed((current) => !current)}
+                  aria-label={revealed ? "Скрыть пароль" : "Показать пароль"}
+                  className="absolute top-1/2 right-1.5 -translate-y-1/2 rounded-sm p-1.5 text-muted-foreground transition-colors duration-100 hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  {revealed ? <EyeOff className="h-4 w-4" aria-hidden="true" /> : <Eye className="h-4 w-4" aria-hidden="true" />}
+                </button>
+              </div>
+            </Field>
+
+            {generatorOpen ? (
+              <div className="space-y-3 rounded-md border border-border bg-muted/40 p-3">
+                <div className="flex items-center justify-between gap-3">
+                  <label htmlFor="generator-length" className="text-xs font-medium">
+                    Длина: <span className="font-mono tabular-nums">{generator.length}</span>
+                  </label>
+                  <input
+                    id="generator-length"
+                    type="range"
+                    min={8}
+                    max={64}
+                    value={generator.length}
+                    onChange={(event) => setGenerator({ ...generator, length: Number(event.target.value) })}
+                    className="h-2 w-48 accent-primary"
+                  />
+                </div>
+                <fieldset className="flex flex-wrap gap-x-4 gap-y-2">
+                  <legend className="sr-only">Наборы символов</legend>
+                  {(
+                    [
+                      ["uppercase", "A–Z"],
+                      ["lowercase", "a–z"],
+                      ["digits", "0–9"],
+                      ["symbols", "Символы"],
+                      ["excludeAmbiguous", "Без похожих"],
+                    ] as const
+                  ).map(([key, label]) => (
+                    <label key={key} className="flex items-center gap-1.5 text-xs">
+                      <input
+                        type="checkbox"
+                        checked={generator[key]}
+                        onChange={(event) => setGenerator({ ...generator, [key]: event.target.checked })}
+                        className="h-4 w-4 rounded-sm accent-primary"
+                      />
+                      {label}
+                    </label>
+                  ))}
+                </fieldset>
+                <Button variant="secondary" size="sm" onClick={() => void generatePassword()}>
+                  <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                  Сгенерировать
+                </Button>
+              </div>
+            ) : null}
+
+            <Field
+              label="TOTP"
+              htmlFor="entry-totp"
+              error={errors.totp}
+              hint="otpauth://-ссылка или секрет Base32. Код появится в карточке записи."
+            >
+              <Input
+                id="entry-totp"
+                value={totp}
+                onChange={(event) => setTotp(event.target.value)}
+                spellCheck={false}
+                className="font-mono"
+                aria-invalid={errors.totp ? "true" : undefined}
+                aria-describedby={errors.totp ? "entry-totp-error" : undefined}
+                placeholder="JBSWY3DPEHPK3PXP"
+              />
+            </Field>
+          </>
+        ) : null}
+
+        {typedFieldsForKind.length > 0 ? (
+          <div className="grid gap-4 sm:grid-cols-2">
+            {typedFieldsForKind.map((field) => (
+              <TypedFieldInput
+                key={field.key}
+                field={field}
+                value={typedValues[field.key] ?? ""}
+                error={errors[field.key]}
+                hint={field.key === SEED_PHRASE_KEY ? seedHint : undefined}
+                onChange={(value) => setTypedValue(field.key, value)}
+                className={field.wide ? "sm:col-span-2" : undefined}
+              />
+            ))}
+          </div>
+        ) : null}
+
+        <Field label="Заметки" htmlFor="entry-notes">
+          <Textarea id="entry-notes" value={notes} onChange={(event) => setNotes(event.target.value)} rows={4} />
+        </Field>
+
+        <div className="grid gap-4 sm:grid-cols-2">
+          <Field label="Теги" htmlFor="entry-tags" hint="Через запятую">
+            <Input
+              id="entry-tags"
+              value={tagsText}
+              onChange={(event) => setTagsText(event.target.value)}
+              spellCheck={false}
+              placeholder="dev, work"
+            />
+          </Field>
+          <Field label="Группа" htmlFor="entry-group">
+            <select
+              id="entry-group"
+              value={groupId}
+              onChange={(event) => setGroupId(event.target.value)}
+              className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm text-foreground transition-colors duration-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
+            >
+              {options.map((option) => (
+                <option key={option.id} value={option.id}>
+                  {option.label}
+                </option>
+              ))}
+            </select>
+          </Field>
+        </div>
+
+        <fieldset className="space-y-2">
+          <legend className="text-xs font-medium text-muted-foreground">Дополнительные поля</legend>
+          {customFields.length > 0 ? (
+            // Сетка с фиксированными колонками: название, значение, признак скрытого поля.
+            <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,1.5fr)_auto_auto] items-center gap-x-2 gap-y-2">
+              <span className="text-xs text-muted-foreground">Название</span>
+              <span className="text-xs text-muted-foreground">Значение</span>
+              <span className="text-xs text-muted-foreground">Скрытое</span>
+              <span aria-hidden="true" />
+              {customFields.map((field, index) => (
+                <Fragment key={index}>
+                  <Input
+                    value={field.key}
+                    onChange={(event) => updateField(index, { key: event.target.value })}
+                    aria-label={`Название поля ${index + 1}`}
+                    placeholder="Например: Счёт"
+                    spellCheck={false}
+                  />
+                  <Input
+                    value={field.value}
+                    onChange={(event) => updateField(index, { value: event.target.value })}
+                    type={field.protected ? "password" : "text"}
+                    aria-label={`Значение поля ${index + 1}`}
+                    placeholder="Значение"
+                    spellCheck={false}
+                  />
+                  <label className="flex items-center justify-center px-1">
+                    <input
+                      type="checkbox"
+                      checked={field.protected}
+                      onChange={(event) => updateField(index, { protected: event.target.checked })}
+                      aria-label={`Скрытое поле ${index + 1}`}
+                      className="h-4 w-4 rounded-sm accent-primary"
+                    />
+                  </label>
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    onClick={() => setCustomFields((current) => current.filter((_, i) => i !== index))}
+                    aria-label={`Удалить поле ${index + 1}`}
+                  >
+                    <Trash2 className="h-4 w-4 text-destructive" aria-hidden="true" />
+                  </Button>
+                </Fragment>
+              ))}
+            </div>
+          ) : null}
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => setCustomFields((current) => [...current, { key: "", value: "", protected: false }])}
+          >
+            <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+            Добавить поле
+          </Button>
+        </fieldset>
+      </form>
+    </Dialog>
+  );
+}
+
+interface TypedFieldInputProps {
+  field: TypedField;
+  value: string;
+  error?: string;
+  hint?: ReactNode;
+  onChange: (value: string) => void;
+  className?: string;
+}
+
+/** Поле типизированной записи: обычное, числовое или многострочное. */
+function TypedFieldInput({ field, value, error, hint, onChange, className }: TypedFieldInputProps) {
+  const id = `entry-typed-${field.key.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
+  const numeric = field.format === "cardNumber" || field.format === "cvv" || field.format === "pin";
+
+  const shared = {
+    id,
+    value,
+    onChange: (event: ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => onChange(event.target.value),
+    spellCheck: false,
+    autoComplete: "off",
+    placeholder: field.placeholder,
+    "aria-invalid": error ? ("true" as const) : undefined,
+    "aria-describedby": error ? `${id}-error` : undefined,
+  };
+
+  return (
+    <Field label={field.label} htmlFor={id} error={error} hint={hint} className={className}>
+      {field.multiline ? (
+        <Textarea {...shared} rows={3} className="font-mono" />
+      ) : (
+        <Input
+          {...shared}
+          inputMode={numeric ? "numeric" : undefined}
+          className={cn(field.format && field.format !== "text" && "font-mono")}
+        />
+      )}
+    </Field>
+  );
+}

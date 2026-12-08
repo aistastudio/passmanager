@@ -1,0 +1,693 @@
+/**
+ * Мок-бэкенд для разработки интерфейса в браузере (vite dev без Tauri).
+ * Данные хранятся в памяти и повторяют поведение настоящих команд.
+ */
+import type { Api } from "./api";
+import type {
+  CustomField,
+  EntryDetail,
+  EntryInput,
+  EntrySummary,
+  GroupDto,
+  HistoryItem,
+  PasswordOptions,
+  SearchHit,
+  TotpCode,
+  VaultInfo,
+  VaultSnapshot,
+} from "./types";
+
+interface MockGroup {
+  id: string;
+  name: string;
+  parentId: string | null;
+  isRecycleBin: boolean;
+}
+
+interface MockEntry {
+  id: string;
+  groupId: string;
+  title: string;
+  username: string;
+  password: string;
+  url: string;
+  notes: string;
+  totp: string | null;
+  tags: string[];
+  custom: CustomField[];
+  attachments: { name: string; size: number; data: string }[];
+  created: number;
+  modified: number;
+  history: HistoryItem[];
+  kind?: string | null;
+}
+
+interface MockVault {
+  info: VaultInfo;
+  groups: MockGroup[];
+  entries: MockEntry[];
+}
+
+const NOW = Math.floor(Date.now() / 1000);
+const DAY = 86_400;
+
+function uid(prefix: string): string {
+  return `${prefix}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function fail(code: string, message: string): never {
+  throw { code, message };
+}
+
+function makeVault(
+  id: string,
+  name: string,
+  format: string,
+  unlocked: boolean,
+  groups: MockGroup[],
+  entries: MockEntry[],
+): MockVault {
+  return {
+    info: {
+      id,
+      path: `/Users/demo/Documents/${name}.kdbx`,
+      name,
+      locked: !unlocked,
+      dirty: false,
+      format,
+      canSave: true,
+      needsUpgrade: false,
+      missing: false,
+      entryCount: unlocked ? entries.length : null,
+      groupCount: unlocked ? groups.length : null,
+    },
+    groups,
+    entries,
+  };
+}
+
+function initialVaults(): MockVault[] {
+  const personal = makeVault(
+    "vault-personal",
+    "Личное",
+    "KDBX4.1",
+    true,
+    [
+      { id: "g-root", name: "Root", parentId: null, isRecycleBin: false },
+      { id: "g-social", name: "Соцсети", parentId: "g-root", isRecycleBin: false },
+      { id: "g-finance", name: "Финансы", parentId: "g-root", isRecycleBin: false },
+      { id: "g-bin", name: "Recycle Bin", parentId: "g-root", isRecycleBin: true },
+    ],
+    [
+      {
+        id: "e-github",
+        groupId: "g-social",
+        title: "GitHub",
+        username: "octocat",
+        password: "hunter2",
+        url: "https://github.com",
+        notes: "Основной аккаунт.\nВосстановление через резервные коды во вложении.",
+        totp: "otpauth://totp/GitHub:octocat?secret=JBSWY3DPEHPK3PXP&digits=6&period=30",
+        tags: ["dev", "important"],
+        custom: [
+          { key: "Region", value: "eu-west", protected: false },
+          { key: "PIN", value: "1234", protected: true },
+        ],
+        attachments: [{ name: "recovery-codes.txt", size: 312, data: "demo" }],
+        created: NOW - 400 * DAY,
+        modified: NOW - 3 * DAY,
+        history: [
+          { index: 0, modified: NOW - 30 * DAY, title: "GitHub" },
+          { index: 1, modified: NOW - 120 * DAY, title: "GitHub" },
+        ],
+      },
+      {
+        id: "e-telegram",
+        groupId: "g-social",
+        title: "Telegram",
+        username: "@egor",
+        password: "tg-pass-01",
+        url: "https://telegram.org",
+        notes: "",
+        totp: "otpauth://totp/Telegram?secret=JBSWY3DPEHPK3PXP&digits=6&period=30",
+        tags: [],
+        custom: [],
+        attachments: [],
+        created: NOW - 300 * DAY,
+        modified: NOW - 20 * DAY,
+        history: [],
+      },
+      {
+        id: "e-bank",
+        groupId: "g-finance",
+        title: "Т-Банк",
+        username: "client",
+        password: "money-please",
+        url: "https://tbank.ru",
+        notes: "Горячая линия: 8 800 555-55-50",
+        totp: "otpauth://totp/Bank?secret=JBSWY3DPEHPK3PXP&digits=6&period=30",
+        tags: ["finance"],
+        custom: [{ key: "Счёт", value: "40817 •••• 1234", protected: false }],
+        attachments: [],
+        created: NOW - 500 * DAY,
+        modified: NOW - 10 * DAY,
+        history: [{ index: 0, modified: NOW - 60 * DAY, title: "Т-Банк" }],
+      },
+      {
+        id: "e-gosuslugi",
+        groupId: "g-finance",
+        title: "Госуслуги",
+        username: "snils",
+        password: "expired-pass",
+        url: "https://gosuslugi.ru",
+        notes: "Пароль просрочен — сменить при следующем входе.",
+        totp: null,
+        tags: [],
+        custom: [],
+        attachments: [],
+        created: NOW - 600 * DAY,
+        modified: NOW - 200 * DAY,
+        history: [],
+      },
+      {
+        id: "e-mail",
+        groupId: "g-root",
+        title: "Почта",
+        username: "egor@example.com",
+        password: "mail-pass-99",
+        url: "https://mail.example.com",
+        notes: "",
+        totp: null,
+        tags: ["mail"],
+        custom: [],
+        attachments: [],
+        created: NOW - 700 * DAY,
+        modified: NOW - 5 * DAY,
+        history: [],
+      },
+      {
+        id: "e-draft",
+        groupId: "g-bin",
+        title: "Черновик",
+        username: "",
+        password: "draft",
+        url: "",
+        notes: "Удалённая запись.",
+        totp: null,
+        tags: [],
+        custom: [],
+        attachments: [],
+        created: NOW - 100 * DAY,
+        modified: NOW - 40 * DAY,
+        history: [],
+      },
+    ],
+  );
+
+  const work = makeVault(
+    "vault-work",
+    "Работа",
+    "KDBX4.1",
+    false,
+    [
+      { id: "w-root", name: "Root", parentId: null, isRecycleBin: false },
+      { id: "w-servers", name: "Серверы", parentId: "w-root", isRecycleBin: false },
+      { id: "w-clients", name: "Клиенты", parentId: "w-root", isRecycleBin: false },
+    ],
+    [
+      {
+        id: "w-prod",
+        groupId: "w-servers",
+        title: "Прод-сервер",
+        username: "deploy",
+        password: "prod-ssh-pass",
+        url: "ssh://prod.example.com",
+        notes: "Доступ по SSH-ключу и паролю.",
+        totp: "otpauth://totp/Prod?secret=JBSWY3DPEHPK3PXP&digits=6&period=30",
+        tags: ["infra"],
+        custom: [{ key: "Порт", value: "22", protected: false }],
+        attachments: [],
+        created: NOW - 250 * DAY,
+        modified: NOW - 2 * DAY,
+        history: [],
+      },
+      {
+        id: "w-client",
+        groupId: "w-clients",
+        title: "ООО «Ромашка»",
+        username: "manager",
+        password: "client-pass",
+        url: "https://crm.example.com",
+        notes: "",
+        totp: null,
+        tags: ["crm"],
+        custom: [],
+        attachments: [],
+        created: NOW - 150 * DAY,
+        modified: NOW - 15 * DAY,
+        history: [],
+      },
+    ],
+  );
+
+  return [personal, work];
+}
+
+export function createMockApi(): Api {
+  const vaults = initialVaults();
+
+  const find = (id: string): MockVault => {
+    const vault = vaults.find((item) => item.info.id === id);
+    if (!vault) fail("not_found", "Не найдено: база");
+    return vault;
+  };
+
+  const unlocked = (id: string): MockVault => {
+    const vault = find(id);
+    if (vault.info.locked) fail("locked", "База заблокирована");
+    return vault;
+  };
+
+  const entryOf = (vault: MockVault, entryId: string): MockEntry => {
+    const entry = vault.entries.find((item) => item.id === entryId);
+    if (!entry) fail("not_found", "Не найдено: запись");
+    return entry;
+  };
+
+  const groupPath = (vault: MockVault, groupId: string): string[] => {
+    const path: string[] = [];
+    let current = vault.groups.find((group) => group.id === groupId);
+    while (current && current.parentId !== null) {
+      path.unshift(current.name);
+      current = vault.groups.find((group) => group.id === current?.parentId);
+    }
+    return path;
+  };
+
+  const inBin = (vault: MockVault, groupId: string): boolean => {
+    let current = vault.groups.find((group) => group.id === groupId);
+    while (current) {
+      if (current.isRecycleBin) return true;
+      current = vault.groups.find((group) => group.id === current?.parentId);
+    }
+    return false;
+  };
+
+  const buildTree = (vault: MockVault, parentId: string | null): GroupDto[] =>
+    vault.groups
+      .filter((group) => group.parentId === parentId)
+      .map((group) => {
+        const children = buildTree(vault, group.id);
+        const own = vault.entries.filter((entry) => entry.groupId === group.id).length;
+        const total = own + children.reduce((sum, child) => sum + child.entryCount, 0);
+        return {
+          id: group.id,
+          name: group.name,
+          notes: null,
+          isRecycleBin: group.isRecycleBin,
+          entryCount: total,
+          children,
+        };
+      });
+
+  const summary = (vault: MockVault, entry: MockEntry): EntrySummary => ({
+    id: entry.id,
+    kind: entry.kind ?? "login",
+    groupId: entry.groupId,
+    groupPath: groupPath(vault, entry.groupId),
+    title: entry.title,
+    username: entry.username,
+    url: entry.url,
+    tags: entry.tags,
+    hasTotp: entry.totp !== null,
+    attachmentCount: entry.attachments.length,
+    modified: entry.modified,
+    expired: entry.id === "e-gosuslugi",
+  });
+
+  const detail = (vault: MockVault, entry: MockEntry): EntryDetail => ({
+    id: entry.id,
+    kind: entry.kind ?? "login",
+    groupId: entry.groupId,
+    groupPath: groupPath(vault, entry.groupId),
+    inRecycleBin: inBin(vault, entry.groupId),
+    title: entry.title,
+    username: entry.username,
+    password: entry.password,
+    url: entry.url,
+    notes: entry.notes,
+    totp: entry.totp,
+    tags: entry.tags,
+    customFields: entry.custom,
+    attachments: entry.attachments.map((attachment) => ({
+      name: attachment.name,
+      size: attachment.size,
+    })),
+    created: entry.created,
+    modified: entry.modified,
+    expiresAt: null,
+    expired: entry.id === "e-gosuslugi",
+    history: entry.history,
+  });
+
+  const snapshot = (vault: MockVault): VaultSnapshot => {
+    const binIds = new Set(vault.groups.filter((group) => group.isRecycleBin).map((group) => group.id));
+    vault.info.entryCount = vault.entries.filter((entry) => !binIds.has(entry.groupId)).length;
+    vault.info.groupCount = vault.groups.length;
+    const [root] = buildTree(vault, null);
+    const bin = root.children.find((child) => child.isRecycleBin);
+    if (bin) root.entryCount -= bin.entryCount;
+    return {
+      vault: vault.info,
+      root,
+      entries: vault.entries.map((entry) => summary(vault, entry)),
+      recycleBinId: vault.groups.find((group) => group.isRecycleBin)?.id ?? null,
+    };
+  };
+
+  const touch = (vault: MockVault) => {
+    vault.info.dirty = true;
+  };
+
+  const apply = (entry: MockEntry, input: EntryInput) => {
+    entry.title = input.title;
+    entry.username = input.username;
+    entry.password = input.password;
+    entry.url = input.url;
+    entry.notes = input.notes;
+    entry.totp = input.totp && input.totp.trim() !== "" ? input.totp : null;
+    entry.tags = input.tags;
+    entry.custom = input.customFields
+      .filter((field) => field.key.trim() !== "")
+      .map((field) => ({ key: field.key, value: field.value, protected: field.protected }));
+    entry.modified = Math.floor(Date.now() / 1000);
+    entry.kind = input.kind ?? null;
+  };
+
+  const copy = <T,>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
+
+  return {
+    listVaults: async () => vaults.map((vault) => copy(vault.info)),
+
+    addVault: async (path) => {
+      const existing = vaults.find((vault) => vault.info.path === path);
+      if (existing) return copy(existing.info);
+      const name = path.split("/").pop()?.replace(/\.kdbx$/i, "") ?? "База";
+      const vault = makeVault(uid("vault"), name, "KDBX4.1", false, [
+        { id: uid("g"), name: "Root", parentId: null, isRecycleBin: false },
+      ], []);
+      vault.info.path = path;
+      vaults.push(vault);
+      return copy(vault.info);
+    },
+
+    createVault: async (path, _password, name) => {
+      const vault = makeVault(
+        uid("vault"),
+        name || "Новая база",
+        "KDBX4.1",
+        true,
+        [{ id: uid("g"), name: "Root", parentId: null, isRecycleBin: false }],
+        [],
+      );
+      vault.info.path = path;
+      vaults.push(vault);
+      return snapshot(vault);
+    },
+
+    removeVault: async (id) => {
+      const index = vaults.findIndex((vault) => vault.info.id === id);
+      if (index === -1) fail("not_found", "Не найдено: база");
+      vaults.splice(index, 1);
+      return vaults.map((vault) => copy(vault.info));
+    },
+
+    unlockVault: async (id, password) => {
+      const vault = find(id);
+      if (password.trim() === "") fail("wrong_password", "Неверный пароль");
+      vault.info.locked = false;
+      return snapshot(vault);
+    },
+
+    lockVault: async (id) => {
+      const vault = find(id);
+      vault.info.locked = true;
+      vault.info.dirty = false;
+      return copy(vault.info);
+    },
+
+    lockAllVaults: async () => {
+      for (const vault of vaults) {
+        vault.info.locked = true;
+        vault.info.dirty = false;
+      }
+      return vaults.map((vault) => copy(vault.info));
+    },
+
+    vaultSnapshot: async (id) => snapshot(unlocked(id)),
+
+    entryDetail: async (vaultId, entryId) => detail(unlocked(vaultId), entryOf(find(vaultId), entryId)),
+
+    createEntry: async (vaultId, groupId, input) => {
+      const vault = unlocked(vaultId);
+      if (!vault.groups.some((group) => group.id === groupId)) fail("not_found", "Не найдено: группа");
+      const entry: MockEntry = {
+        id: uid("e"),
+        groupId,
+        title: "",
+        username: "",
+        password: "",
+        url: "",
+        notes: "",
+        totp: null,
+        tags: [],
+        custom: [],
+        attachments: [],
+        created: Math.floor(Date.now() / 1000),
+        modified: Math.floor(Date.now() / 1000),
+        history: [],
+      };
+      apply(entry, input);
+      vault.entries.push(entry);
+      touch(vault);
+      return detail(vault, entry);
+    },
+
+    updateEntry: async (vaultId, entryId, input) => {
+      const vault = unlocked(vaultId);
+      const entry = entryOf(vault, entryId);
+      entry.history.unshift({
+        index: 0,
+        modified: entry.modified,
+        title: entry.title,
+      });
+      entry.history = entry.history.map((item, index) => ({ ...item, index }));
+      apply(entry, input);
+      touch(vault);
+      return detail(vault, entry);
+    },
+
+    deleteEntry: async (vaultId, entryId) => {
+      const vault = unlocked(vaultId);
+      const entry = entryOf(vault, entryId);
+      const bin = vault.groups.find((group) => group.isRecycleBin);
+      if (bin && !inBin(vault, entry.groupId)) {
+        entry.groupId = bin.id;
+      } else {
+        vault.entries = vault.entries.filter((item) => item.id !== entryId);
+      }
+      touch(vault);
+    },
+
+    moveEntry: async (vaultId, entryId, groupId) => {
+      const vault = unlocked(vaultId);
+      const entry = entryOf(vault, entryId);
+      if (!vault.groups.some((group) => group.id === groupId)) fail("not_found", "Не найдено: группа");
+      entry.groupId = groupId;
+      touch(vault);
+      return detail(vault, entry);
+    },
+
+    restoreEntry: async (vaultId, entryId, index) => {
+      const vault = unlocked(vaultId);
+      const entry = entryOf(vault, entryId);
+      if (!entry.history[index]) fail("not_found", "Не найдено: версия истории");
+      entry.history.splice(index, 1);
+      touch(vault);
+      return detail(vault, entry);
+    },
+
+    createGroup: async (vaultId, parentId, name) => {
+      const vault = unlocked(vaultId);
+      vault.groups.push({ id: uid("g"), name, parentId, isRecycleBin: false });
+      touch(vault);
+      return snapshot(vault);
+    },
+
+    renameGroup: async (vaultId, groupId, name) => {
+      const vault = unlocked(vaultId);
+      const group = vault.groups.find((item) => item.id === groupId);
+      if (!group) fail("not_found", "Не найдено: группа");
+      group.name = name;
+      touch(vault);
+      return snapshot(vault);
+    },
+
+    deleteGroup: async (vaultId, groupId) => {
+      const vault = unlocked(vaultId);
+      const bin = vault.groups.find((group) => group.isRecycleBin);
+      const group = vault.groups.find((item) => item.id === groupId);
+      if (!group) fail("not_found", "Не найдено: группа");
+      if (bin && !group.isRecycleBin && !inBin(vault, groupId)) {
+        group.parentId = bin.id;
+      } else {
+        const removeIds = new Set<string>([groupId]);
+        let grew = true;
+        while (grew) {
+          grew = false;
+          for (const item of vault.groups) {
+            if (item.parentId && removeIds.has(item.parentId) && !removeIds.has(item.id)) {
+              removeIds.add(item.id);
+              grew = true;
+            }
+          }
+        }
+        vault.groups = vault.groups.filter((item) => !removeIds.has(item.id));
+        vault.entries = vault.entries.filter((entry) => !removeIds.has(entry.groupId));
+      }
+      touch(vault);
+      return snapshot(vault);
+    },
+
+    saveVault: async (id) => {
+      const vault = unlocked(id);
+      vault.info.dirty = false;
+      return copy(vault.info);
+    },
+
+    saveVaultAs: async (id, path) => {
+      const vault = unlocked(id);
+      const name = path.split("/").pop()?.replace(/\.kdbx$/i, "") ?? "Копия";
+      const copyVault = makeVault(uid("vault"), name, "KDBX4.1", true, copy(vault.groups), copy(vault.entries));
+      copyVault.info.path = path;
+      vaults.push(copyVault);
+      return copy(copyVault.info);
+    },
+
+    searchEntries: async (query) => {
+      const needle = query.trim().toLowerCase();
+      if (needle === "") return [];
+      const hits: SearchHit[] = [];
+      for (const vault of vaults) {
+        if (vault.info.locked) continue;
+        for (const entry of vault.entries) {
+          const haystack = [
+            entry.title,
+            entry.username,
+            entry.url,
+            entry.notes,
+            ...entry.tags,
+            ...entry.custom.map((field) => `${field.key} ${field.value}`),
+          ]
+            .join(" ")
+            .toLowerCase();
+          if (haystack.includes(needle)) {
+            hits.push({ vaultId: vault.info.id, vaultName: vault.info.name, entry: summary(vault, entry) });
+          }
+        }
+      }
+      return hits;
+    },
+
+    totpCode: async (vaultId, entryId) => {
+      const vault = unlocked(vaultId);
+      const entry = entryOf(vault, entryId);
+      if (!entry.totp) fail("no_totp", "У записи нет TOTP");
+      const period = 30;
+      const now = Math.floor(Date.now() / 1000);
+      const counter = Math.floor(now / period);
+      const seed = entry.id.split("").reduce((sum, char) => sum + char.charCodeAt(0), 0);
+      const code = String((counter * 7919 + seed * 104_729) % 1_000_000).padStart(6, "0");
+      return { code, remaining: period - (now % period), period } satisfies TotpCode;
+    },
+
+    totpFromSecret: async (secret) => {
+      const trimmed = secret.trim();
+      if (trimmed === "" || /[^A-Za-z2-7\s-]/.test(trimmed)) {
+        fail("invalid_input", "Секрет TOTP должен быть в формате Base32 (A–Z, 2–7) или otpauth://-ссылкой");
+      }
+      const period = 30;
+      const now = Math.floor(Date.now() / 1000);
+      const counter = Math.floor(now / period);
+      const seed = trimmed.split("").reduce((sum, char) => sum + char.charCodeAt(0), 0);
+      const code = String((counter * 7919 + seed * 104_729) % 1_000_000).padStart(6, "0");
+      return { code, remaining: period - (now % period), period } satisfies TotpCode;
+    },
+
+    generateTotpSecret: async () => {
+      const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+      const bytes = new Uint32Array(32);
+      crypto.getRandomValues(bytes);
+      return Array.from(bytes, (value) => alphabet[value % alphabet.length]).join("");
+    },
+
+    addAttachment: async (vaultId, entryId, path) => {
+      const vault = unlocked(vaultId);
+      const entry = entryOf(vault, entryId);
+      const name = path.split("/").pop() ?? "file";
+      entry.attachments.push({ name, size: 1024 + name.length * 37, data: "demo" });
+      touch(vault);
+      return detail(vault, entry);
+    },
+
+    exportAttachment: async () => {
+      // В браузере файл не сохраняется.
+    },
+
+    removeAttachment: async (vaultId, entryId, name) => {
+      const vault = unlocked(vaultId);
+      const entry = entryOf(vault, entryId);
+      entry.attachments = entry.attachments.filter((attachment) => attachment.name !== name);
+      touch(vault);
+      return detail(vault, entry);
+    },
+
+    generatePassword: async (options: PasswordOptions) => {
+      let charset = "";
+      if (options.lowercase) charset += "abcdefghijkmnopqrstuvwxyz";
+      if (options.uppercase) charset += "ABCDEFGHJKLMNPQRSTUVWXYZ";
+      if (options.digits) charset += "23456789";
+      if (options.symbols) charset += "!@#$%^&*-_=+?";
+      if (charset === "") fail("invalid_input", "Выберите хотя бы один набор символов");
+      const bytes = new Uint32Array(options.length);
+      crypto.getRandomValues(bytes);
+      return Array.from(bytes, (value) => charset[value % charset.length]).join("");
+    },
+
+    copySecret: async (text) => {
+      await navigator.clipboard?.writeText(text);
+    },
+
+    openUrl: async (url) => {
+      window.open(url, "_blank", "noopener,noreferrer");
+    },
+
+    quit: async () => {
+      // В браузере закрывать нечего.
+    },
+
+    // Облачной синхронизации в демо-режиме нет: настоящего сервера и файлов здесь не существует.
+    syncConfig: async () => ({ serverUrl: null, hasToken: false, deviceId: "mock-device", vaults: [] }),
+    syncSetServer: async () => fail("sync_network", "Облачная синхронизация доступна только в приложении"),
+    syncLink: async () => fail("sync_not_configured", "Облачная синхронизация доступна только в приложении"),
+    syncAttach: async () => fail("sync_not_configured", "Облачная синхронизация доступна только в приложении"),
+    syncRemoteVaults: async () => [],
+    syncUnlink: async () => {
+      // Нечего отвязывать.
+    },
+    syncNow: async () => fail("sync_not_configured", "Облачная синхронизация доступна только в приложении"),
+    syncAll: async () => [],
+    syncRevisions: async () => [],
+    syncRestore: async () => fail("sync_not_configured", "Облачная синхронизация доступна только в приложении"),
+  };
+}

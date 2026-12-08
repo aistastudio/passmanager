@@ -1,0 +1,4 @@
+# myc workspace config — commit this file (per-machine settings go in local.toml)
+slug = "passmana"
+# code intel: builtin (default) | auto | graft | off
+code_intel = "builtin"

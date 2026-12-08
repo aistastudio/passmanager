@@ -1,0 +1,13 @@
+# myc (S42): local files — kept out of git
+# the oplog, meta.json, .gitattributes and workspace.toml are committed as is
+myc.db
+myc.db-wal
+myc.db-shm
+myc.db-journal
+projections/
+state.json
+hooks.json
+wire.json
+bootstrap.cache.json
+anchor-dirty.log
+token
