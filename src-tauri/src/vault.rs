@@ -32,6 +32,10 @@ const PROTECTED_CUSTOM_FIELDS: [&str; 4] = [SEED_PHRASE_FIELD, "Card number", "C
 
 fn is_protected_custom_field(key: &str) -> bool {
     PROTECTED_CUSTOM_FIELDS.contains(&key)
+        || key
+            .strip_prefix("Passmanager.Access.")
+            .and_then(|field| field.split_once('.'))
+            .is_some_and(|(_, name)| matches!(name, "Password" | "PrivateKey" | "Passphrase"))
 }
 
 /// Тип записи из её пользовательских данных.
@@ -65,7 +69,9 @@ fn infer_kind(entry: &Entry) -> &'static str {
     let has = |keys: &[&str]| keys.iter().any(|key| entry.fields.contains_key(*key));
     let filled = |key: &str| entry.get(key).is_some_and(|value| !value.is_empty());
 
-    if has(&CARD_FIELDS) {
+    if entry.fields.contains_key("Passmanager.DeviceType") {
+        "server"
+    } else if has(&CARD_FIELDS) {
         "card"
     } else if has(&ADDRESS_FIELDS) {
         "address"
@@ -1135,9 +1141,22 @@ fn walk_group(group: GroupRef<'_>, path: Vec<String>, bin: Option<GroupId>, out:
 }
 
 fn entry_summary(entry: &EntryRef<'_>, path: Vec<String>) -> EntrySummary {
+    let kind = resolved_kind(entry);
+    let access_count = (kind == "server").then(|| {
+        1 + entry
+            .fields
+            .keys()
+            .filter(|key| {
+                key.strip_prefix("Passmanager.Access.")
+                    .and_then(|s| s.strip_suffix(".Username"))
+                    .is_some_and(|s| s.parse::<usize>().is_ok_and(|n| n > 1))
+            })
+            .count()
+    });
     EntrySummary {
         id: entry.id().uuid().to_string(),
-        kind: Some(resolved_kind(entry)),
+        kind: Some(kind),
+        access_count,
         group_id: entry.parent().id().uuid().to_string(),
         group_path: path,
         title: text(entry.get_title()),

@@ -34,7 +34,7 @@ pub struct GroupDto {
 #[serde(rename_all = "camelCase")]
 pub struct EntrySummary {
     pub id: String,
-    /// Тип записи: login, card, address, crypto, note.
+    /// Тип записи: login, server, card, address, crypto, note.
     pub kind: Option<String>,
     pub group_id: String,
     pub group_path: Vec<String>,
@@ -43,6 +43,8 @@ pub struct EntrySummary {
     pub url: String,
     pub tags: Vec<String>,
     pub has_totp: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub access_count: Option<usize>,
     pub attachment_count: usize,
     pub modified: Option<i64>,
     pub expired: bool,
@@ -87,7 +89,7 @@ pub struct HistoryItem {
 #[serde(rename_all = "camelCase")]
 pub struct EntryDetail {
     pub id: String,
-    /// Тип записи (login, card, address, crypto, note), если он сохранён.
+    /// Тип записи (login, server, card, address, crypto, note), если он сохранён.
     pub kind: Option<String>,
     pub group_id: String,
     pub group_path: Vec<String>,
@@ -132,7 +134,7 @@ pub struct EntryInput {
     pub url: String,
     #[serde(default)]
     pub notes: String,
-    /// Тип записи: login, card, address, crypto, note.
+    /// Тип записи: login, server, card, address, crypto, note.
     #[serde(default)]
     pub kind: Option<String>,
     /// otpauth://-ссылка или голый Base32-секрет.

@@ -322,3 +322,67 @@ fn legacy_draft_survives_repeated_locks_without_upgrading_the_source() {
     assert_eq!(restored["entries"], original["entries"]);
     assert_eq!(restored["editorDraft"], "draft");
 }
+
+#[test]
+fn server_accounts_survive_save_and_only_non_secrets_are_searchable() {
+    let ui = setup();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("devices.kdbx");
+    let snapshot = call(
+        &ui,
+        "create_vault",
+        json!({"path":path,"password":"test password","name":"devices"}),
+    )
+    .unwrap();
+    let id = &snapshot["vault"]["id"];
+    let key = "test-key-line-one\ntest-key-line-two\n";
+    // Даже при отсутствии флага в запросе секреты должен защитить сам бэкенд.
+    let input = json!({
+        "kind":"server","title":"Edge","url":"192.0.2.7","username":"primary","password":"one-secret",
+        "customFields":[
+            {"key":"Passmanager.DeviceType","value":"Маршрутизатор"},
+            {"key":"Passmanager.Access.1.Protocol","value":"HTTPS"},
+            {"key":"Passmanager.Access.1.Port","value":"443"},
+            {"key":"Passmanager.Access.2.Username","value":"backup-user"},
+            {"key":"Passmanager.Access.2.Password","value":"second-secret"},
+            {"key":"Passmanager.Access.2.Protocol","value":"SSH"},
+            {"key":"Passmanager.Access.2.Port","value":"2222"},
+            {"key":"Passmanager.Access.2.PrivateKey","value":key},
+            {"key":"Passmanager.Access.2.Passphrase","value":"phrase-secret"}
+        ]
+    });
+    let record = call(
+        &ui,
+        "create_entry",
+        json!({"vaultId":id,"groupId":snapshot["root"]["id"],"input":input}),
+    )
+    .unwrap();
+    call(&ui, "save_vault", json!({"id":id,"allowUpgrade":false})).unwrap();
+    call(&ui, "lock_vault", json!({"id":id})).unwrap();
+    let after = call(&ui, "unlock_vault", json!({"id":id,"password":"test password"})).unwrap();
+    assert_eq!(after["entries"][0]["kind"], "server");
+    assert_eq!(after["entries"][0]["accessCount"], 2);
+    let detail = call(&ui, "entry_detail", json!({"vaultId":id,"entryId":record["id"]})).unwrap();
+    assert_eq!(detail["customFields"], record["customFields"]);
+    assert_eq!(detail["password"], "one-secret");
+    let opened = passmanager_lib::vault::open_file(&path, "test password").unwrap();
+    let entry = opened.db.iter_all_entries().next().unwrap();
+    for (name, value) in [
+        ("Password", "second-secret"),
+        ("PrivateKey", key),
+        ("Passphrase", "phrase-secret"),
+    ] {
+        let field = &entry.fields[&format!("Passmanager.Access.2.{name}")];
+        assert!(field.is_protected());
+        assert_eq!(field.get(), value);
+    }
+    for query in ["192.0.2.7", "backup-user", "primary", "2222", "Маршрутизатор"] {
+        let hits = call(&ui, "search_entries", json!({"query":query})).unwrap();
+        assert_eq!(hits.as_array().unwrap().len(), 1);
+        assert!(!hits.to_string().contains("secret"));
+    }
+    for query in ["one-secret", "test-key-line", "phrase-secret", "second-secret"] {
+        assert!(!after.to_string().contains(query));
+        assert_eq!(call(&ui, "search_entries", json!({"query":query})).unwrap(), json!([]));
+    }
+}

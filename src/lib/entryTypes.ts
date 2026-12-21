@@ -5,7 +5,7 @@ import { SEED_PHRASE_KEY } from "./types";
  * Поля хранятся как обычные пользовательские поля KDBX с фиксированными ключами,
  * поэтому остаются видимыми в KeePassXC и KeePass.
  */
-export type EntryKind = "login" | "card" | "address" | "crypto" | "note";
+export type EntryKind = "login" | "card" | "address" | "crypto" | "note" | "server";
 
 export type TypedFieldFormat = "text" | "cardNumber" | "expiry" | "cvv" | "pin" | "seed";
 
@@ -30,7 +30,14 @@ export interface EntryKindDefinition {
 }
 
 const CARD_FIELDS: TypedField[] = [
-  { key: "Card number", label: "Номер карты", placeholder: "4276 3800 0000 0000", protected: true, format: "cardNumber", wide: true },
+  {
+    key: "Card number",
+    label: "Номер карты",
+    placeholder: "4276 3800 0000 0000",
+    protected: true,
+    format: "cardNumber",
+    wide: true,
+  },
   { key: "Expiry", label: "Срок действия", placeholder: "MM/YY", format: "expiry" },
   { key: "CVV", label: "CVV", placeholder: "123", protected: true, format: "cvv" },
   { key: "Cardholder", label: "Имя владельца", placeholder: "IVAN IVANOV" },
@@ -59,12 +66,18 @@ const CRYPTO_FIELDS: TypedField[] = [
     format: "seed",
     wide: true,
   },
-  { key: "Wallet address", label: "Адрес кошелька", placeholder: "7EcDhSYGxXyscszYEp35KHN8vvw3svAuLKTzXwCFLtV", wide: true },
+  {
+    key: "Wallet address",
+    label: "Адрес кошелька",
+    placeholder: "7EcDhSYGxXyscszYEp35KHN8vvw3svAuLKTzXwCFLtV",
+    wide: true,
+  },
   { key: "Derivation path", label: "Путь деривации", placeholder: "m/44'/501'/0'/0'" },
 ];
 
 export const KIND_FIELDS: Record<EntryKind, TypedField[]> = {
   login: [],
+  server: [],
   card: CARD_FIELDS,
   address: ADDRESS_FIELDS,
   crypto: CRYPTO_FIELDS,
@@ -73,6 +86,7 @@ export const KIND_FIELDS: Record<EntryKind, TypedField[]> = {
 
 export const ENTRY_KINDS: EntryKindDefinition[] = [
   { id: "login", label: "Логин", description: "Сайт, логин, пароль, TOTP", fields: [] },
+  { id: "server", label: "Сервер / сеть", description: "Пользователи и SSH-ключи", fields: [] },
   { id: "card", label: "Карта", description: "Номер, срок, CVV, PIN", fields: CARD_FIELDS },
   { id: "address", label: "Адрес", description: "Данные для биллинга", fields: ADDRESS_FIELDS },
   { id: "crypto", label: "Кошелёк", description: "Seed-фраза и адрес", fields: CRYPTO_FIELDS },
@@ -105,7 +119,14 @@ export function groupOfKey(key: string): EntryKind | null {
 }
 
 export function isEntryKind(value: string | null | undefined): value is EntryKind {
-  return value === "login" || value === "card" || value === "address" || value === "crypto" || value === "note";
+  return (
+    value === "server" ||
+    value === "login" ||
+    value === "card" ||
+    value === "address" ||
+    value === "crypto" ||
+    value === "note"
+  );
 }
 
 /** Приводит значение к каноническому виду: номер карты по 4 цифры, срок MM/YY, seed в нижнем регистре. */

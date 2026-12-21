@@ -1,5 +1,17 @@
 import { useRef, type KeyboardEvent } from "react";
-import { AlertTriangle, CreditCard, FileText, Inbox, KeyRound, MapPin, Paperclip, Plus, ShieldCheck, Wallet } from "lucide-react";
+import {
+  AlertTriangle,
+  CreditCard,
+  FileText,
+  Inbox,
+  KeyRound,
+  MapPin,
+  Paperclip,
+  Server,
+  Plus,
+  ShieldCheck,
+  Wallet,
+} from "lucide-react";
 
 import { cn } from "../lib/cn";
 import { groupPathLabel, pluralize } from "../lib/format";
@@ -29,6 +41,7 @@ interface EntryListProps {
 /** Иконка типа записи. */
 const kindIcon: Record<string, typeof KeyRound> = {
   login: KeyRound,
+  server: Server,
   card: CreditCard,
   address: MapPin,
   crypto: Wallet,
@@ -37,6 +50,7 @@ const kindIcon: Record<string, typeof KeyRound> = {
 
 const kindLabel: Record<string, string> = {
   login: "Логин",
+  server: "Сервер или сетевое устройство",
   card: "Банковская карта",
   address: "Адрес",
   crypto: "Криптокошелёк",
@@ -82,9 +96,7 @@ export function EntryList({
         <div className="min-w-0">
           <h1 className="truncate text-sm font-semibold">{title}</h1>
           <p className="text-[11px] text-muted-foreground">
-            {loading
-              ? "\u00A0"
-              : `${items.length} ${pluralize(items.length, ["запись", "записи", "записей"])}`}
+            {loading ? "\u00A0" : `${items.length} ${pluralize(items.length, ["запись", "записи", "записей"])}`}
           </p>
         </div>
         {canCreate ? (
@@ -143,17 +155,40 @@ export function EntryList({
                     />
                     <span className="flex-1 truncate text-sm font-medium">{entry.title || "Без названия"}</span>
                     {entry.expired ? (
-                      <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-warning" role="img" aria-label="Срок действия истёк" />
+                      <AlertTriangle
+                        className="h-3.5 w-3.5 shrink-0 text-warning"
+                        role="img"
+                        aria-label="Срок действия истёк"
+                      />
                     ) : null}
                     {entry.hasTotp ? (
-                      <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-muted-foreground" role="img" aria-label="Есть TOTP" />
+                      <ShieldCheck
+                        className="h-3.5 w-3.5 shrink-0 text-muted-foreground"
+                        role="img"
+                        aria-label="Есть TOTP"
+                      />
                     ) : null}
                     {entry.attachmentCount > 0 ? (
-                      <Paperclip className="h-3.5 w-3.5 shrink-0 text-muted-foreground" role="img" aria-label="Есть вложения" />
+                      <Paperclip
+                        className="h-3.5 w-3.5 shrink-0 text-muted-foreground"
+                        role="img"
+                        aria-label="Есть вложения"
+                      />
                     ) : null}
                   </div>
                   <div className="mt-0.5 flex items-center gap-1.5 text-xs text-muted-foreground">
-                    <span className="max-w-1/2 truncate">{entry.username || "без логина"}</span>
+                    {entry.kind === "server" ? (
+                      <span className="max-w-3/5 truncate font-mono" title={entry.url}>
+                        {entry.url || entry.username}
+                      </span>
+                    ) : (
+                      <span className="max-w-1/2 truncate">{entry.username || "без логина"}</span>
+                    )}
+                    {entry.kind === "server" && (
+                      <span className="shrink-0">
+                        {entry.accessCount ?? 1} {pluralize(entry.accessCount ?? 1, ["доступ", "доступа", "доступов"])}
+                      </span>
+                    )}
                     <span aria-hidden="true">·</span>
                     <span className="flex-1 truncate">
                       {showVault ? item.vaultName : groupPathLabel(entry.groupPath, item.vaultName)}

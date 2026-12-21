@@ -20,7 +20,8 @@ afterEach(() => {
 });
 
 const click = (name: string | RegExp) => fireEvent.click(screen.getByRole("button", { name }));
-const change = (name: string, value: string) => fireEvent.change(screen.getByLabelText(name), { target: { value } });
+const change = (name: string, value: string) =>
+  fireEvent.change(screen.getByLabelText(name, { selector: "input,textarea,select" }), { target: { value } });
 const flush = () =>
   act(async () => {
     await Promise.resolve();
@@ -236,4 +237,150 @@ test("the standalone TOTP secret is masked and expires even without an unlocked 
   await flush();
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(screen.queryByDisplayValue("JBSWY3DPEHPK3PXP")).toBeNull();
+});
+
+const sampleKey = "-----BEGIN OPENSSH PRIVATE KEY-----\nZHVtbXk=\n-----END OPENSSH PRIVATE KEY-----\n";
+function newServer() {
+  click(/^Личное/);
+  click("Новая");
+  fireEvent.click(screen.getByRole("radio", { name: /Сервер/ }));
+  change("Название", "Edge router");
+  change("Устройство", "Маршрутизатор");
+  change("IP-адрес или имя хоста", "192.0.2.7");
+  change("Логин", "netadmin");
+  change("Пароль", "secret-one");
+}
+
+test("a router supports password, key-only and combined access without mixing credentials", async () => {
+  const copied = vi.spyOn(api, "copySecret").mockResolvedValue(undefined);
+  const create = vi.spyOn(api, "createEntry");
+  render(<App />);
+  await screen.findByText("Почта");
+  newServer();
+  change("Протокол", "HTTPS");
+  expect(screen.getByDisplayValue("443")).toBeTruthy();
+  click("Добавить пользователя");
+  change("Логин", "deploy");
+  change("Протокол", "SSH");
+  change("Порт", "2222");
+  fireEvent.paste(screen.getByLabelText("Приватный SSH-ключ"), { clipboardData: { getData: () => sampleKey } });
+  change("Парольная фраза", "secret-key-phrase");
+  click("Создать");
+  const article = await screen.findByRole("article");
+  expect(article.textContent).not.toContain("secret-one");
+  click("Скопировать: Пароль");
+  expect(copied).toHaveBeenLastCalledWith("secret-one", 20);
+  click(/deploy.*SSH/);
+  expect(screen.queryByRole("button", { name: "Скопировать: Пароль" })).toBeNull();
+  expect(article.textContent).not.toContain("ZHVtbXk");
+  click("Скопировать: SSH-ключ");
+  expect(copied).toHaveBeenLastCalledWith(sampleKey, 20);
+  click("Скопировать: Парольная фраза");
+  expect(copied).toHaveBeenLastCalledWith("secret-key-phrase", 20);
+  expect(create.mock.calls[0][2].customFields).toContainEqual({
+    key: "Passmanager.Access.2.PrivateKey",
+    value: sampleKey,
+    protected: true,
+  });
+  expect(await api.searchEntries("deploy")).toHaveLength(1);
+  expect(await api.searchEntries("ZHVtbXk")).toHaveLength(0);
+  click("Изменить");
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: /deploy/ }));
+  change("Пароль", "secret-two");
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Сохранить" }));
+  await flush();
+  expect(screen.getByText("Пароль и ключ")).toBeTruthy();
+  click("Изменить");
+  click("Удалить пользователя");
+  click("Удалить доступ");
+  expect(screen.getByDisplayValue("deploy")).toBeTruthy();
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Сохранить" }));
+  await flush();
+  expect(await api.searchEntries("netadmin")).toHaveLength(0);
+  click("Скопировать: Пароль");
+  expect(copied).toHaveBeenLastCalledWith("secret-two", 20);
+  click("Скопировать: SSH-ключ");
+  expect(copied).toHaveBeenLastCalledWith(sampleKey, 20);
+});
+
+test("incomplete accounts are not saved and idle lock restores the active account and its file", async () => {
+  vi.useFakeTimers();
+  const create = vi.spyOn(api, "createEntry");
+  render(<App />);
+  await flush();
+  newServer();
+  click("Добавить пользователя");
+  change("Логин", "ops");
+  change("Порт", "65536");
+  click("Создать");
+  expect(screen.getByText(/от 1 до 65535/)).toBeTruthy();
+  change("Порт", "22");
+  fireEvent.paste(screen.getByLabelText("Приватный SSH-ключ"), {
+    clipboardData: { getData: () => "ssh-ed25519 not-private" },
+  });
+  expect(screen.getByText(/Публичный/)).toBeTruthy();
+  click("Создать");
+  expect(create).not.toHaveBeenCalled();
+  fireEvent.change(screen.getByLabelText("Файл приватного ключа"), {
+    target: { files: [{ size: sampleKey.length, text: async () => sampleKey }] },
+  });
+  await flush();
+  expect(screen.getByText("Приватный SSH-ключ добавлен")).toBeTruthy();
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(600001);
+  });
+  expect(screen.queryByRole("dialog")).toBeNull();
+  change("Мастер-пароль", "demo");
+  click("Разблокировать");
+  await flush();
+  expect(screen.getByDisplayValue("ops")).toBeTruthy();
+  expect(screen.getByText("Приватный SSH-ключ добавлен")).toBeTruthy();
+  click("Создать");
+  await flush();
+  expect(create.mock.calls[0][2].customFields).toContainEqual({
+    key: "Passmanager.Access.2.PrivateKey",
+    value: sampleKey,
+    protected: true,
+  });
+});
+
+test("failed key import blocks password-only save until dismissed, and hosts cannot contain credentials", async () => {
+  const create = vi.spyOn(api, "createEntry");
+  render(<App />);
+  await screen.findByText("Почта");
+  newServer();
+  change("IP-адрес или имя хоста", "ssh://admin:test@router");
+  click("Создать");
+  expect(screen.getByText(/без логина, пароля и пути/)).toBeTruthy();
+  change("IP-адрес или имя хоста", "2001:db8::1");
+  fireEvent.change(screen.getByLabelText("Файл приватного ключа"), { target: { files: [{ size: 131073 }] } });
+  click("Создать");
+  expect(screen.getByText(/превышает 128/)).toBeTruthy();
+  expect(create).not.toHaveBeenCalled();
+  click("Отменить импорт");
+  click("Создать");
+  await screen.findByRole("article");
+  expect(create.mock.calls[0][2].url).toBe("2001:db8::1");
+  expect(create.mock.calls[0][2].password).toBe("secret-one");
+});
+
+test("switching types requires confirmation and removing a key also clears its passphrase", async () => {
+  const create = vi.spyOn(api, "createEntry");
+  render(<App />);
+  await screen.findByText("Почта");
+  newServer();
+  fireEvent.paste(screen.getByLabelText("Приватный SSH-ключ"), { clipboardData: { getData: () => sampleKey } });
+  change("Парольная фраза", "phrase-to-remove");
+  fireEvent.click(screen.getByRole("radio", { name: /^Логин/ }));
+  expect(screen.getByText(/Остальные доступы/)).toBeTruthy();
+  click("Отмена смены типа");
+  expect(screen.getByDisplayValue("phrase-to-remove")).toBeTruthy();
+  click("Убрать ключ");
+  click("Удалить ключ и фразу");
+  expect(screen.queryByLabelText("Парольная фраза")).toBeNull();
+  click("Создать");
+  await screen.findByRole("article");
+  const input = create.mock.calls[0][2];
+  expect(input.password).toBe("secret-one");
+  expect(input.customFields.some((field) => /PrivateKey|Passphrase/.test(field.key))).toBe(false);
 });

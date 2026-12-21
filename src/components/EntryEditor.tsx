@@ -12,6 +12,8 @@ import {
 import { Eye, EyeOff, Plus, RefreshCw, Trash2 } from "lucide-react";
 
 import { api } from "../lib/api";
+import { DeviceEditor } from "./DeviceEditor";
+import { accountError, deviceFields, isDeviceField, readDevice, type Device } from "../lib/device";
 import { cn } from "../lib/cn";
 import { errorMessage } from "../lib/errors";
 import {
@@ -52,6 +54,8 @@ export interface EditorDraft {
   tagsText: string;
   kind: EntryKind;
   typedValues: Record<string, string>;
+  device: Device;
+  activeAccount: string;
   customFields: CustomFieldInput[];
   groupId: string;
 }
@@ -97,6 +101,10 @@ export function EntryEditor({ state, groups, onClose, onSubmit, restored, draftR
   const [totp, setTotp] = useState("");
   const [tagsText, setTagsText] = useState("");
   const [kind, setKind] = useState<EntryKind>("login");
+  const [device, setDevice] = useState<Device>(() => readDevice("", "", []));
+  const [activeAccount, setActiveAccount] = useState("1");
+  const [reading, setReading] = useState(false);
+  const [switchTo, setSwitchTo] = useState<EntryKind | null>(null);
   const [typedValues, setTypedValues] = useState<Record<string, string>>({});
   const [customFields, setCustomFields] = useState<CustomFieldInput[]>([]);
   const [groupId, setGroupId] = useState("");
@@ -125,6 +133,8 @@ export function EntryEditor({ state, groups, onClose, onSubmit, restored, draftR
       setNotes(restored.notes);
       setTotp(restored.totp);
       setTagsText(restored.tagsText);
+      setDevice(restored.device);
+      setActiveAccount(restored.activeAccount);
       setTypedValues(restored.typedValues);
       setCustomFields(restored.customFields);
       setKind(restored.kind);
@@ -139,9 +149,11 @@ export function EntryEditor({ state, groups, onClose, onSubmit, restored, draftR
       setTotp(entry.totp ?? "");
       setTagsText(entry.tags.join(", "));
 
+      if (entry.kind === "server") setDevice(readDevice(entry.username, entry.password, entry.customFields));
       const typed: Record<string, string> = {};
       const generic: CustomFieldInput[] = [];
       for (const field of entry.customFields) {
+        if (entry.kind === "server" && isDeviceField(field.key)) continue;
         if (isTypedFieldKey(field.key)) typed[field.key] = field.value;
         else generic.push({ key: field.key, value: field.value, protected: field.protected });
       }
@@ -167,7 +179,22 @@ export function EntryEditor({ state, groups, onClose, onSubmit, restored, draftR
   useLayoutEffect(() => {
     draftRef.current =
       state && !busy
-        ? { state, title, username, password, url, notes, totp, tagsText, kind, typedValues, customFields, groupId }
+        ? {
+            state,
+            title,
+            username,
+            password,
+            url,
+            notes,
+            totp,
+            tagsText,
+            kind,
+            typedValues,
+            customFields,
+            groupId,
+            device,
+            activeAccount,
+          }
         : null;
     return () => {
       draftRef.current = null;
@@ -181,6 +208,22 @@ export function EntryEditor({ state, groups, onClose, onSubmit, restored, draftR
   const typedFieldsForKind = fieldsForKind(kind);
   const seedWords = (typedValues[SEED_PHRASE_KEY] ?? "").split(/\s+/).filter(Boolean).length;
 
+  const changeKind = (target: EntryKind) => {
+    setSwitchTo(null);
+    setShowSecrets(false);
+    setRevealed(false);
+    setErrors({});
+    if (kind === "server") {
+      setUsername(device.accounts[0].username);
+      setPassword(device.accounts[0].password);
+    }
+    if (target === "server") {
+      setDevice(readDevice(username, password, []));
+      setActiveAccount("1");
+    }
+    setKind(target);
+  };
+
   const setTypedValue = (key: string, value: string) => {
     if (key === SEED_PHRASE_KEY) setConfirmSeed(false);
     setTypedValues((current) => ({ ...current, [key]: value }));
@@ -188,7 +231,7 @@ export function EntryEditor({ state, groups, onClose, onSubmit, restored, draftR
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
-    if (busy) return;
+    if (busy || reading || switchTo) return;
 
     const nextErrors: Record<string, string> = {};
     const previousSeed =
@@ -202,6 +245,18 @@ export function EntryEditor({ state, groups, onClose, onSubmit, restored, draftR
     }
     if (!title.trim()) nextErrors.title = "Укажите название записи";
 
+    if (kind === "server") {
+      if (!url.trim() || /[\s@/?#\\]/.test(url.trim()))
+        nextErrors.host = "Укажите только IP-адрес или имя хоста без логина, пароля и пути";
+      const invalid = device.accounts.find((account) => accountError(account));
+      if (invalid) {
+        setActiveAccount(invalid.id);
+        nextErrors.access = accountError(invalid)!;
+      }
+      if (customFields.some((f) => isDeviceField(f.key.trim())))
+        nextErrors.form =
+          "Имена Passmanager.Access и Passmanager.DeviceType зарезервированы для доступов. Переименуйте дополнительное поле.";
+    }
     const trimmedTotp = totp.trim();
     if (trimmedTotp && !trimmedTotp.toLowerCase().startsWith("otpauth://") && !BASE32.test(trimmedTotp)) {
       nextErrors.totp = "Введите otpauth://-ссылку или секрет в формате Base32 (A–Z, 2–7)";
@@ -229,6 +284,10 @@ export function EntryEditor({ state, groups, onClose, onSubmit, restored, draftR
     if (Object.keys(nextErrors).length > 0) {
       setErrors(nextErrors);
       if (nextErrors.title) titleRef.current?.focus();
+      else if (nextErrors.host || nextErrors.access || nextErrors.form) {
+        const panel = event.currentTarget;
+        requestAnimationFrame(() => panel.querySelector('[role="alert"]')?.scrollIntoView?.({ block: "nearest" }));
+      }
       return;
     }
 
@@ -237,9 +296,9 @@ export function EntryEditor({ state, groups, onClose, onSubmit, restored, draftR
     const message = await onSubmit(
       {
         title: title.trim(),
-        username,
-        password,
-        url,
+        username: kind === "server" ? device.accounts[0].username : username,
+        password: kind === "server" ? device.accounts[0].password : password,
+        url: kind === "server" ? url.trim() : url,
         notes,
         totp: trimmedTotp || null,
         kind,
@@ -247,7 +306,7 @@ export function EntryEditor({ state, groups, onClose, onSubmit, restored, draftR
           .split(",")
           .map((tag) => tag.trim())
           .filter(Boolean),
-        customFields: [...customFields, ...typedFields],
+        customFields: [...customFields, ...typedFields, ...(kind === "server" ? deviceFields(device) : [])],
       },
       groupId,
     );
@@ -306,7 +365,13 @@ export function EntryEditor({ state, groups, onClose, onSubmit, restored, draftR
           <Button variant="ghost" onClick={onClose} disabled={busy}>
             Отмена
           </Button>
-          <Button type="submit" form="entry-form" variant="primary" disabled={busy} aria-busy={busy}>
+          <Button
+            type="submit"
+            form="entry-form"
+            variant="primary"
+            disabled={busy || reading || Boolean(switchTo)}
+            aria-busy={busy || reading}
+          >
             {busy ? "Сохраняем…" : isEdit ? "Сохранить" : "Создать"}
           </Button>
         </>
@@ -329,13 +394,13 @@ export function EntryEditor({ state, groups, onClose, onSubmit, restored, draftR
             spellCheck={false}
             aria-invalid={errors.title ? "true" : undefined}
             aria-describedby={errors.title ? "entry-title-error" : undefined}
-            placeholder="Например: GitHub"
+            placeholder={kind === "server" ? "Например, роутер офиса" : "Например, GitHub"}
           />
         </Field>
 
         <fieldset>
           <legend className="mb-1.5 block text-xs font-medium text-muted-foreground">Тип записи</legend>
-          <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
             {ENTRY_KINDS.map((definition) => (
               <label
                 key={definition.id}
@@ -347,13 +412,21 @@ export function EntryEditor({ state, groups, onClose, onSubmit, restored, draftR
               >
                 <input
                   type="radio"
+                  disabled={reading || busy}
                   name="entry-kind"
                   value={definition.id}
                   checked={kind === definition.id}
                   onChange={() => {
-                    setShowSecrets(false);
-                    setRevealed(false);
-                    setKind(definition.id);
+                    if (
+                      kind === "server" &&
+                      (device.accounts.length > 1 ||
+                        device.accounts[0].privateKey ||
+                        device.accounts[0].protocol !== "SSH" ||
+                        device.accounts[0].port !== "22" ||
+                        device.type !== "Сервер")
+                    ) {
+                      setSwitchTo(definition.id);
+                    } else changeKind(definition.id);
                   }}
                   className="sr-only"
                 />
@@ -366,6 +439,37 @@ export function EntryEditor({ state, groups, onClose, onSubmit, restored, draftR
           </div>
         </fieldset>
 
+        {switchTo && (
+          <div role="alert" className="space-y-2 rounded-md border border-warning bg-warning/10 p-3 text-xs">
+            <p>
+              При смене типа останутся только логин и пароль первого пользователя. Остальные доступы, ключи и настройки
+              подключения будут удалены.
+            </p>
+            <div className="flex gap-2">
+              <Button size="sm" onClick={() => setSwitchTo(null)}>
+                Отмена смены типа
+              </Button>
+              <Button size="sm" variant="destructive" onClick={() => changeKind(switchTo)}>
+                Сменить тип
+              </Button>
+            </div>
+          </div>
+        )}
+        {kind === "server" && (
+          <fieldset className="min-w-0" disabled={busy || reading || Boolean(switchTo)}>
+            <DeviceEditor
+              device={device}
+              setDevice={setDevice}
+              host={url}
+              setHost={setUrl}
+              active={activeAccount}
+              setActive={setActiveAccount}
+              validate={Boolean(errors.access)}
+              hostError={errors.host}
+              onReading={setReading}
+            />
+          </fieldset>
+        )}
         {kind === "login" ? (
           <>
             <div className="grid gap-4 sm:grid-cols-2">
@@ -531,7 +635,18 @@ export function EntryEditor({ state, groups, onClose, onSubmit, restored, draftR
           </div>
         ) : null}
 
-        {kind !== "note" && (
+        {kind === "server" && totp && (
+          <Field label="TOTP устройства" htmlFor="device-totp" error={errors.totp}>
+            <Input
+              id="device-totp"
+              type="password"
+              autoComplete="off"
+              value={totp}
+              onChange={(e) => setTotp(e.target.value)}
+            />
+          </Field>
+        )}
+        {kind !== "note" && kind !== "server" && (
           <Button size="sm" variant="ghost" onClick={() => setShowSecrets((shown) => !shown)}>
             {showSecrets
               ? "Скрыть защищённые поля"

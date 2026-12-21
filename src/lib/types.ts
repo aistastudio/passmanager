@@ -28,7 +28,7 @@ export interface GroupDto {
 
 export interface EntrySummary {
   id: string;
-  /** Тип записи: login, card, address, crypto, note. */
+  /** Тип записи: login, server, card, address, crypto, note. */
   kind: string | null;
   groupId: string;
   groupPath: string[];
@@ -37,6 +37,7 @@ export interface EntrySummary {
   url: string;
   tags: string[];
   hasTotp: boolean;
+  accessCount?: number;
   attachmentCount: number;
   modified: number | null;
   expired: boolean;
@@ -102,7 +103,7 @@ export interface EntryInput {
   password: string;
   url: string;
   notes: string;
-  /** Тип записи: login, card, address, crypto, note. */
+  /** Тип записи: login, server, card, address, crypto, note. */
   kind?: string | null;
   totp: string | null;
   tags: string[];

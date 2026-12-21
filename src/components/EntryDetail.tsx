@@ -9,12 +9,16 @@ import {
   EyeOff,
   History,
   KeyRound,
+  Server,
+  ChevronDown,
+  FileKey,
   Paperclip,
   Pencil,
   Trash2,
   Upload,
 } from "lucide-react";
 
+import { accessLabel, isDeviceField, readDevice, type Device } from "../lib/device";
 import { useTotp } from "../hooks/useTotp";
 import { cn } from "../lib/cn";
 import { formatBytes, formatDate, formatTotp, groupPathLabel } from "../lib/format";
@@ -88,7 +92,10 @@ export function EntryDetail({
 
   const path = groupPathLabel(detail.groupPath, vaultName);
   const typedFields = detail.customFields.filter((field) => isTypedFieldKey(field.key));
-  const otherCustomFields = detail.customFields.filter((field) => !isTypedFieldKey(field.key));
+  const device = detail.kind === "server" ? readDevice(detail.username, detail.password, detail.customFields) : null;
+  const otherCustomFields = detail.customFields.filter(
+    (field) => !isTypedFieldKey(field.key) && !(device && isDeviceField(field.key)),
+  );
   const cardFields = typedFields.filter((field) => groupOfKey(field.key) === "card");
   const addressFields = typedFields.filter((field) => groupOfKey(field.key) === "address");
   const cryptoFields = typedFields.filter((field) => groupOfKey(field.key) === "crypto");
@@ -135,31 +142,49 @@ export function EntryDetail({
         ) : null}
         {detail.inRecycleBin ? <Banner tone="muted">Запись в корзине. Удаление отсюда окончательное.</Banner> : null}
 
-        <dl className="mt-5 divide-y divide-border rounded-lg border border-border">
-          <FieldRow label="Логин" value={detail.username} onCopy={() => onCopy(detail.username, "Логин", false)} />
-          <FieldRow
-            label="Пароль"
-            value={detail.password}
-            secret
-            onCopy={() => onCopy(detail.password, "Пароль", true)}
+        {device && (
+          <DeviceSection
+            key={detail.id + ":" + device.accounts.length}
+            device={device}
+            host={detail.url}
+            onCopy={onCopy}
           />
-          <FieldRow
-            label="Сайт"
-            value={detail.url}
-            onCopy={() => onCopy(detail.url, "Ссылка", false)}
-            onOpen={detail.url ? () => onOpenUrl(detail.url) : undefined}
-          />
-          <TotpRow vaultId={vaultId} entryId={detail.id} enabled={detail.totp !== null} onCopy={onCopy} />
-          {otherCustomFields.map((field) => (
-            <FieldRow
-              key={field.key}
-              label={field.key}
-              value={field.value}
-              secret={field.protected}
-              onCopy={() => onCopy(field.value, field.key, field.protected)}
-            />
-          ))}
-        </dl>
+        )}
+        {(!device || detail.totp || otherCustomFields.length > 0) && (
+          <dl className="mt-5 divide-y divide-border rounded-lg border border-border">
+            {!device && (
+              <>
+                <FieldRow
+                  label="Логин"
+                  value={detail.username}
+                  onCopy={() => onCopy(detail.username, "Логин", false)}
+                />
+                <FieldRow
+                  label="Пароль"
+                  value={detail.password}
+                  secret
+                  onCopy={() => onCopy(detail.password, "Пароль", true)}
+                />
+                <FieldRow
+                  label="Сайт"
+                  value={detail.url}
+                  onCopy={() => onCopy(detail.url, "Ссылка", false)}
+                  onOpen={detail.url ? () => onOpenUrl(detail.url) : undefined}
+                />
+              </>
+            )}
+            <TotpRow vaultId={vaultId} entryId={detail.id} enabled={detail.totp !== null} onCopy={onCopy} />
+            {otherCustomFields.map((field) => (
+              <FieldRow
+                key={field.key}
+                label={field.key}
+                value={field.value}
+                secret={field.protected}
+                onCopy={() => onCopy(field.value, field.key, field.protected)}
+              />
+            ))}
+          </dl>
+        )}
 
         {detail.notes ? (
           <section className="mt-5">
@@ -286,6 +311,81 @@ function Banner({ tone, icon, children }: { tone: "warning" | "muted"; icon?: Re
       {icon ? <span className="mt-0.5 text-warning">{icon}</span> : null}
       <span>{children}</span>
     </div>
+  );
+}
+
+function DeviceSection({ device, host, onCopy }: { device: Device; host: string; onCopy: CopyHandler }) {
+  const [active, setActive] = useState("1");
+  return (
+    <section className="mt-5 space-y-3" aria-label="Доступы к устройству">
+      <div className="flex items-center gap-3 rounded-lg border border-border bg-muted/40 px-3 py-2">
+        <Server className="size-5 shrink-0 text-muted-foreground" aria-hidden />
+        <div className="min-w-0 flex-1">
+          <p className="text-xs text-muted-foreground">{device.type}</p>
+          <p className="break-all font-mono text-sm">{host}</p>
+        </div>
+        <CopyButton label="Адрес устройства" onCopy={() => onCopy(host, "Адрес устройства", false)} />
+      </div>
+      <h3 className="text-xs font-medium text-muted-foreground">Пользователи · {device.accounts.length}</h3>
+      <div className="divide-y divide-border overflow-hidden rounded-lg border border-border">
+        {device.accounts.map((user) => {
+          const open = active === user.id;
+          return (
+            <div key={user.id}>
+              <button
+                type="button"
+                className={cn(
+                  "flex w-full items-center gap-2 px-3 py-3 text-left hover:bg-accent focus-visible:outline-ring focus-visible:-outline-offset-2",
+                  open && "bg-muted/50",
+                )}
+                aria-expanded={open}
+                onClick={() => setActive(open ? "" : user.id)}
+              >
+                <ChevronDown
+                  className={cn("size-4 shrink-0 text-muted-foreground", !open && "-rotate-90")}
+                  aria-hidden
+                />
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate text-sm font-medium">{user.username || "Без логина"}</span>
+                  <span className="block text-xs text-muted-foreground">{accessLabel(user)}</span>
+                </span>
+                <span className="rounded border border-border bg-background px-2 py-1 font-mono text-xs">
+                  {user.protocol} · {user.port}
+                </span>
+              </button>
+              {open && (
+                <dl className="divide-y divide-border border-t border-border">
+                  <FieldRow label="Логин" value={user.username} onCopy={() => onCopy(user.username, "Логин", false)} />
+                  <FieldRow label="Порт" value={user.port} onCopy={() => onCopy(user.port, "Порт", false)} />
+                  <FieldRow
+                    label="Пароль"
+                    value={user.password}
+                    secret
+                    onCopy={() => onCopy(user.password, "Пароль", true)}
+                  />
+                  {user.privateKey && (
+                    <div className="flex items-center gap-3 px-3 py-2">
+                      <dt className="w-28 shrink-0 text-xs text-muted-foreground">SSH-ключ</dt>
+                      <dd className="flex min-w-0 flex-1 items-center gap-1.5 text-xs">
+                        <FileKey className="size-4" aria-hidden />
+                        Приватный
+                      </dd>
+                      <CopyButton label="SSH-ключ" onCopy={() => onCopy(user.privateKey, "SSH-ключ", true)} />
+                    </div>
+                  )}
+                  <FieldRow
+                    label="Парольная фраза"
+                    value={user.passphrase}
+                    secret
+                    onCopy={() => onCopy(user.passphrase, "Парольная фраза", true)}
+                  />
+                </dl>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </section>
   );
 }
 

@@ -2,6 +2,7 @@
  * Мок-бэкенд для разработки интерфейса в браузере (vite dev без Tauri).
  * Данные хранятся в памяти и повторяют поведение настоящих команд.
  */
+import { isDeviceSecret, readDevice } from "./device";
 import type { Api } from "./api";
 import type {
   CustomField,
@@ -219,13 +220,22 @@ function initialVaults(): MockVault[] {
         id: "w-prod",
         groupId: "w-servers",
         title: "Прод-сервер",
+        kind: "server",
         username: "deploy",
         password: "prod-ssh-pass",
-        url: "ssh://prod.example.com",
-        notes: "Доступ по SSH-ключу и паролю.",
+        url: "prod.example.com",
+        notes: "Демонстрационная запись с двумя пользователями.",
         totp: "otpauth://totp/Prod?secret=JBSWY3DPEHPK3PXP&digits=6&period=30",
         tags: ["infra"],
-        custom: [{ key: "Порт", value: "22", protected: false }],
+        custom: [
+          { key: "Passmanager.DeviceType", value: "Сервер", protected: false },
+          { key: "Passmanager.Access.1.Protocol", value: "SSH", protected: false },
+          { key: "Passmanager.Access.1.Port", value: "22", protected: false },
+          { key: "Passmanager.Access.2.Username", value: "monitor", protected: false },
+          { key: "Passmanager.Access.2.Protocol", value: "HTTPS", protected: false },
+          { key: "Passmanager.Access.2.Port", value: "443", protected: false },
+          { key: "Passmanager.Access.2.Password", value: "demo-monitor", protected: true },
+        ],
         attachments: [],
         created: NOW - 250 * DAY,
         modified: NOW - 2 * DAY,
@@ -320,6 +330,8 @@ export function createMockApi(): Api {
     url: entry.url,
     tags: entry.tags,
     hasTotp: entry.totp !== null,
+    accessCount:
+      entry.kind === "server" ? readDevice(entry.username, entry.password, entry.custom).accounts.length : undefined,
     attachmentCount: entry.attachments.length,
     modified: entry.modified,
     expired: entry.id === "e-gosuslugi",
@@ -380,7 +392,11 @@ export function createMockApi(): Api {
     entry.tags = input.tags;
     entry.custom = input.customFields
       .filter((field) => field.key.trim() !== "")
-      .map((field) => ({ key: field.key, value: field.value, protected: field.protected }));
+      .map((field) => ({
+        key: field.key,
+        value: field.value,
+        protected: field.protected || isDeviceSecret(field.key),
+      }));
     entry.modified = Math.floor(Date.now() / 1000);
     entry.kind = input.kind ?? null;
   };
@@ -616,7 +632,12 @@ export function createMockApi(): Api {
             entry.notes,
             ...entry.tags,
             ...entry.custom
-              .filter((field) => !field.protected && !["PIN", "CVV", "Card number", "Seed phrase"].includes(field.key))
+              .filter(
+                (field) =>
+                  !field.protected &&
+                  !isDeviceSecret(field.key) &&
+                  !["PIN", "CVV", "Card number", "Seed phrase"].includes(field.key),
+              )
               .map((field) => `${field.key} ${field.value}`),
           ]
             .join(" ")
