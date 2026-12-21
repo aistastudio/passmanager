@@ -87,6 +87,7 @@ export function TotpGenerator({ open, onClose, onCopy }: TotpGeneratorProps) {
         <Field label="Секрет или ссылка" htmlFor="totp-generator-input" error={error}>
           <Input
             id="totp-generator-input"
+            type="password"
             value={input}
             onChange={(event) => setInput(event.target.value)}
             data-autofocus

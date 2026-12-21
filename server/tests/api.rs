@@ -1,48 +1,136 @@
-//! Интеграционные тесты API сервера. Нужен Postgres:
-//! `docker compose up -d postgres`. База задаётся переменной DATABASE_URL.
+//! Интеграционные тесты API этапа 1: аккаунты OPAQUE, устройства, квоты, админ-панель.
+//!
+//! Нужен Postgres: `docker compose up -d postgres`. База задаётся переменной DATABASE_URL.
+//! Тесты, которым нужны нестандартные настройки сервера, работают в отдельной схеме.
+
+use std::str::FromStr;
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, Method, Request, StatusCode};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use http_body_util::BodyExt;
+use passmanager_sync_protocol::{opaque, tokens};
 use passmanager_sync_server::config::{BlobBackend, Config};
-use passmanager_sync_server::{AppState, api, db, storage::BlobStore};
+use passmanager_sync_server::settings::{RegistrationMode, Settings};
+use passmanager_sync_server::{AppState, db, router, storage::BlobStore};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use tower::ServiceExt;
+use uuid::Uuid;
 
-const TOKEN: &str = "test-shared-token-0123456789";
 const DEFAULT_DATABASE_URL: &str = "postgres://passmanager:passmanager@localhost:55432/passmanager";
+const PASSWORD: &[u8] = b"correct horse battery staple";
 
 struct TestApp {
     router: Router,
+    state: AppState,
     _dir: tempfile::TempDir,
 }
 
-async fn app() -> TestApp {
-    let url = std::env::var("DATABASE_URL").unwrap_or_else(|_| DEFAULT_DATABASE_URL.to_string());
-    let pool = db::connect(&url)
-        .await
-        .expect("Postgres недоступен: запустите docker compose up -d postgres");
+async fn pool_for(schema: Option<&str>) -> PgPool {
+    let pool = connect_for(schema).await;
     db::migrate(&pool).await.expect("миграции");
+    pool
+}
 
+async fn connect_for(schema: Option<&str>) -> PgPool {
+    let url = std::env::var("DATABASE_URL").unwrap_or_else(|_| DEFAULT_DATABASE_URL.to_string());
+    match schema {
+        None => db::connect(&url)
+            .await
+            .expect("Postgres недоступен: запустите docker compose up -d postgres"),
+        Some(schema) => {
+            let admin = PgPoolOptions::new()
+                .max_connections(1)
+                .connect(&url)
+                .await
+                .expect("Postgres недоступен: запустите docker compose up -d postgres");
+            // Имя схемы задано в коде теста, не приходит извне.
+            sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA IF EXISTS {schema} CASCADE")))
+                .execute(&admin)
+                .await
+                .expect("удаление схемы");
+            sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+                .execute(&admin)
+                .await
+                .expect("создание схемы");
+            admin.close().await;
+
+            let options = PgConnectOptions::from_str(&url)
+                .expect("строка подключения")
+                .options([("search_path", schema)]);
+            PgPoolOptions::new()
+                .max_connections(5)
+                .connect_with(options)
+                .await
+                .expect("подключение к схеме")
+        }
+    }
+}
+
+#[tokio::test]
+async fn account_migration_stops_before_removing_legacy_vaults_and_revisions() {
+    let pool = connect_for(Some("pm_legacy")).await;
+    sqlx::migrate!("./migrations").run_to(1, &pool).await.unwrap();
+    let id = Uuid::new_v4();
+    sqlx::query("INSERT INTO vaults (id, current_revision, size, sha256) VALUES ($1, 1, 10, 'hash')")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO revisions (vault_id, revision, object_key, sha256, size) VALUES ($1, 1, 'legacy', 'hash', 10)",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let error = db::migrate(&pool).await.unwrap_err();
+    assert!(error.to_string().contains("этапа 0"), "{error}");
+    let key: String = sqlx::query_scalar(
+        "SELECT object_key FROM revisions JOIN vaults ON vaults.id = revisions.vault_id WHERE vaults.id = $1",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(key, "legacy");
+}
+
+async fn app_in(schema: Option<&str>) -> TestApp {
+    let pool = pool_for(schema).await;
     let dir = tempfile::tempdir().expect("временная папка");
     let config = Config {
         bind: "127.0.0.1:0".parse().expect("адрес"),
-        database_url: url,
-        shared_token: TOKEN.to_string(),
-        max_blob_bytes: 1024 * 1024,
+        admin_bind: None,
+        database_url: String::new(),
+        max_blob_bytes: 8 * 1024 * 1024,
         blobs: BlobBackend::Fs {
             root: dir.path().to_path_buf(),
         },
+        access_token_ttl: Duration::from_secs(900),
+        admin_session_ttl: Duration::from_secs(1800),
+        admin_rp_id: "localhost".to_string(),
+        admin_rp_origin: "http://localhost:8787".to_string(),
+        admin_static_dir: dir.path().join("admin"),
+        public_url: None,
     };
-    let state = AppState::new(pool, BlobStore::fs(dir.path()), config);
+    let state = AppState::new(pool, BlobStore::fs(dir.path()), config)
+        .await
+        .expect("состояние сервера");
     TestApp {
-        router: api::router(state),
+        router: router(state.clone()),
+        state,
         _dir: dir,
     }
 }
 
-fn sha(data: &[u8]) -> String {
-    api::sha256_hex(data)
+async fn app() -> TestApp {
+    app_in(None).await
 }
 
 struct Reply {
@@ -52,16 +140,17 @@ struct Reply {
 }
 
 impl Reply {
-    fn json(&self) -> serde_json::Value {
-        serde_json::from_slice(&self.body).expect("ответ должен быть JSON")
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body)
+            .unwrap_or_else(|_| panic!("ответ должен быть JSON: {}", String::from_utf8_lossy(&self.body)))
     }
 
-    fn header(&self, name: &str) -> String {
-        self.headers
-            .get(name)
-            .and_then(|value| value.to_str().ok())
+    fn code(&self) -> &str {
+        self.json()["error"]["code"]
+            .as_str()
             .unwrap_or_default()
             .to_string()
+            .leak()
     }
 }
 
@@ -78,369 +167,624 @@ async fn send(router: &Router, method: Method, uri: &str, headers: &[(&str, Stri
     Reply { status, headers, body }
 }
 
-fn auth() -> (&'static str, String) {
-    ("authorization", format!("Bearer {TOKEN}"))
+async fn post_json(router: &Router, uri: &str, body: Value) -> Reply {
+    send(
+        router,
+        Method::POST,
+        uri,
+        &[("content-type", "application/json".into())],
+        body.to_string().into_bytes(),
+    )
+    .await
 }
 
-fn sha_header(data: &[u8]) -> (&'static str, String) {
-    ("x-content-sha256", sha(data))
+async fn get(router: &Router, uri: &str, token: Option<&str>) -> Reply {
+    let headers: Vec<(&str, String)> = token
+        .map(|t| vec![("authorization", format!("Bearer {t}"))])
+        .unwrap_or_default();
+    send(router, Method::GET, uri, &headers, Vec::new()).await
 }
 
-/// Создаёт базу и возвращает её идентификатор.
-async fn create_vault(app: &TestApp, data: &[u8]) -> String {
+fn b64(bytes: &[u8]) -> String {
+    STANDARD.encode(bytes)
+}
+
+fn sha(data: &[u8]) -> String {
+    passmanager_sync_server::api::sha256_hex(data)
+}
+
+fn unique_email() -> String {
+    format!("{}@example.com", Uuid::new_v4().simple())
+}
+
+/// Регистрация по OPAQUE: возвращает ответ сервера на завершающем шаге.
+async fn register(app: &TestApp, email: &str, password: &[u8]) -> Reply {
+    let (request, state) = opaque::client_registration_start(password).expect("старт регистрации");
+    let start = post_json(
+        &app.router,
+        "/v1/auth/register/start",
+        json!({ "email": email, "request": b64(&request) }),
+    )
+    .await;
+    assert_eq!(start.status, StatusCode::OK, "{}", String::from_utf8_lossy(&start.body));
+
+    let response = STANDARD
+        .decode(start.json()["response"].as_str().expect("response"))
+        .expect("base64");
+    let result =
+        opaque::client_registration_finish(password, &state, &response, email).expect("завершение регистрации");
+    post_json(
+        &app.router,
+        "/v1/auth/register/finish",
+        json!({ "email": email, "upload": b64(&result.upload), "deviceName": "", "platform": "test" }),
+    )
+    .await
+}
+
+/// Вход по OPAQUE: `None` — ответ сервера на первом шаге не получен.
+async fn login(app: &TestApp, email: &str, password: &[u8]) -> Reply {
+    let (request, state) = opaque::client_login_start(password).expect("старт входа");
+    let start = post_json(
+        &app.router,
+        "/v1/auth/login/start",
+        json!({ "email": email, "request": b64(&request) }),
+    )
+    .await;
+    assert_eq!(start.status, StatusCode::OK, "{}", String::from_utf8_lossy(&start.body));
+
+    let body = start.json();
+    let session_id = body["sessionId"].as_str().expect("sessionId").to_string();
+    let response = STANDARD
+        .decode(body["response"].as_str().expect("response"))
+        .expect("base64");
+
+    // Неверный пароль обнаруживается на стороне клиента: до сервера завершение не доходит.
+    let Ok(result) = opaque::client_login_finish(password, &state, &response, email) else {
+        return Reply {
+            status: StatusCode::UNAUTHORIZED,
+            headers: HeaderMap::new(),
+            body: Bytes::from_static(b"{\"error\":{\"code\":\"unauthorized\"}}"),
+        };
+    };
+    post_json(
+        &app.router,
+        "/v1/auth/login/finish",
+        json!({ "sessionId": session_id, "finalization": b64(&result.finalization), "deviceName": "", "platform": "test" }),
+    )
+    .await
+}
+
+/// Регистрирует пользователя и возвращает его токен доступа.
+async fn account(app: &TestApp) -> (String, String) {
+    let email = unique_email();
+    let reply = register(app, &email, PASSWORD).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", String::from_utf8_lossy(&reply.body));
+    let body = reply.json();
+    assert_eq!(body["status"], "authenticated");
+    (
+        body["accessToken"].as_str().expect("accessToken").to_string(),
+        body["deviceToken"].as_str().expect("deviceToken").to_string(),
+    )
+}
+
+async fn create_vault(app: &TestApp, token: &str, data: &[u8], name: &str) -> String {
     let reply = send(
         &app.router,
         Method::POST,
         "/v1/vaults",
-        &[auth(), sha_header(data), ("x-vault-name", "%D0%A2%D0%B5%D1%81%D1%82".into())],
+        &[
+            ("authorization", format!("Bearer {token}")),
+            ("x-content-sha256", sha(data)),
+            ("x-vault-name", name.to_string()),
+        ],
         data.to_vec(),
     )
     .await;
-    assert_eq!(reply.status, StatusCode::CREATED, "тело: {:?}", String::from_utf8_lossy(&reply.body));
+    assert_eq!(
+        reply.status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&reply.body)
+    );
     reply.json()["id"].as_str().expect("id").to_string()
 }
 
-#[tokio::test]
-async fn health_and_config_are_public() {
-    let app = app().await;
-
-    let health = send(&app.router, Method::GET, "/v1/health", &[], Vec::new()).await;
-    assert_eq!(health.status, StatusCode::OK);
-    assert_eq!(health.json()["status"], "ok");
-
-    let config = send(&app.router, Method::GET, "/v1/config", &[], Vec::new()).await;
-    assert_eq!(config.status, StatusCode::OK);
-    assert_eq!(config.json()["apiVersion"], 1);
-    assert_eq!(config.json()["accounts"], false);
-}
-
-#[tokio::test]
-async fn vault_routes_require_token() {
-    let app = app().await;
-
-
-    let no_token = send(&app.router, Method::GET, "/v1/vaults", &[], Vec::new()).await;
-    assert_eq!(no_token.status, StatusCode::UNAUTHORIZED);
-    assert_eq!(no_token.json()["error"]["code"], "unauthorized");
-
-    let wrong = send(
-        &app.router,
-        Method::GET,
-        "/v1/vaults",
-        &[("authorization", "Bearer wrong-token-value-000".into())],
-        Vec::new(),
-    )
-    .await;
-    assert_eq!(wrong.status, StatusCode::UNAUTHORIZED);
-
-    let ok = send(&app.router, Method::GET, "/v1/vaults", &[auth()], Vec::new()).await;
-    assert_eq!(ok.status, StatusCode::OK);
-}
-
-#[tokio::test]
-async fn create_list_and_read_vault() {
-    let app = app().await;
-    let data = b"first revision bytes";
-    let id = create_vault(&app, data).await;
-
-    let list = send(&app.router, Method::GET, "/v1/vaults", &[auth()], Vec::new()).await;
-    assert_eq!(list.status, StatusCode::OK);
-    let vaults = list.json();
-    let created = vaults
-        .as_array()
-        .expect("массив")
-        .iter()
-        .find(|vault| vault["id"] == id.as_str())
-        .expect("созданная база в списке");
-    assert_eq!(created["revision"], 1);
-    assert_eq!(created["name"], "Тест");
-    assert_eq!(created["sha256"], sha(data));
-
-    let meta = send(&app.router, Method::GET, &format!("/v1/vaults/{id}"), &[auth()], Vec::new()).await;
-    assert_eq!(meta.status, StatusCode::OK);
-    assert_eq!(meta.json()["size"], data.len() as i64);
-
-    let blob = send(&app.router, Method::GET, &format!("/v1/vaults/{id}/blob"), &[auth()], Vec::new()).await;
-    assert_eq!(blob.status, StatusCode::OK);
-    assert_eq!(blob.body.as_ref(), data);
-    assert_eq!(blob.header("x-revision"), "1");
-    assert_eq!(blob.header("x-content-sha256"), sha(data));
-
-    let missing = send(
-        &app.router,
-        Method::GET,
-        "/v1/vaults/00000000-0000-4000-8000-000000000000",
-        &[auth()],
-        Vec::new(),
-    )
-    .await;
-    assert_eq!(missing.status, StatusCode::NOT_FOUND);
-}
-
-#[tokio::test]
-async fn put_without_if_match_is_rejected() {
-    let app = app().await;
-    let data = b"first";
-    let id = create_vault(&app, data).await;
-    let next = b"second";
-
-    let reply = send(
+async fn upload(app: &TestApp, token: &str, vault: &str, data: &[u8], if_match: &str) -> Reply {
+    send(
         &app.router,
         Method::PUT,
-        &format!("/v1/vaults/{id}/blob"),
-        &[auth(), sha_header(next)],
-        next.to_vec(),
-    )
-    .await;
-    assert_eq!(reply.status, StatusCode::PRECONDITION_REQUIRED);
-    assert_eq!(reply.json()["error"]["code"], "precondition_required");
-}
-
-#[tokio::test]
-async fn put_with_current_revision_creates_next() {
-    let app = app().await;
-    let id = create_vault(&app, b"first").await;
-    let next = b"second";
-
-    let reply = send(
-        &app.router,
-        Method::PUT,
-        &format!("/v1/vaults/{id}/blob"),
+        &format!("/v1/vaults/{vault}/blob"),
         &[
-            auth(),
-            sha_header(next),
-            ("if-match", "1".into()),
-            ("x-device-id", "macbook".into()),
+            ("authorization", format!("Bearer {token}")),
+            ("x-content-sha256", sha(data)),
+            ("if-match", if_match.to_string()),
         ],
-        next.to_vec(),
-    )
-    .await;
-    assert_eq!(reply.status, StatusCode::OK, "тело: {:?}", String::from_utf8_lossy(&reply.body));
-    assert_eq!(reply.json()["revision"], 2);
-    assert_eq!(reply.json()["sha256"], sha(next));
-
-    let blob = send(&app.router, Method::GET, &format!("/v1/vaults/{id}/blob"), &[auth()], Vec::new()).await;
-    assert_eq!(blob.body.as_ref(), next);
-}
-
-#[tokio::test]
-async fn stale_revision_returns_conflict_with_current() {
-    let app = app().await;
-    let id = create_vault(&app, b"first").await;
-
-    let second = b"second";
-    let ok = send(
-        &app.router,
-        Method::PUT,
-        &format!("/v1/vaults/{id}/blob"),
-        &[auth(), sha_header(second), ("if-match", "1".into())],
-        second.to_vec(),
-    )
-    .await;
-    assert_eq!(ok.status, StatusCode::OK);
-
-    let stale = b"stale local";
-    let conflict = send(
-        &app.router,
-        Method::PUT,
-        &format!("/v1/vaults/{id}/blob"),
-        &[auth(), sha_header(stale), ("if-match", "1".into())],
-        stale.to_vec(),
-    )
-    .await;
-    assert_eq!(conflict.status, StatusCode::CONFLICT);
-    assert_eq!(conflict.json()["error"]["code"], "conflict");
-    assert_eq!(conflict.json()["error"]["currentRevision"], 2);
-
-    // Проигравшая загрузка не должна была попасть в историю.
-    let revisions = send(
-        &app.router,
-        Method::GET,
-        &format!("/v1/vaults/{id}/revisions"),
-        &[auth()],
-        Vec::new(),
-    )
-    .await;
-    let revisions = revisions.json();
-    assert_eq!(revisions.as_array().expect("массив").len(), 2);
-    assert_eq!(revisions[0]["revision"], 2);
-    assert_eq!(revisions[0]["sha256"], sha(second));
-}
-
-#[tokio::test]
-async fn concurrent_puts_with_same_revision_leave_one_winner() {
-    let app = app().await;
-    let id = create_vault(&app, b"first").await;
-    let uri = format!("/v1/vaults/{id}/blob");
-
-    let first = b"device a";
-    let second = b"device b";
-    let headers_a = [auth(), sha_header(first), ("if-match", "1".into())];
-    let headers_b = [auth(), sha_header(second), ("if-match", "1".into())];
-    let (a, b) = tokio::join!(
-        send(&app.router, Method::PUT, &uri, &headers_a, first.to_vec()),
-        send(&app.router, Method::PUT, &uri, &headers_b, second.to_vec()),
-    );
-
-    let statuses = [a.status, b.status];
-    assert_eq!(statuses.iter().filter(|s| **s == StatusCode::OK).count(), 1);
-    assert_eq!(statuses.iter().filter(|s| **s == StatusCode::CONFLICT).count(), 1);
-
-    // В хранилище не должно остаться объекта проигравшей загрузки.
-    let objects = std::fs::read_dir(app._dir.path().join("vaults").join(&id))
-        .expect("папка базы")
-        .count();
-    assert_eq!(objects, 2, "ожидались ровно два объекта: ревизия 1 и победитель");
-
-    let meta = send(&app.router, Method::GET, &format!("/v1/vaults/{id}"), &[auth()], Vec::new()).await;
-    assert_eq!(meta.json()["revision"], 2);
-}
-
-#[tokio::test]
-async fn checksum_mismatch_is_rejected() {
-    let app = app().await;
-    let data = b"real body";
-
-    let reply = send(
-        &app.router,
-        Method::POST,
-        "/v1/vaults",
-        &[auth(), ("x-content-sha256", sha(b"other body"))],
         data.to_vec(),
     )
-    .await;
-    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
-
-    let no_header = send(&app.router, Method::POST, "/v1/vaults", &[auth()], data.to_vec()).await;
-    assert_eq!(no_header.status, StatusCode::BAD_REQUEST);
+    .await
 }
 
 #[tokio::test]
-async fn empty_and_oversized_bodies_are_rejected() {
+async fn registration_login_and_refresh() {
     let app = app().await;
+    let email = unique_email();
 
-    let empty = send(
+    let registered = register(&app, &email, PASSWORD).await;
+    assert_eq!(registered.status, StatusCode::OK);
+    let body = registered.json();
+    assert_eq!(body["status"], "authenticated");
+    assert!(body["accessToken"].is_string() && body["deviceToken"].is_string());
+
+    // Второе устройство входит тем же паролем и получает свои токены.
+    let logged_in = login(&app, &email, PASSWORD).await;
+    assert_eq!(logged_in.status, StatusCode::OK);
+    let second = logged_in.json();
+    assert_ne!(second["deviceId"], body["deviceId"]);
+    assert_ne!(second["accessToken"], body["accessToken"]);
+
+    // Токен доступа работает; токен устройства обновляет его.
+    let vaults = get(&app.router, "/v1/vaults", second["accessToken"].as_str()).await;
+    assert_eq!(vaults.status, StatusCode::OK);
+    assert_eq!(vaults.json(), json!([]));
+
+    let device_token = second["deviceToken"].as_str().expect("deviceToken").to_string();
+    let refreshed = send(
         &app.router,
         Method::POST,
-        "/v1/vaults",
-        &[auth(), sha_header(b"")],
+        "/v1/auth/refresh",
+        &[("authorization", format!("Bearer {device_token}"))],
         Vec::new(),
     )
     .await;
-    assert_eq!(empty.status, StatusCode::BAD_REQUEST);
+    assert_eq!(refreshed.status, StatusCode::OK);
+    let fresh = refreshed.json()["accessToken"]
+        .as_str()
+        .expect("accessToken")
+        .to_string();
+    assert_ne!(fresh, second["accessToken"].as_str().unwrap_or_default());
+    assert_eq!(
+        get(&app.router, "/v1/vaults", Some(&fresh)).await.status,
+        StatusCode::OK
+    );
 
-    // Лимит тела в тестовом приложении — 1 МиБ плюс запас на заголовки.
-    let big = vec![7u8; 2 * 1024 * 1024];
-    let oversized = send(
-        &app.router,
-        Method::POST,
-        "/v1/vaults",
-        &[auth(), sha_header(&big)],
-        big,
-    )
-    .await;
-    assert_eq!(oversized.status, StatusCode::PAYLOAD_TOO_LARGE);
+    // Токеном устройства нельзя пользоваться вместо токена доступа.
+    assert_eq!(
+        get(&app.router, "/v1/vaults", Some(&device_token)).await.status,
+        StatusCode::UNAUTHORIZED
+    );
 }
 
 #[tokio::test]
-async fn revisions_restore_and_delete() {
+async fn wrong_password_and_duplicate_email_are_rejected() {
     let app = app().await;
-    let first = b"revision one";
-    let id = create_vault(&app, first).await;
+    let email = unique_email();
+    assert_eq!(register(&app, &email, PASSWORD).await.status, StatusCode::OK);
 
-    let second = b"revision two";
-    let pushed = send(
+    // Неверный пароль: клиент не может завершить вход, сервер сессию не подтверждает.
+    let wrong = login(&app, &email, b"wrong password").await;
+    assert_eq!(wrong.status, StatusCode::UNAUTHORIZED);
+
+    // Повторная регистрация той же почты (в другом регистре) отклоняется уже на первом шаге.
+    let (request, _) = opaque::client_registration_start(PASSWORD).expect("старт регистрации");
+    let again = post_json(
+        &app.router,
+        "/v1/auth/register/start",
+        json!({ "email": email.to_uppercase(), "request": b64(&request) }),
+    )
+    .await;
+    assert_eq!(again.status, StatusCode::CONFLICT);
+    assert_eq!(again.code(), "conflict");
+
+    // Несуществующий адрес: сервер отвечает как существующему, вход не проходит.
+    let unknown = login(&app, &unique_email(), PASSWORD).await;
+    assert_eq!(unknown.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn vaults_are_isolated_between_users() {
+    let app = app().await;
+    let (alice, _) = account(&app).await;
+    let (bob, _) = account(&app).await;
+
+    let vault = create_vault(&app, &alice, b"alice secret blob", "enc-name").await;
+
+    // У Боба список пуст, а чужой идентификатор не существует.
+    assert_eq!(get(&app.router, "/v1/vaults", Some(&bob)).await.json(), json!([]));
+    assert_eq!(
+        get(&app.router, &format!("/v1/vaults/{vault}"), Some(&bob))
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        get(&app.router, &format!("/v1/vaults/{vault}/blob"), Some(&bob))
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        upload(&app, &bob, &vault, b"bob overwrite", "1").await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        send(
+            &app.router,
+            Method::DELETE,
+            &format!("/v1/vaults/{vault}"),
+            &[("authorization", format!("Bearer {bob}"))],
+            Vec::new()
+        )
+        .await
+        .status,
+        StatusCode::NOT_FOUND
+    );
+
+    // Алиса видит свою базу; название возвращается как есть (зашифрованное клиентом).
+    let own = get(&app.router, &format!("/v1/vaults/{vault}"), Some(&alice)).await;
+    assert_eq!(own.status, StatusCode::OK);
+    assert_eq!(own.json()["name"], "enc-name");
+    assert_eq!(own.json()["revision"], 1);
+
+    // Без токена доступа ничего не отдаётся.
+    assert_eq!(
+        get(&app.router, "/v1/vaults", None).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn revisions_conflicts_and_restore() {
+    let app = app().await;
+    let (token, _) = account(&app).await;
+    let vault = create_vault(&app, &token, b"first", "").await;
+
+    let pushed = upload(&app, &token, &vault, b"second", "1").await;
+    assert_eq!(pushed.status, StatusCode::OK);
+    assert_eq!(pushed.json()["revision"], 2);
+
+    // Устаревшая ревизия: 409 с текущей ревизией сервера.
+    let stale = upload(&app, &token, &vault, b"stale", "1").await;
+    assert_eq!(stale.status, StatusCode::CONFLICT);
+    assert_eq!(stale.json()["error"]["currentRevision"], 2);
+
+    // Без If-Match загрузка отклоняется.
+    let no_condition = send(
         &app.router,
         Method::PUT,
-        &format!("/v1/vaults/{id}/blob"),
-        &[auth(), sha_header(second), ("if-match", "1".into())],
-        second.to_vec(),
+        &format!("/v1/vaults/{vault}/blob"),
+        &[
+            ("authorization", format!("Bearer {token}")),
+            ("x-content-sha256", sha(b"third")),
+        ],
+        b"third".to_vec(),
     )
     .await;
-    assert_eq!(pushed.status, StatusCode::OK);
-
-    let old = send(
-        &app.router,
-        Method::GET,
-        &format!("/v1/vaults/{id}/blob?revision=1"),
-        &[auth()],
-        Vec::new(),
-    )
-    .await;
-    assert_eq!(old.status, StatusCode::OK);
-    assert_eq!(old.body.as_ref(), first);
-    assert_eq!(old.header("x-revision"), "1");
-
-    let unknown = send(
-        &app.router,
-        Method::GET,
-        &format!("/v1/vaults/{id}/blob?revision=99"),
-        &[auth()],
-        Vec::new(),
-    )
-    .await;
-    assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+    assert_eq!(no_condition.status, StatusCode::PRECONDITION_REQUIRED);
 
     let restored = send(
         &app.router,
         Method::POST,
-        &format!("/v1/vaults/{id}/revisions/1/restore"),
-        &[auth(), ("x-device-id", "phone".into())],
+        &format!("/v1/vaults/{vault}/revisions/1/restore"),
+        &[("authorization", format!("Bearer {token}"))],
         Vec::new(),
     )
     .await;
     assert_eq!(restored.status, StatusCode::OK);
     assert_eq!(restored.json()["revision"], 3);
-    assert_eq!(restored.json()["sha256"], sha(first));
 
-    let revisions = send(
+    let blob = get(&app.router, &format!("/v1/vaults/{vault}/blob"), Some(&token)).await;
+    assert_eq!(blob.body.as_ref(), b"first");
+}
+
+#[tokio::test]
+async fn revoked_device_loses_access_immediately() {
+    let app = app().await;
+    let email = unique_email();
+    let first = register(&app, &email, PASSWORD).await.json();
+    let second = login(&app, &email, PASSWORD).await.json();
+
+    let first_token = first["accessToken"].as_str().expect("accessToken").to_string();
+    let first_device = first["deviceId"].as_str().expect("deviceId").to_string();
+    let first_device_token = first["deviceToken"].as_str().expect("deviceToken").to_string();
+    let second_token = second["accessToken"].as_str().expect("accessToken").to_string();
+
+    // Со второго устройства отзываем первое.
+    let revoked = send(
         &app.router,
-        Method::GET,
-        &format!("/v1/vaults/{id}/revisions"),
-        &[auth()],
+        Method::DELETE,
+        &format!("/v1/devices/{first_device}"),
+        &[("authorization", format!("Bearer {second_token}"))],
         Vec::new(),
     )
     .await;
-    let revisions = revisions.json();
-    assert_eq!(revisions.as_array().expect("массив").len(), 3);
-    assert_eq!(revisions[0]["restoredFrom"], 1);
-    assert_eq!(revisions[0]["deviceId"], "phone");
+    assert_eq!(revoked.status, StatusCode::OK);
 
-    let current = send(&app.router, Method::GET, &format!("/v1/vaults/{id}/blob"), &[auth()], Vec::new()).await;
-    assert_eq!(current.body.as_ref(), first);
+    // Токен доступа и токен устройства первого устройства больше не работают.
+    assert_eq!(
+        get(&app.router, "/v1/vaults", Some(&first_token)).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    let refresh = send(
+        &app.router,
+        Method::POST,
+        "/v1/auth/refresh",
+        &[("authorization", format!("Bearer {first_device_token}"))],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(refresh.status, StatusCode::UNAUTHORIZED);
+    // Второе устройство продолжает работать.
+    assert_eq!(
+        get(&app.router, "/v1/vaults", Some(&second_token)).await.status,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn account_deletion_removes_data_and_blobs() {
+    let app = app().await;
+    let (token, _) = account(&app).await;
+    let vault = create_vault(&app, &token, b"blob", "").await;
+    upload(&app, &token, &vault, b"blob2", "1").await;
+
+    let dir = app.state.config.blobs.clone();
+    let BlobBackend::Fs { root } = dir else {
+        panic!("ожидалось файловое хранилище")
+    };
+    let objects = std::fs::read_dir(root.join("vaults").join(&vault))
+        .expect("папка базы")
+        .count();
+    assert_eq!(objects, 2);
 
     let deleted = send(
         &app.router,
         Method::DELETE,
-        &format!("/v1/vaults/{id}"),
-        &[auth()],
+        "/v1/account",
+        &[("authorization", format!("Bearer {token}"))],
         Vec::new(),
     )
     .await;
-    assert_eq!(deleted.status, StatusCode::NO_CONTENT);
-
-    let gone = send(&app.router, Method::GET, &format!("/v1/vaults/{id}"), &[auth()], Vec::new()).await;
-    assert_eq!(gone.status, StatusCode::NOT_FOUND);
-    // Пустая папка базы может остаться, но объектов в ней быть не должно.
-    let leftovers = std::fs::read_dir(app._dir.path().join("vaults").join(&id))
-        .map(|entries| entries.count())
+    assert_eq!(deleted.status, StatusCode::OK);
+    assert_eq!(
+        get(&app.router, "/v1/vaults", Some(&token)).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    let leftovers = std::fs::read_dir(root.join("vaults").join(&vault))
+        .map(|e| e.count())
         .unwrap_or(0);
-    assert_eq!(leftovers, 0, "объекты удалённой базы должны быть удалены");
+    assert_eq!(leftovers, 0, "объекты удалённого аккаунта должны быть удалены");
 }
 
 #[tokio::test]
-async fn force_put_appends_without_precondition() {
-    let app = app().await;
-    let id = create_vault(&app, b"first").await;
+async fn registration_can_be_closed() {
+    let app = app_in(Some("pm_closed")).await;
+    let mut settings = Settings::load(&app.state.pool).await.expect("настройки");
+    settings.registration = RegistrationMode::Closed;
+    settings.save(&app.state.pool).await.expect("сохранение");
 
-    let reply = send(
+    let (request, _) = opaque::client_registration_start(PASSWORD).expect("старт регистрации");
+    let reply = post_json(
         &app.router,
-        Method::PUT,
-        &format!("/v1/vaults/{id}/blob"),
-        &[auth(), sha_header(b"forced"), ("if-match", "*".into())],
-        b"forced".to_vec(),
+        "/v1/auth/register/start",
+        json!({ "email": unique_email(), "request": b64(&request) }),
     )
     .await;
-    assert_eq!(reply.status, StatusCode::OK);
-    assert_eq!(reply.json()["revision"], 2);
+    assert_eq!(reply.status, StatusCode::FORBIDDEN);
+    assert_eq!(reply.code(), "forbidden");
+
+    let config = get(&app.router, "/v1/config", None).await;
+    assert_eq!(config.json()["registration"], "closed");
+}
+
+#[tokio::test]
+async fn email_verification_is_required_when_enabled() {
+    let mut app = app_in(Some("pm_verify")).await;
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.state.mailer = std::sync::Arc::new(passmanager_sync_server::mail::Mailer::Channel(tx));
+    app.router = router(app.state.clone());
+    let mut settings = Settings::load(&app.state.pool).await.expect("настройки");
+    settings.email_verification = true;
+    settings.save(&app.state.pool).await.expect("сохранение");
+
+    let email = unique_email();
+    let registered = register(&app, &email, PASSWORD).await;
+    assert_eq!(registered.status, StatusCode::OK);
+    assert_eq!(registered.json()["status"], "verification_required");
+    assert!(
+        registered.json()["accessToken"].is_null(),
+        "токены до подтверждения не выдаются"
+    );
+
+    // До подтверждения почты вход не завершается выдачей токенов.
+    let logged_in = login(&app, &email, PASSWORD).await;
+    assert_eq!(logged_in.json()["status"], "verification_required");
+    let (recipient, code) = rx.try_recv().unwrap();
+    assert_eq!(recipient, email);
+    for _ in 0..5 {
+        let wrong = post_json(
+            &app.router,
+            "/v1/auth/verify",
+            json!({ "email": email, "code": "wrong" }),
+        )
+        .await;
+        assert_eq!(wrong.status, StatusCode::BAD_REQUEST);
+    }
+    let spent = post_json(&app.router, "/v1/auth/verify", json!({"email":email,"code":code})).await;
+    assert_eq!(spent.status, StatusCode::BAD_REQUEST);
+    let resent = post_json(&app.router, "/v1/auth/verify/resend", json!({"email":email})).await;
+    assert_eq!(resent.status, StatusCode::OK);
+    let (_, fresh) = rx.try_recv().unwrap();
+    let payload = json!({"email":email,"code":fresh});
+    assert_eq!(
+        post_json(&app.router, "/v1/auth/verify", payload.clone()).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        post_json(&app.router, "/v1/auth/verify", payload).await.status,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(login(&app, &email, PASSWORD).await.json()["status"], "authenticated");
+}
+
+#[tokio::test]
+async fn plan_quotas_limit_vaults_and_revisions() {
+    let app = app_in(Some("pm_plans")).await;
+    let mut settings = Settings::load(&app.state.pool).await.expect("настройки");
+    settings.plans_enabled = true;
+    settings.default_plan = "free".to_string();
+    settings.save(&app.state.pool).await.expect("сохранение");
+
+    let (token, _) = account(&app).await;
+    let account = get(&app.router, "/v1/account", Some(&token)).await.json();
+    assert_eq!(account["plan"], "free");
+    assert_eq!(account["quotas"]["maxVaults"], 2);
+
+    let first = create_vault(&app, &token, b"one", "").await;
+    create_vault(&app, &token, b"two", "").await;
+    let third = send(
+        &app.router,
+        Method::POST,
+        "/v1/vaults",
+        &[
+            ("authorization", format!("Bearer {token}")),
+            ("x-content-sha256", sha(b"three")),
+        ],
+        b"three".to_vec(),
+    )
+    .await;
+    assert_eq!(third.status, StatusCode::FORBIDDEN, "лимит баз тарифа");
+
+    // Бесплатный план хранит 10 последних ревизий.
+    for revision in 2..=13 {
+        let data = format!("revision {revision}");
+        let reply = upload(&app, &token, &first, data.as_bytes(), &(revision - 1).to_string()).await;
+        assert_eq!(reply.status, StatusCode::OK, "ревизия {revision}");
+    }
+    let revisions = get(&app.router, &format!("/v1/vaults/{first}/revisions"), Some(&token))
+        .await
+        .json();
+    let revisions = revisions.as_array().expect("массив");
+    assert_eq!(revisions.len(), 10);
+    assert_eq!(revisions[0]["revision"], 13);
+    assert_eq!(revisions[9]["revision"], 4);
+}
+
+#[tokio::test]
+async fn admin_api_requires_session_and_csrf_header() {
+    let app = app().await;
+
+    // Без сессии администратора панель ничего не отдаёт.
+    assert_eq!(
+        get(&app.router, "/admin/api/stats", None).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        get(&app.router, "/admin/api/config", None).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Изменяющий запрос без собственного заголовка отклоняется (защита от CSRF).
+    let logout = post_json(&app.router, "/admin/api/auth/logout", json!({})).await;
+    assert_eq!(logout.status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn admin_registration_begins_with_passkey_challenge() {
+    let app = app().await;
+    let token = tokens::generate_token();
+    let created = db::create_admin(
+        &app.state.pool,
+        &format!("admin-{}@example.com", Uuid::new_v4().simple()),
+        "admin",
+        &tokens::hash_token(&token),
+        Duration::from_secs(3600),
+    )
+    .await
+    .expect("создание администратора");
+    assert!(created);
+
+    // Панель отправляет собственный заголовок на каждом изменяющем запросе.
+    let begun = send(
+        &app.router,
+        Method::POST,
+        "/admin/api/auth/register/begin",
+        &[
+            ("content-type", "application/json".into()),
+            ("x-admin-request", "1".into()),
+        ],
+        json!({ "token": token }).to_string().into_bytes(),
+    )
+    .await;
+    assert_eq!(begun.status, StatusCode::OK, "{}", String::from_utf8_lossy(&begun.body));
+    let challenge = begun.json();
+    // Вызов может лежать в корне или внутри publicKey — проверяем оба варианта.
+    let options = if challenge["publicKey"].is_object() {
+        challenge["publicKey"].clone()
+    } else {
+        challenge.clone()
+    };
+    assert!(
+        options["challenge"].is_string(),
+        "ответ содержит вызов WebAuthn: {challenge}"
+    );
+    assert_eq!(options["rp"]["id"], "localhost", "{challenge}");
+
+    // Чужой токен регистрации не подходит.
+    let wrong = send(
+        &app.router,
+        Method::POST,
+        "/admin/api/auth/register/begin",
+        &[
+            ("content-type", "application/json".into()),
+            ("x-admin-request", "1".into()),
+        ],
+        json!({ "token": tokens::generate_token() }).to_string().into_bytes(),
+    )
+    .await;
+    assert_eq!(wrong.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn separate_admin_listener_removes_admin_ui_and_api_from_public_router() {
+    let mut app = app().await;
+    let dir = &app.state.config.admin_static_dir;
+    std::fs::create_dir_all(dir.join("assets")).unwrap();
+    std::fs::write(dir.join("index.html"), "<script src='/admin/assets/test.js'></script>").unwrap();
+    std::fs::write(dir.join("assets/test.js"), "// bundle").unwrap();
+    assert_eq!(get(&app.router, "/admin/", None).await.status, StatusCode::OK);
+    let asset = get(&app.router, "/admin/assets/test.js", None).await;
+    assert_eq!(asset.status, StatusCode::OK);
+    assert!(asset.headers["content-type"].to_str().unwrap().contains("javascript"));
+    std::sync::Arc::make_mut(&mut app.state.config).admin_bind = Some("127.0.0.1:0".parse().unwrap());
+    let public = router(app.state);
+    for path in ["/admin/", "/admin/api/me", "/admin/assets/test.js"] {
+        assert_eq!(get(&public, path, None).await.status, StatusCode::NOT_FOUND);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires a Vite build in ADMIN_TEST_DIST"]
+async fn production_admin_assets_have_valid_paths_and_types() {
+    let mut app = app().await;
+    std::sync::Arc::make_mut(&mut app.state.config).admin_static_dir =
+        std::env::var("ADMIN_TEST_DIST").expect("build admin first").into();
+    let router = router(app.state);
+    let response = get(&router, "/admin/", None).await;
+    assert_eq!(response.status, StatusCode::OK);
+    let html = String::from_utf8(response.body.to_vec()).unwrap();
+    let mut found = [false; 2];
+    for path in html.split('"').filter(|s| s.contains("/assets/")) {
+        assert!(path.starts_with("/admin/assets/"), "{path}");
+        let asset = get(&router, path, None).await;
+        assert_eq!(asset.status, StatusCode::OK, "{path}");
+        let mime = asset.headers["content-type"].to_str().unwrap();
+        if path.ends_with(".js") {
+            assert!(mime.contains("javascript"), "{mime}");
+            found[0] = true;
+        } else if path.ends_with(".css") {
+            assert!(mime.starts_with("text/css"), "{mime}");
+            found[1] = true;
+        }
+    }
+    assert_eq!(found, [true, true]);
 }

@@ -133,9 +133,7 @@ export function EntryDetail({
             Срок действия записи истёк {detail.expiresAt ? formatDate(detail.expiresAt) : ""}. Пароль стоит обновить.
           </Banner>
         ) : null}
-        {detail.inRecycleBin ? (
-          <Banner tone="muted">Запись в корзине. Удаление отсюда окончательное.</Banner>
-        ) : null}
+        {detail.inRecycleBin ? <Banner tone="muted">Запись в корзине. Удаление отсюда окончательное.</Banner> : null}
 
         <dl className="mt-5 divide-y divide-border rounded-lg border border-border">
           <FieldRow label="Логин" value={detail.username} onCopy={() => onCopy(detail.username, "Логин", false)} />
@@ -181,10 +179,7 @@ export function EntryDetail({
         {addressFields.length > 0 ? <AddressSection fields={addressFields} onCopy={onCopy} /> : null}
 
         {seedField ? (
-          <SeedPhraseSection
-            value={seedField.value}
-            onCopy={() => onCopy(seedField.value, "Seed-фраза", true)}
-          />
+          <SeedPhraseSection value={seedField.value} onCopy={() => onCopy(seedField.value, "Seed-фраза", true)} />
         ) : null}
 
         {walletFields.length > 0 ? (
@@ -196,6 +191,7 @@ export function EntryDetail({
                   key={field.key}
                   label={fieldByKey(field.key)?.label ?? field.key}
                   value={field.value}
+                  secret={field.protected}
                   onCopy={() => onCopy(field.value, fieldByKey(field.key)?.label ?? field.key, field.protected)}
                 />
               ))}
@@ -342,11 +338,21 @@ function FieldRow({ label, value, secret = false, onCopy, onOpen }: FieldRowProp
             aria-label={revealed ? "Скрыть значение" : "Показать значение"}
             title={revealed ? "Скрыть" : "Показать"}
           >
-            {revealed ? <EyeOff className="h-4 w-4" aria-hidden="true" /> : <Eye className="h-4 w-4" aria-hidden="true" />}
+            {revealed ? (
+              <EyeOff className="h-4 w-4" aria-hidden="true" />
+            ) : (
+              <Eye className="h-4 w-4" aria-hidden="true" />
+            )}
           </Button>
         ) : null}
         {onOpen ? (
-          <Button variant="ghost" size="icon" onClick={onOpen} aria-label="Открыть в браузере" title="Открыть в браузере">
+          <Button
+            variant="ghost"
+            size="icon"
+            onClick={onOpen}
+            aria-label="Открыть в браузере"
+            title="Открыть в браузере"
+          >
             <ExternalLink className="h-4 w-4" aria-hidden="true" />
           </Button>
         ) : null}
@@ -400,7 +406,9 @@ function CardSection({ fields, onCopy }: { fields: CustomField[]; onCopy: CopyHa
     <section className="mt-5">
       <h3 className="mb-1.5 text-xs font-medium text-muted-foreground">Банковская карта</h3>
       <dl className="divide-y divide-border rounded-lg border border-border">
-        {number ? <CardNumberRow value={number.value} onCopy={() => onCopy(number.value, "Номер карты", true)} /> : null}
+        {number ? (
+          <CardNumberRow value={number.value} onCopy={() => onCopy(number.value, "Номер карты", true)} />
+        ) : null}
         {rest.map((field) => (
           <FieldRow
             key={field.key}
@@ -437,7 +445,11 @@ function CardNumberRow({ value, onCopy }: { value: string; onCopy: () => void })
           aria-label={revealed ? "Скрыть номер карты" : "Показать номер карты"}
           title={revealed ? "Скрыть" : "Показать"}
         >
-          {revealed ? <EyeOff className="h-4 w-4" aria-hidden="true" /> : <Eye className="h-4 w-4" aria-hidden="true" />}
+          {revealed ? (
+            <EyeOff className="h-4 w-4" aria-hidden="true" />
+          ) : (
+            <Eye className="h-4 w-4" aria-hidden="true" />
+          )}
         </Button>
         <CopyButton label="Номер карты" onCopy={onCopy} />
       </div>
@@ -454,7 +466,17 @@ function AddressSection({ fields, onCopy }: { fields: CustomField[]; onCopy: Cop
     <section className="mt-5">
       <div className="mb-1.5 flex items-center justify-between">
         <h3 className="text-xs font-medium text-muted-foreground">Адрес</h3>
-        <Button variant="ghost" size="sm" onClick={() => onCopy(formatted, "Адрес", false)}>
+        <Button
+          variant="ghost"
+          size="sm"
+          onClick={() =>
+            onCopy(
+              formatted,
+              "Адрес",
+              fields.some((field) => field.protected),
+            )
+          }
+        >
           <Copy className="h-3.5 w-3.5" aria-hidden="true" />
           Скопировать адрес
         </Button>
@@ -465,7 +487,8 @@ function AddressSection({ fields, onCopy }: { fields: CustomField[]; onCopy: Cop
             key={field.key}
             label={typedLabel(field)}
             value={field.value}
-            onCopy={() => onCopy(field.value, typedLabel(field), false)}
+            secret={field.protected}
+            onCopy={() => onCopy(field.value, typedLabel(field), field.protected)}
           />
         ))}
       </dl>
@@ -493,7 +516,11 @@ function SeedPhraseSection({ value, onCopy }: { value: string; onCopy: () => voi
             onClick={() => setRevealed((current) => !current)}
             aria-label={revealed ? "Скрыть seed-фразу" : "Показать seed-фразу"}
           >
-            {revealed ? <EyeOff className="h-3.5 w-3.5" aria-hidden="true" /> : <Eye className="h-3.5 w-3.5" aria-hidden="true" />}
+            {revealed ? (
+              <EyeOff className="h-3.5 w-3.5" aria-hidden="true" />
+            ) : (
+              <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+            )}
             {revealed ? "Скрыть" : "Показать"}
           </Button>
           <Button variant="ghost" size="sm" onClick={onCopy} aria-label="Скопировать seed-фразу">
@@ -549,9 +576,7 @@ function TotpRow({
           <span className="text-sm text-destructive">{error}</span>
         ) : code ? (
           <span className="flex items-center gap-2">
-            <span className="font-mono text-lg font-semibold tracking-wider tabular-nums">
-              {formatTotp(code.code)}
-            </span>
+            <span className="font-mono text-lg font-semibold tracking-wider tabular-nums">{formatTotp(code.code)}</span>
             <TotpRing remaining={code.remaining} period={code.period} />
             <span className="font-mono text-xs text-muted-foreground tabular-nums">{code.remaining} с</span>
           </span>
@@ -572,4 +597,3 @@ function TotpRow({
     </div>
   );
 }
-

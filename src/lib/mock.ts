@@ -361,6 +361,7 @@ export function createMockApi(): Api {
       vault: vault.info,
       root,
       entries: vault.entries.map((entry) => summary(vault, entry)),
+      recycleBinEnabled: Boolean(bin),
       recycleBinId: vault.groups.find((group) => group.isRecycleBin)?.id ?? null,
     };
   };
@@ -384,7 +385,8 @@ export function createMockApi(): Api {
     entry.kind = input.kind ?? null;
   };
 
-  const copy = <T,>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
+  const drafts = new Map<string, string>();
+  const copy = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
 
   return {
     listVaults: async () => vaults.map((vault) => copy(vault.info)),
@@ -392,10 +394,19 @@ export function createMockApi(): Api {
     addVault: async (path) => {
       const existing = vaults.find((vault) => vault.info.path === path);
       if (existing) return copy(existing.info);
-      const name = path.split("/").pop()?.replace(/\.kdbx$/i, "") ?? "База";
-      const vault = makeVault(uid("vault"), name, "KDBX4.1", false, [
-        { id: uid("g"), name: "Root", parentId: null, isRecycleBin: false },
-      ], []);
+      const name =
+        path
+          .split("/")
+          .pop()
+          ?.replace(/\.kdbx$/i, "") ?? "База";
+      const vault = makeVault(
+        uid("vault"),
+        name,
+        "KDBX4.1",
+        false,
+        [{ id: uid("g"), name: "Root", parentId: null, isRecycleBin: false }],
+        [],
+      );
       vault.info.path = path;
       vaults.push(vault);
       return copy(vault.info);
@@ -426,7 +437,9 @@ export function createMockApi(): Api {
       const vault = find(id);
       if (password.trim() === "") fail("wrong_password", "Неверный пароль");
       vault.info.locked = false;
-      return snapshot(vault);
+      const editorDraft = drafts.get(id);
+      drafts.delete(id);
+      return { ...snapshot(vault), editorDraft };
     },
 
     lockVault: async (id) => {
@@ -434,6 +447,12 @@ export function createMockApi(): Api {
       vault.info.locked = true;
       vault.info.dirty = false;
       return copy(vault.info);
+    },
+
+    idleLock: async (id, editor) => {
+      if (id && editor) drafts.set(id, editor);
+      for (const vault of vaults) vault.info.locked = true;
+      return vaults.map((vault) => copy(vault.info));
     },
 
     lockAllVaults: async () => {
@@ -473,9 +492,13 @@ export function createMockApi(): Api {
       return detail(vault, entry);
     },
 
-    updateEntry: async (vaultId, entryId, input) => {
+    updateEntry: async (vaultId, entryId, input, groupId) => {
       const vault = unlocked(vaultId);
       const entry = entryOf(vault, entryId);
+      if (groupId) {
+        if (!vault.groups.some((group) => group.id === groupId)) fail("not_found", "Не найдено: группа");
+        entry.groupId = groupId;
+      }
       entry.history.unshift({
         index: 0,
         modified: entry.modified,
@@ -567,7 +590,11 @@ export function createMockApi(): Api {
 
     saveVaultAs: async (id, path) => {
       const vault = unlocked(id);
-      const name = path.split("/").pop()?.replace(/\.kdbx$/i, "") ?? "Копия";
+      const name =
+        path
+          .split("/")
+          .pop()
+          ?.replace(/\.kdbx$/i, "") ?? "Копия";
       const copyVault = makeVault(uid("vault"), name, "KDBX4.1", true, copy(vault.groups), copy(vault.entries));
       copyVault.info.path = path;
       vaults.push(copyVault);
@@ -581,13 +608,16 @@ export function createMockApi(): Api {
       for (const vault of vaults) {
         if (vault.info.locked) continue;
         for (const entry of vault.entries) {
+          if (inBin(vault, entry.groupId)) continue;
           const haystack = [
             entry.title,
             entry.username,
             entry.url,
             entry.notes,
             ...entry.tags,
-            ...entry.custom.map((field) => `${field.key} ${field.value}`),
+            ...entry.custom
+              .filter((field) => !field.protected && !["PIN", "CVV", "Card number", "Seed phrase"].includes(field.key))
+              .map((field) => `${field.key} ${field.value}`),
           ]
             .join(" ")
             .toLowerCase();
@@ -596,7 +626,7 @@ export function createMockApi(): Api {
           }
         }
       }
-      return hits;
+      return hits.slice(0, 300);
     },
 
     totpCode: async (vaultId, entryId) => {
@@ -677,9 +707,32 @@ export function createMockApi(): Api {
     },
 
     // Облачной синхронизации в демо-режиме нет: настоящего сервера и файлов здесь не существует.
-    syncConfig: async () => ({ serverUrl: null, hasToken: false, deviceId: "mock-device", vaults: [] }),
+    syncConfig: async () => ({ serverUrl: null, account: null, deviceId: "mock-device", vaults: [] }),
     syncSetServer: async () => fail("sync_network", "Облачная синхронизация доступна только в приложении"),
+    syncRegister: async () => fail("sync_network", "Облачная синхронизация доступна только в приложении"),
+    syncLogin: async () => fail("sync_network", "Облачная синхронизация доступна только в приложении"),
+    syncLogout: async () => {
+      // Нечего делать.
+    },
+    syncVerifyEmail: async () => fail("sync_network", "Облачная синхронизация доступна только в приложении"),
+    syncResendCode: async () => fail("sync_network", "Облачная синхронизация доступна только в приложении"),
+    syncAccount: async () => fail("sync_not_logged_in", "Облачная синхронизация доступна только в приложении"),
+    syncDeleteAccount: async () => {
+      // Нечего удалять.
+    },
+    syncDevices: async () => [],
+    syncRenameDevice: async () => {
+      // Устройств нет.
+    },
+    syncRevokeDevice: async () => {
+      // Устройств нет.
+    },
+    syncRevokeOthers: async () => {
+      // Устройств нет.
+    },
     syncLink: async () => fail("sync_not_configured", "Облачная синхронизация доступна только в приложении"),
+    syncResolve: async () => fail("sync_network", "Только в приложении"),
+    syncDownload: async () => fail("sync_network", "Только в приложении"),
     syncAttach: async () => fail("sync_not_configured", "Облачная синхронизация доступна только в приложении"),
     syncRemoteVaults: async () => [],
     syncUnlink: async () => {

@@ -1,22 +1,11 @@
-//! HTTP API версии 1.
+//! HTTP API версии 1: базы пользователя, публичная конфигурация, проверка живости.
 //!
-//! | Метод | Путь | Назначение |
-//! | --- | --- | --- |
-//! | GET | /v1/health | проверка живости |
-//! | GET | /v1/config | публичная конфигурация |
-//! | POST | /v1/vaults | создать базу (тело — первый блоб) |
-//! | GET | /v1/vaults | список баз |
-//! | GET | /v1/vaults/{id} | метаданные базы |
-//! | GET | /v1/vaults/{id}/blob | блоб (по умолчанию текущая ревизия) |
-//! | PUT | /v1/vaults/{id}/blob | новая ревизия, `If-Match: N` или `If-Match: *` |
-//! | GET | /v1/vaults/{id}/revisions | история ревизий |
-//! | POST | /v1/vaults/{id}/revisions/{n}/restore | восстановить ревизию |
-//! | DELETE | /v1/vaults/{id} | удалить базу |
+//! Все маршруты баз работают только с данными владельца запроса. Содержимое
+//! баз сервер не расшифровывает: он хранит готовые зашифрованные файлы KDBX.
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Extension, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
-use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -24,37 +13,39 @@ use chrono::{DateTime, Utc};
 use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
+use crate::api_auth::quotas_for;
+use crate::auth::Auth;
 use crate::db::{self, Append, RevisionRow, VaultRow};
 use crate::error::{ApiError, ApiResult};
+use crate::settings::{Quotas, RegistrationMode, Settings};
 use crate::storage::StorageError;
 use crate::AppState;
 
 pub const HEADER_SHA256: &str = "x-content-sha256";
-pub const HEADER_DEVICE: &str = "x-device-id";
 pub const HEADER_NAME: &str = "x-vault-name";
 pub const HEADER_REVISION: &str = "x-revision";
 
-pub fn router(state: AppState) -> Router {
-    let protected = Router::new()
+const MAX_NAME_LEN: usize = 1024;
+
+pub fn public_router() -> Router<AppState> {
+    Router::new()
+        .route("/v1/health", get(health))
+        .route("/v1/config", get(public_config))
+}
+
+pub fn protected_router(state: &AppState) -> Router<AppState> {
+    // Запас на заголовки и служебные байты сверх размера блоба.
+    let body_limit = state.config.max_blob_bytes.saturating_add(64 * 1024);
+
+    Router::new()
         .route("/v1/vaults", post(create_vault).get(list_vaults))
         .route("/v1/vaults/{id}", get(get_vault).delete(delete_vault))
         .route("/v1/vaults/{id}/blob", get(get_blob).put(put_blob))
         .route("/v1/vaults/{id}/revisions", get(list_revisions))
         .route("/v1/vaults/{id}/revisions/{revision}/restore", post(restore_revision))
-        .route_layer(middleware::from_fn_with_state(state.clone(), require_token));
-
-    // Запас на заголовки и служебные байты сверх размера блоба.
-    let body_limit = state.config.max_blob_bytes.saturating_add(64 * 1024);
-
-    Router::new()
-        .route("/v1/health", get(health))
-        .route("/v1/config", get(public_config))
-        .merge(protected)
         .layer(DefaultBodyLimit::max(body_limit))
-        .with_state(state)
 }
 
 // --- DTO ---
@@ -63,6 +54,7 @@ pub fn router(state: AppState) -> Router {
 #[serde(rename_all = "camelCase")]
 pub struct VaultMeta {
     pub id: Uuid,
+    /// Название, зашифрованное клиентом.
     pub name: String,
     pub revision: i64,
     pub size: i64,
@@ -113,8 +105,11 @@ impl From<RevisionRow> for RevisionMeta {
 #[serde(rename_all = "camelCase")]
 struct PublicConfig {
     api_version: u32,
-    /// На этапе 0 аккаунтов нет: доступ по общему токену.
-    accounts: bool,
+    registration: RegistrationMode,
+    email_verification: bool,
+    plans_enabled: bool,
+    maintenance: bool,
+    features: crate::settings::Features,
     max_blob_bytes: usize,
     server_version: &'static str,
 }
@@ -175,19 +170,11 @@ fn parse_if_match(headers: &HeaderMap) -> ApiResult<Option<i64>> {
         .ok_or_else(|| ApiError::BadRequest(format!("Некорректный If-Match: {raw}")))
 }
 
-fn device_id(headers: &HeaderMap) -> String {
-    let raw = header_str(headers, HEADER_DEVICE).unwrap_or_default();
-    let cleaned: String = raw
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-        .take(64)
-        .collect();
-    if cleaned.is_empty() { "unknown".to_string() } else { cleaned }
-}
-
-fn decode_name(headers: &HeaderMap) -> String {
+/// Название базы приходит зашифрованным клиентом; сервер только проверяет длину.
+fn decode_name(headers: &HeaderMap) -> ApiResult<String> {
     let raw = header_str(headers, HEADER_NAME).unwrap_or_default();
-    percent_decode_str(raw).decode_utf8_lossy().trim().chars().take(200).collect()
+    let name: String = percent_decode_str(raw).decode_utf8_lossy().trim().chars().take(MAX_NAME_LEN).collect();
+    Ok(name)
 }
 
 /// Ключ объекта в хранилище. Ревизия в ключе не участвует: номер ревизии
@@ -197,17 +184,23 @@ fn object_key(vault_id: Uuid) -> String {
     format!("vaults/{vault_id}/{}.kdbx", Uuid::new_v4())
 }
 
-fn check_size(state: &AppState, size: usize) -> ApiResult<()> {
+fn check_size(state: &AppState, quotas: Quotas, size: usize) -> ApiResult<()> {
     if size == 0 {
         return Err(ApiError::BadRequest("Пустой файл".into()));
     }
-    if size > state.config.max_blob_bytes {
-        return Err(ApiError::TooLarge(format!(
-            "Файл {} байт больше допустимых {} байт",
-            size, state.config.max_blob_bytes
-        )));
+    let limit = if quotas.max_vault_bytes > 0 {
+        quotas.max_vault_bytes as usize
+    } else {
+        state.config.max_blob_bytes
+    };
+    if size > limit {
+        return Err(ApiError::TooLarge(format!("Файл {size} байт больше допустимых {limit} байт")));
     }
     Ok(())
+}
+
+fn not_found_vault(id: Uuid) -> ApiError {
+    ApiError::NotFound(format!("База {id} не найдена"))
 }
 
 async fn load_blob(state: &AppState, revision: &RevisionRow) -> ApiResult<Bytes> {
@@ -225,11 +218,54 @@ async fn load_blob(state: &AppState, revision: &RevisionRow) -> ApiResult<Bytes>
     Ok(data)
 }
 
-fn not_found_vault(id: Uuid) -> ApiError {
-    ApiError::NotFound(format!("База {id} не найдена"))
+/// Удаляет ревизии, выходящие за пределы квоты тарифа.
+async fn prune(state: &AppState, vault_id: Uuid, quotas: Quotas) {
+    let expired = match db::expired_revisions(&state.pool, vault_id, quotas.max_revisions, quotas.retention_days).await {
+        Ok(expired) => expired,
+        Err(error) => {
+            tracing::warn!(%vault_id, %error, "не удалось определить устаревшие ревизии");
+            return;
+        }
+    };
+    if expired.is_empty() {
+        return;
+    }
+
+    let revisions: Vec<i64> = expired.iter().map(|(revision, _)| *revision).collect();
+    if let Err(error) = db::delete_revisions(&state.pool, vault_id, &revisions).await {
+        tracing::warn!(%vault_id, %error, "не удалось удалить устаревшие ревизии");
+        return;
+    }
+    for (_, key) in expired {
+        if let Err(error) = state.blobs.delete(&key).await {
+            tracing::warn!(%key, %error, "не удалось удалить объект устаревшей ревизии");
+        }
+    }
 }
 
-// --- Обработчики ---
+async fn user_quotas(state: &AppState, auth: &Auth) -> ApiResult<Quotas> {
+    let settings = Settings::load(&state.pool).await?;
+    quotas_for(state, &settings, &auth.plan_id).await
+}
+
+fn upload_rate_limit(state: &AppState, settings: &Settings, auth: &Auth) -> ApiResult<()> {
+    if state
+        .limiter
+        .allow(&format!("upload:{}", auth.user_id), settings.rate_limits.upload_per_minute)
+    {
+        Ok(())
+    } else {
+        Err(ApiError::TooManyRequests("Слишком много загрузок. Подождите минуту.".into()))
+    }
+}
+
+async fn audit(state: &AppState, auth: &Auth, action: &str, details: serde_json::Value) {
+    if let Err(error) = db::audit(&state.pool, Some(auth.user_id), Some(auth.device_id), action, details).await {
+        tracing::warn!(%error, action, "не удалось записать в журнал");
+    }
+}
+
+// --- Публичные маршруты ---
 
 async fn health(State(state): State<AppState>) -> ApiResult<Json<serde_json::Value>> {
     sqlx::query("SELECT 1")
@@ -239,48 +275,48 @@ async fn health(State(state): State<AppState>) -> ApiResult<Json<serde_json::Val
     Ok(Json(serde_json::json!({ "status": "ok" })))
 }
 
-async fn public_config(State(state): State<AppState>) -> Json<PublicConfig> {
-    Json(PublicConfig {
+async fn public_config(State(state): State<AppState>) -> ApiResult<Json<PublicConfig>> {
+    let settings = Settings::load(&state.pool).await?;
+    Ok(Json(PublicConfig {
         api_version: 1,
-        accounts: false,
+        registration: settings.registration,
+        email_verification: settings.email_verification,
+        plans_enabled: settings.plans_enabled,
+        maintenance: settings.maintenance,
+        features: settings.features,
         max_blob_bytes: state.config.max_blob_bytes,
         server_version: env!("CARGO_PKG_VERSION"),
-    })
+    }))
 }
 
-async fn require_token(State(state): State<AppState>, request: Request, next: Next) -> ApiResult<Response> {
-    let provided = request
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .map(str::trim)
-        .unwrap_or_default();
-
-    let expected = state.config.shared_token.as_bytes();
-    let matches = provided.len() == expected.len() && bool::from(provided.as_bytes().ct_eq(expected));
-    if !matches {
-        return Err(ApiError::Unauthorized("Неверный или отсутствующий токен".into()));
-    }
-    Ok(next.run(request).await)
-}
+// --- Базы ---
 
 async fn create_vault(
     State(state): State<AppState>,
+    Extension(auth): Extension<Auth>,
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<(StatusCode, HeaderMap, Json<VaultMeta>)> {
-    check_size(&state, body.len())?;
+    let settings = Settings::load(&state.pool).await?;
+    upload_rate_limit(&state, &settings, &auth)?;
+    let quotas = quotas_for(&state, &settings, &auth.plan_id).await?;
+
+    let used = db::count_vaults(&state.pool, auth.user_id).await.map_err(ApiError::internal)?;
+    if !quotas.allows(quotas.max_vaults, used) {
+        return Err(ApiError::Forbidden(format!("Достигнут лимит баз ({})", quotas.max_vaults)));
+    }
+
+    check_size(&state, quotas, body.len())?;
     let sha = verify_sha(&headers, &body)?;
-    let name = decode_name(&headers);
-    let device = device_id(&headers);
+    let name = decode_name(&headers)?;
+    let device = auth.device_id.to_string();
     let id = Uuid::new_v4();
     let key = object_key(id);
     let size = body.len() as i64;
 
     state.blobs.put(&key, body).await.map_err(ApiError::internal)?;
 
-    let created = db::create_vault(&state.pool, id, &name, &key, &sha, size, &device).await;
+    let created = db::create_vault(&state.pool, id, auth.user_id, &name, &key, &sha, size, &device).await;
     let vault = match created {
         Ok(vault) => vault,
         Err(error) => {
@@ -289,6 +325,9 @@ async fn create_vault(
         }
     };
 
+    let _ = db::add_usage(&state.pool, auth.user_id, 1, 0, size, 0).await;
+    audit(&state, &auth, "vault.create", serde_json::json!({ "vault": id, "size": size })).await;
+
     let mut response_headers = HeaderMap::new();
     if let Ok(location) = format!("/v1/vaults/{id}").parse() {
         response_headers.insert(header::LOCATION, location);
@@ -296,21 +335,29 @@ async fn create_vault(
     Ok((StatusCode::CREATED, response_headers, Json(vault.into())))
 }
 
-async fn list_vaults(State(state): State<AppState>) -> ApiResult<Json<Vec<VaultMeta>>> {
-    let vaults = db::list_vaults(&state.pool).await.map_err(ApiError::internal)?;
+async fn list_vaults(State(state): State<AppState>, Extension(auth): Extension<Auth>) -> ApiResult<Json<Vec<VaultMeta>>> {
+    let vaults = db::list_vaults(&state.pool, auth.user_id).await.map_err(ApiError::internal)?;
     Ok(Json(vaults.into_iter().map(VaultMeta::from).collect()))
 }
 
-async fn get_vault(State(state): State<AppState>, Path(id): Path<Uuid>) -> ApiResult<Json<VaultMeta>> {
-    let vault = db::get_vault(&state.pool, id)
+async fn get_vault(
+    State(state): State<AppState>,
+    Extension(auth): Extension<Auth>,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<VaultMeta>> {
+    let vault = db::get_vault(&state.pool, auth.user_id, id)
         .await
         .map_err(ApiError::internal)?
         .ok_or_else(|| not_found_vault(id))?;
     Ok(Json(vault.into()))
 }
 
-async fn delete_vault(State(state): State<AppState>, Path(id): Path<Uuid>) -> ApiResult<StatusCode> {
-    let keys = db::delete_vault(&state.pool, id)
+async fn delete_vault(
+    State(state): State<AppState>,
+    Extension(auth): Extension<Auth>,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    let keys = db::delete_vault(&state.pool, auth.user_id, id)
         .await
         .map_err(ApiError::internal)?
         .ok_or_else(|| not_found_vault(id))?;
@@ -321,30 +368,43 @@ async fn delete_vault(State(state): State<AppState>, Path(id): Path<Uuid>) -> Ap
             tracing::warn!(%key, %error, "не удалось удалить объект");
         }
     }
+    audit(&state, &auth, "vault.delete", serde_json::json!({ "vault": id })).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn put_blob(
     State(state): State<AppState>,
+    Extension(auth): Extension<Auth>,
     Path(id): Path<Uuid>,
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<Json<VaultMeta>> {
+    let settings = Settings::load(&state.pool).await?;
+    upload_rate_limit(&state, &settings, &auth)?;
+    let quotas = quotas_for(&state, &settings, &auth.plan_id).await?;
+
     let if_match = parse_if_match(&headers)?;
-    check_size(&state, body.len())?;
+    check_size(&state, quotas, body.len())?;
     let sha = verify_sha(&headers, &body)?;
-    let device = device_id(&headers);
+    let device = auth.device_id.to_string();
     let size = body.len() as i64;
     let key = object_key(id);
 
     // Сначала объект, затем строка в базе: в истории не бывает ревизий без блоба.
-    state.blobs.put(&key, body.clone()).await.map_err(ApiError::internal)?;
+    state.blobs.put(&key, body).await.map_err(ApiError::internal)?;
 
-    let appended = db::append_revision(&state.pool, id, if_match, &key, &sha, size, &device, None).await;
+    let appended =
+        db::append_revision(&state.pool, auth.user_id, id, if_match, &key, &sha, size, &device, None).await;
     match appended {
-        Ok(Append::Created(vault)) => Ok(Json(vault.into())),
+        Ok(Append::Created(vault)) => {
+            let _ = db::add_usage(&state.pool, auth.user_id, 1, 0, size, 0).await;
+            audit(&state, &auth, "vault.upload", serde_json::json!({ "vault": id, "revision": vault.current_revision, "size": size })).await;
+            prune(&state, id, quotas).await;
+            Ok(Json(vault.into()))
+        }
         Ok(Append::Conflict { current_revision }) => {
             let _ = state.blobs.delete(&key).await;
+            audit(&state, &auth, "vault.conflict", serde_json::json!({ "vault": id, "currentRevision": current_revision })).await;
             Err(ApiError::Conflict { current_revision })
         }
         Ok(Append::Missing) => {
@@ -360,13 +420,14 @@ async fn put_blob(
 
 async fn get_blob(
     State(state): State<AppState>,
+    Extension(auth): Extension<Auth>,
     Path(id): Path<Uuid>,
     Query(query): Query<BlobQuery>,
 ) -> ApiResult<Response> {
     let revision_number = match query.revision {
         Some(number) => number,
         None => {
-            db::get_vault(&state.pool, id)
+            db::get_vault(&state.pool, auth.user_id, id)
                 .await
                 .map_err(ApiError::internal)?
                 .ok_or_else(|| not_found_vault(id))?
@@ -374,12 +435,13 @@ async fn get_blob(
         }
     };
 
-    let revision = db::get_revision(&state.pool, id, revision_number)
+    let revision = db::get_revision(&state.pool, auth.user_id, id, revision_number)
         .await
         .map_err(ApiError::internal)?
         .ok_or_else(|| ApiError::NotFound(format!("Ревизия {revision_number} базы {id} не найдена")))?;
 
     let data = load_blob(&state, &revision).await?;
+    let _ = db::add_usage(&state.pool, auth.user_id, 0, 1, 0, data.len() as i64).await;
 
     let mut headers = HeaderMap::new();
     headers.insert(header::CONTENT_TYPE, "application/octet-stream".parse().expect("статичное значение"));
@@ -388,24 +450,31 @@ async fn get_blob(
     Ok((headers, data).into_response())
 }
 
-async fn list_revisions(State(state): State<AppState>, Path(id): Path<Uuid>) -> ApiResult<Json<Vec<RevisionMeta>>> {
-    if db::get_vault(&state.pool, id)
+async fn list_revisions(
+    State(state): State<AppState>,
+    Extension(auth): Extension<Auth>,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<Vec<RevisionMeta>>> {
+    if db::get_vault(&state.pool, auth.user_id, id)
         .await
         .map_err(ApiError::internal)?
         .is_none()
     {
         return Err(not_found_vault(id));
     }
-    let revisions = db::list_revisions(&state.pool, id).await.map_err(ApiError::internal)?;
+    let revisions = db::list_revisions(&state.pool, auth.user_id, id).await.map_err(ApiError::internal)?;
     Ok(Json(revisions.into_iter().map(RevisionMeta::from).collect()))
 }
 
 async fn restore_revision(
     State(state): State<AppState>,
+    Extension(auth): Extension<Auth>,
     Path((id, number)): Path<(Uuid, i64)>,
-    headers: HeaderMap,
 ) -> ApiResult<Json<VaultMeta>> {
-    let source = db::get_revision(&state.pool, id, number)
+    let settings = Settings::load(&state.pool).await?;
+    let quotas = quotas_for(&state, &settings, &auth.plan_id).await?;
+
+    let source = db::get_revision(&state.pool, auth.user_id, id, number)
         .await
         .map_err(ApiError::internal)?
         .ok_or_else(|| ApiError::NotFound(format!("Ревизия {number} базы {id} не найдена")))?;
@@ -414,9 +483,10 @@ async fn restore_revision(
     let key = object_key(id);
     state.blobs.put(&key, data).await.map_err(ApiError::internal)?;
 
-    let device = device_id(&headers);
+    let device = auth.device_id.to_string();
     let appended = db::append_revision(
         &state.pool,
+        auth.user_id,
         id,
         None,
         &key,
@@ -428,7 +498,11 @@ async fn restore_revision(
     .await;
 
     match appended {
-        Ok(Append::Created(vault)) => Ok(Json(vault.into())),
+        Ok(Append::Created(vault)) => {
+            audit(&state, &auth, "vault.restore", serde_json::json!({ "vault": id, "from": number, "revision": vault.current_revision })).await;
+            prune(&state, id, quotas).await;
+            Ok(Json(vault.into()))
+        }
         Ok(Append::Missing) => {
             let _ = state.blobs.delete(&key).await;
             Err(not_found_vault(id))
@@ -442,4 +516,9 @@ async fn restore_revision(
             Err(ApiError::internal(error))
         }
     }
+}
+
+/// Квоты пользователя без загрузки настроек: для служебных задач.
+pub async fn quotas_of(state: &AppState, auth: &Auth) -> ApiResult<Quotas> {
+    user_quotas(state, auth).await
 }

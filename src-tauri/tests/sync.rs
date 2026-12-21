@@ -1,23 +1,26 @@
-//! Интеграционные тесты синхронизации: два устройства и настоящий сервер.
+//! Интеграционные тесты синхронизации: два устройства одного аккаунта и настоящий сервер.
 //!
 //! Нужен Postgres: `docker compose up -d postgres`. База задаётся переменной
 //! DATABASE_URL. Каждый тест поднимает свой сервер на свободном порту
 //! с хранилищем во временной папке.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use passmanager_lib::dto::EntryInput;
-use passmanager_lib::sync::client::SyncClient;
+use passmanager_lib::sync::client::{AuthOutcome, SyncClient};
 use passmanager_lib::sync::engine::{self, SyncAction, SyncOutcome};
+use passmanager_lib::sync::session::Session;
 use passmanager_lib::sync::sha256_hex;
 use passmanager_lib::sync::state::VaultSync;
 use passmanager_lib::vault::{self, Registry};
+use passmanager_sync_protocol::meta;
 use passmanager_sync_server::config::{BlobBackend, Config};
-use passmanager_sync_server::{AppState, db, serve, storage::BlobStore};
+use passmanager_sync_server::{AppState as ServerState, db, serve, storage::BlobStore};
 use tempfile::TempDir;
 
-const TOKEN: &str = "test-shared-token-0123456789";
 const PASSWORD: &str = "мастер-пароль";
+const ACCOUNT_PASSWORD: &[u8] = b"account-password-123";
 const DEFAULT_DATABASE_URL: &str = "postgres://passmanager:passmanager@localhost:55432/passmanager";
 
 async fn start_server() -> (String, TempDir) {
@@ -30,14 +33,22 @@ async fn start_server() -> (String, TempDir) {
     let dir = tempfile::tempdir().expect("временная папка");
     let config = Config {
         bind: "127.0.0.1:0".parse().expect("адрес"),
+        admin_bind: None,
         database_url: url,
-        shared_token: TOKEN.to_string(),
         max_blob_bytes: 32 * 1024 * 1024,
         blobs: BlobBackend::Fs {
             root: dir.path().to_path_buf(),
         },
+        access_token_ttl: Duration::from_secs(900),
+        admin_session_ttl: Duration::from_secs(1800),
+        admin_rp_id: "localhost".to_string(),
+        admin_rp_origin: "http://localhost:8787".to_string(),
+        admin_static_dir: dir.path().join("admin"),
+        public_url: None,
     };
-    let state = AppState::new(pool, BlobStore::fs(dir.path()), config);
+    let state = ServerState::new(pool, BlobStore::fs(dir.path()), config)
+        .await
+        .expect("состояние сервера");
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("слушатель");
     let address = listener.local_addr().expect("адрес");
@@ -50,20 +61,23 @@ async fn start_server() -> (String, TempDir) {
 
 /// Одно устройство: своя папка, свой файл базы, свой клиент и своё состояние привязки.
 struct Device {
+    base: String,
     _dir: TempDir,
     path: PathBuf,
     registry: Registry,
     vault_id: String,
     client: SyncClient,
+    session: Option<Session>,
+    device_id: Option<String>,
     link: Option<VaultSync>,
 }
 
 impl Device {
-    async fn new(base: &str, device: &str, name: &str) -> Self {
-        Self::with_password(base, device, name, PASSWORD).await
+    async fn new(base: &str, name: &str) -> Self {
+        Self::with_password(base, name, PASSWORD).await
     }
 
-    async fn with_password(base: &str, device: &str, name: &str, password: &str) -> Self {
+    async fn with_password(base: &str, name: &str, password: &str) -> Self {
         let dir = tempfile::tempdir().expect("папка устройства");
         let path = dir.path().join(format!("{name}.kdbx"));
         let (open, data) = vault::create_database(name, password).expect("создание базы");
@@ -71,16 +85,50 @@ impl Device {
 
         let mut registry = Registry::default();
         let info = registry.install_new(path.clone(), open).expect("регистрация");
-        let client = SyncClient::new(base, TOKEN, device).expect("клиент");
+        let client = SyncClient::new(base, None).expect("клиент");
 
         Self {
+            base: base.to_string(),
             _dir: dir,
             path,
             registry,
             vault_id: info.id,
             client,
+            session: None,
+            device_id: None,
             link: None,
         }
+    }
+
+    async fn register(&mut self, email: &str) {
+        let outcome = self
+            .client
+            .register(email, ACCOUNT_PASSWORD)
+            .await
+            .expect("регистрация");
+        self.establish(outcome);
+    }
+
+    async fn login(&mut self, email: &str) {
+        let outcome = self.client.login(email, ACCOUNT_PASSWORD).await.expect("вход");
+        self.establish(outcome);
+    }
+
+    fn establish(&mut self, outcome: AuthOutcome) {
+        assert_eq!(outcome.tokens.status, "authenticated");
+        let session = Session {
+            server_url: self.base.clone(),
+            device_token: outcome.tokens.device_token.clone().expect("токен устройства"),
+            export_key: outcome.export_key,
+            server_public_key: Some(outcome.server_public_key),
+        };
+        self.client = SyncClient::new(&self.base, Some(session.device_token.clone())).expect("клиент");
+        self.device_id = outcome.tokens.device_id;
+        self.session = Some(session);
+    }
+
+    fn key(&self) -> [u8; 32] {
+        self.session.as_ref().expect("сессия").metadata_key()
     }
 
     fn root_group(&self) -> String {
@@ -147,7 +195,8 @@ impl Device {
     async fn link_new(&mut self) {
         let data = self.file();
         let sha = sha256_hex(&data);
-        let remote = self.client.create_vault(data, "Общая база").await.expect("создание в облаке");
+        let name = meta::encrypt_name(&self.key(), b"vault", "Общая база");
+        let remote = self.client.create_vault(data, &name).await.expect("создание в облаке");
         self.link = Some(VaultSync {
             vault_id: remote.id,
             base_revision: remote.revision,
@@ -178,8 +227,10 @@ impl Device {
 
     /// Применяет результат так же, как команда приложения: обновляет открытую
     /// базу и локальное состояние.
-    fn apply(&mut self, outcome: SyncOutcome, remote_id: &str) -> SyncOutcome {
+    fn apply(&mut self, mut outcome: SyncOutcome, remote_id: &str) -> SyncOutcome {
+        outcome.commit(&self.path).expect("сохранение");
         let SyncOutcome {
+            replacement,
             action,
             base_revision,
             synced_sha256,
@@ -209,6 +260,7 @@ impl Device {
         });
 
         SyncOutcome {
+            replacement,
             action,
             base_revision,
             synced_sha256,
@@ -230,7 +282,11 @@ impl Device {
                 continue;
             }
             passwords.push(entry.get("Password").unwrap_or_default().to_string());
-            let versions = entry.history.as_ref().map(|history| history.get_entries().len()).unwrap_or(0);
+            let versions = entry
+                .history
+                .as_ref()
+                .map(|history| history.get_entries().len())
+                .unwrap_or(0);
             for index in 0..versions {
                 if let Some(version) = entry.historical(index) {
                     passwords.push(version.get("Password").unwrap_or_default().to_string());
@@ -243,17 +299,24 @@ impl Device {
     }
 }
 
+fn account_email() -> String {
+    format!("{}@example.com", uuid::Uuid::new_v4().simple())
+}
+
 #[tokio::test]
 async fn second_device_attaches_and_pulls_new_revision() {
     let (base, _server) = start_server().await;
+    let email = account_email();
 
-    let mut a = Device::new(&base, "device-a", "Общая").await;
+    let mut a = Device::new(&base, "Общая").await;
     a.add_entry("Первая", "pw1");
     a.save();
+    a.register(&email).await;
     a.link_new().await;
     let remote_id = a.remote_id();
 
-    let mut b = Device::new(&base, "device-b", "Общая").await;
+    let mut b = Device::new(&base, "Общая").await;
+    b.login(&email).await;
     b.attach(&remote_id).await;
     assert_eq!(b.titles(), vec!["Первая"]);
     assert_eq!(b.file(), a.file(), "после подключения файлы совпадают");
@@ -270,23 +333,28 @@ async fn second_device_attaches_and_pulls_new_revision() {
     assert_eq!(pulled.base_revision, 2);
     assert_eq!(b.titles(), vec!["Вторая", "Первая"]);
     assert_eq!(b.file(), a.file(), "файлы совпадают после получения");
-    assert!(pulled.backup.is_some_and(|backup| backup.exists()), "резервная копия перед заменой");
+    assert!(
+        pulled.backup.is_some_and(|backup| backup.exists()),
+        "резервная копия перед заменой"
+    );
 
-    // Повторная синхронизация ничего не делает.
     assert_eq!(b.sync().await.action, SyncAction::UpToDate);
 }
 
 #[tokio::test]
 async fn concurrent_edits_are_merged_without_loss() {
     let (base, _server) = start_server().await;
+    let email = account_email();
 
-    let mut a = Device::new(&base, "device-a", "Общая").await;
+    let mut a = Device::new(&base, "Общая").await;
     let entry = a.add_entry("Общая", "pw-исходный");
     a.save();
+    a.register(&email).await;
     a.link_new().await;
     let remote_id = a.remote_id();
 
-    let mut b = Device::new(&base, "device-b", "Общая").await;
+    let mut b = Device::new(&base, "Общая").await;
+    b.login(&email).await;
     b.attach(&remote_id).await;
 
     // Оба устройства меняют одну и ту же запись по-разному.
@@ -299,51 +367,57 @@ async fn concurrent_edits_are_merged_without_loss() {
     let merged = b.sync().await;
 
     assert_eq!(merged.action, SyncAction::Merged);
-    // Ревизия 2 — версия A, 3 — сохранённая версия B, 4 — результат слияния.
-    assert_eq!(merged.base_revision, 4);
+    // Объединённая версия публикуется без промежуточного отката для других клиентов.
+    assert!(merged.backup.as_ref().unwrap().exists());
+    assert_eq!(merged.base_revision, 3);
     let report = merged.merge.expect("отчёт о слиянии");
     assert!(report.entries_updated >= 1, "запись обновлена слиянием: {report:?}");
 
     // Ни одна правка не потеряна: второй пароль лежит в истории записи.
     let passwords = b.passwords_with_history(&entry, PASSWORD);
-    assert!(passwords.contains(&"pw-a".to_string()), "пароль A сохранён: {passwords:?}");
-    assert!(passwords.contains(&"pw-b".to_string()), "пароль B сохранён: {passwords:?}");
+    assert!(
+        passwords.contains(&"pw-a".to_string()),
+        "пароль A сохранён: {passwords:?}"
+    );
+    assert!(
+        passwords.contains(&"pw-b".to_string()),
+        "пароль B сохранён: {passwords:?}"
+    );
 
-    // Первое устройство получает результат слияния.
     let pulled = a.sync().await;
     assert_eq!(pulled.action, SyncAction::Pulled);
-    assert_eq!(pulled.base_revision, 4);
+    assert_eq!(pulled.base_revision, 3);
     assert_eq!(a.file(), b.file());
     let passwords_a = a.passwords_with_history(&entry, PASSWORD);
     assert!(passwords_a.contains(&"pw-a".to_string()) && passwords_a.contains(&"pw-b".to_string()));
 
-    // Обе исходные версии остались в истории сервера.
+    // Исходная B остаётся локальной резервной копией.
     let revisions = a.client.revisions(&remote_id).await.expect("история");
-    assert_eq!(revisions.len(), 4);
-    assert_eq!(revisions[0].revision, 4);
-    assert_eq!(revisions[0].device_id, "device-b");
+    assert_eq!(revisions.len(), 3);
+    assert_eq!(revisions[0].revision, 3);
 }
 
 #[tokio::test]
 async fn independent_entries_from_two_devices_are_both_kept() {
     let (base, _server) = start_server().await;
+    let email = account_email();
 
-    let mut a = Device::new(&base, "device-a", "Общая").await;
+    let mut a = Device::new(&base, "Общая").await;
     a.add_entry("Базовая", "pw");
     a.save();
+    a.register(&email).await;
     a.link_new().await;
     let remote_id = a.remote_id();
 
-    let mut b = Device::new(&base, "device-b", "Общая").await;
+    let mut b = Device::new(&base, "Общая").await;
+    b.login(&email).await;
     b.attach(&remote_id).await;
 
-    // Каждое устройство добавляет свою запись, не зная о правке другого.
     a.add_entry("Только A", "pw-a");
     a.save();
     b.add_entry("Только B", "pw-b");
     b.save();
 
-    // Первым отправляет A; B получает конфликт и сливает.
     assert_eq!(a.sync().await.action, SyncAction::Pushed);
     let merged = b.sync().await;
     assert_eq!(merged.action, SyncAction::Merged);
@@ -357,16 +431,19 @@ async fn independent_entries_from_two_devices_are_both_kept() {
 #[tokio::test]
 async fn different_master_passwords_keep_both_versions() {
     let (base, _server) = start_server().await;
+    let email = account_email();
 
-    let mut a = Device::new(&base, "device-a", "Общая").await;
+    let mut a = Device::new(&base, "Общая").await;
     a.add_entry("Общая", "pw");
     a.save();
+    a.register(&email).await;
     a.link_new().await;
     let remote_id = a.remote_id();
 
     // Устройство B работает со своей базой под другим мастер-паролем,
     // но привязано к той же базе в облаке.
-    let mut b = Device::with_password(&base, "device-b", "Другая", "другой-пароль").await;
+    let mut b = Device::with_password(&base, "Другая", "другой-пароль").await;
+    b.login(&email).await;
     b.add_entry("Локальная B", "pw-b");
     b.save();
     b.link = Some(VaultSync {
@@ -386,8 +463,15 @@ async fn different_master_passwords_keep_both_versions() {
     let outcome = b.sync().await;
 
     assert_eq!(outcome.action, SyncAction::KeptBoth);
-    assert_eq!(outcome.base_revision, 2, "состояние указывает на ревизию удалённой версии");
-    assert_eq!(b.titles(), vec!["Ещё B", "Локальная B"], "локальная версия осталась основной");
+    assert_eq!(
+        outcome.base_revision, 2,
+        "состояние указывает на ревизию удалённой версии"
+    );
+    assert_eq!(
+        b.titles(),
+        vec!["Ещё B", "Локальная B"],
+        "локальная версия осталась основной"
+    );
 
     let copy = outcome.conflict_copy.expect("копия удалённой версии");
     assert!(copy.exists());
@@ -403,26 +487,47 @@ async fn different_master_passwords_keep_both_versions() {
     let revisions = b.client.revisions(&remote_id).await.expect("история");
     assert_eq!(revisions.len(), 2);
 
-    // Следующая синхронизация отправляет локальную версию как новую ревизию,
-    // а версия A остаётся в истории.
-    let pushed = b.sync().await;
-    assert_eq!(pushed.action, SyncAction::Pushed);
-    assert_eq!(pushed.base_revision, 3);
-    let revisions = b.client.revisions(&remote_id).await.expect("история");
-    assert_eq!(revisions.len(), 3);
+    let pending = b.sync().await;
+    assert_eq!(pending.action, SyncAction::KeptBoth);
+    assert_eq!(pending.base_revision, 2);
+    assert_eq!(b.client.revisions(&remote_id).await.expect("история").len(), 2);
+
+    a.add_entry("Поздняя правка", "pw-a3");
+    a.save();
+    assert_eq!(a.sync().await.action, SyncAction::Pushed);
+    let link = b.link.as_mut().unwrap();
+    for remote in [false, true] {
+        let stale = engine::resolve_choice(&b.client, &b.path, link, None, remote)
+            .await
+            .unwrap();
+        assert_eq!(stale.action, SyncAction::KeptBoth);
+        assert_eq!(stale.base_revision, 3);
+        assert_eq!(std::fs::read(stale.conflict_copy.unwrap()).unwrap(), a.file());
+        link.synced_sha256 = stale.synced_sha256;
+    }
+    link.base_revision = 3;
+    let chosen = engine::resolve_choice(&b.client, &b.path, link, None, false)
+        .await
+        .unwrap();
+    assert_eq!(chosen.action, SyncAction::Pushed);
+    assert_eq!(chosen.base_revision, 4);
+    assert_eq!(b.client.download(&remote_id, None).await.unwrap().1, b.file());
 }
 
 #[tokio::test]
 async fn locked_vault_with_conflict_keeps_both_versions() {
     let (base, _server) = start_server().await;
+    let email = account_email();
 
-    let mut a = Device::new(&base, "device-a", "Общая").await;
+    let mut a = Device::new(&base, "Общая").await;
     a.add_entry("Общая", "pw");
     a.save();
+    a.register(&email).await;
     a.link_new().await;
     let remote_id = a.remote_id();
 
-    let mut b = Device::new(&base, "device-b", "Общая").await;
+    let mut b = Device::new(&base, "Общая").await;
+    b.login(&email).await;
     b.attach(&remote_id).await;
     b.add_entry("Запись B", "pw-b");
     b.save();
@@ -435,16 +540,21 @@ async fn locked_vault_with_conflict_keeps_both_versions() {
     let outcome = b.sync().await;
     assert_eq!(outcome.action, SyncAction::KeptBoth);
     assert!(outcome.conflict_copy.expect("копия").exists());
-    assert!(outcome.warnings.iter().any(|w| w.contains("заблокирована")), "{:?}", outcome.warnings);
+    assert!(
+        outcome.warnings.iter().any(|w| w.contains("заблокирована")),
+        "{:?}",
+        outcome.warnings
+    );
 }
 
 #[tokio::test]
 async fn unsaved_changes_are_not_synchronized() {
     let (base, _server) = start_server().await;
 
-    let mut a = Device::new(&base, "device-a", "Общая").await;
+    let mut a = Device::new(&base, "Общая").await;
     a.add_entry("Первая", "pw");
     a.save();
+    a.register(&account_email()).await;
     a.link_new().await;
     assert_eq!(a.sync().await.action, SyncAction::UpToDate);
 
@@ -459,9 +569,10 @@ async fn unsaved_changes_are_not_synchronized() {
 async fn restoring_revision_on_server_updates_local_file() {
     let (base, _server) = start_server().await;
 
-    let mut a = Device::new(&base, "device-a", "Общая").await;
+    let mut a = Device::new(&base, "Общая").await;
     a.add_entry("Первая", "pw");
     a.save();
+    a.register(&account_email()).await;
     a.link_new().await;
     let remote_id = a.remote_id();
 
@@ -482,14 +593,108 @@ async fn restoring_revision_on_server_updates_local_file() {
 async fn unlink_keeps_local_file_and_removes_remote() {
     let (base, _server) = start_server().await;
 
-    let mut a = Device::new(&base, "device-a", "Общая").await;
+    let mut a = Device::new(&base, "Общая").await;
     a.add_entry("Первая", "pw");
     a.save();
+    a.register(&account_email()).await;
     a.link_new().await;
     let remote_id = a.remote_id();
     let before = a.file();
 
     a.client.delete_vault(&remote_id).await.expect("удаление в облаке");
-    assert!(a.client.get_vault(&remote_id).await.is_err(), "базы больше нет на сервере");
+    assert!(
+        a.client.get_vault(&remote_id).await.is_err(),
+        "базы больше нет на сервере"
+    );
     assert_eq!(a.file(), before, "локальный файл не тронут");
+}
+
+#[tokio::test]
+async fn another_account_cannot_see_vaults() {
+    let (base, _server) = start_server().await;
+
+    let mut a = Device::new(&base, "Общая").await;
+    a.add_entry("Секрет", "pw");
+    a.save();
+    a.register(&account_email()).await;
+    a.link_new().await;
+    let remote_id = a.remote_id();
+
+    // Чужой аккаунт на том же сервере.
+    let mut c = Device::new(&base, "Чужая").await;
+    c.register(&account_email()).await;
+    assert!(
+        c.client.list_vaults().await.expect("список").is_empty(),
+        "чужие базы не видны"
+    );
+    assert!(c.client.get_vault(&remote_id).await.is_err(), "чужая база недоступна");
+    assert!(
+        c.client.download(&remote_id, None).await.is_err(),
+        "чужой блоб недоступен"
+    );
+    assert!(
+        c.client
+            .upload(
+                &remote_id,
+                b"overwrite".to_vec(),
+                passmanager_lib::sync::client::IfMatch::Force
+            )
+            .await
+            .is_err(),
+        "чужую базу нельзя заменить"
+    );
+}
+
+#[tokio::test]
+async fn vault_names_are_encrypted_for_the_server() {
+    let (base, _server) = start_server().await;
+
+    let mut a = Device::new(&base, "Общая").await;
+    a.register(&account_email()).await;
+    a.link_new().await;
+
+    let vaults = a.client.list_vaults().await.expect("список");
+    assert_eq!(vaults.len(), 1);
+    assert_ne!(vaults[0].name, "Общая база", "сервер видит только шифротекст");
+    assert_eq!(
+        meta::decrypt_name(&a.key(), b"vault", &vaults[0].name).expect("расшифровка"),
+        "Общая база"
+    );
+}
+
+#[tokio::test]
+async fn revoked_device_loses_access() {
+    let (base, _server) = start_server().await;
+    let email = account_email();
+
+    let mut a = Device::new(&base, "Общая").await;
+    a.add_entry("Первая", "pw");
+    a.save();
+    a.register(&email).await;
+    a.link_new().await;
+    let remote_id = a.remote_id();
+
+    let mut b = Device::new(&base, "Общая").await;
+    b.login(&email).await;
+    b.attach(&remote_id).await;
+    assert_eq!(b.sync().await.action, SyncAction::UpToDate);
+
+    // Первое устройство отзывает второе.
+    let b_device = b.device_id.clone().expect("идентификатор устройства B");
+    a.client.revoke_device(&b_device).await.expect("отзыв устройства");
+
+    b.add_entry("После отзыва", "pw");
+    b.save();
+    let result = engine::sync(
+        &b.client,
+        &b.path,
+        b.link.as_ref().expect("привязка"),
+        b.registry.key_of(&b.vault_id),
+        false,
+    )
+    .await;
+    let Err(error) = result else {
+        panic!("отозванное устройство не может синхронизироваться");
+    };
+    assert_eq!(error.code, "sync_unauthorized", "{}", error.message);
 }

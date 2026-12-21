@@ -7,14 +7,11 @@ use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_opener::OpenerExt;
 use zeroize::Zeroize;
 
-use crate::dto::{
-    EntryDetail, EntryInput, PasswordOptions, SearchHit, TotpCode, VaultInfo, VaultSnapshot,
-};
+use crate::AppState;
+use crate::dto::{EntryDetail, EntryInput, PasswordOptions, SearchHit, TotpCode, VaultInfo, VaultSnapshot};
 use crate::error::{AppError, AppResult};
-use crate::fsutil::write_atomic;
 use crate::password;
 use crate::vault;
-use crate::AppState;
 
 #[tauri::command(async)]
 pub fn list_vaults(state: State<'_, AppState>) -> Vec<VaultInfo> {
@@ -38,21 +35,32 @@ pub fn remove_vault(state: State<'_, AppState>, id: String) -> AppResult<Vec<Vau
 }
 
 #[tauri::command(async)]
-pub fn unlock_vault(state: State<'_, AppState>, id: String, mut password: String) -> AppResult<VaultSnapshot> {
+pub fn unlock_vault(state: State<'_, AppState>, id: String, password: String) -> AppResult<VaultSnapshot> {
     // Расшифровка (KDF) выполняется вне блокировки, чтобы не блокировать другие базы.
-    let path = state.registry().path_of(&id)?;
-    let opened = vault::open_file(&path, &password);
-    password.zeroize();
-    let opened = opened?;
-
-    let mut registry = state.registry();
-    registry.install(&id, opened)?;
-    registry.snapshot(&id)
+    let password = zeroize::Zeroizing::new(password);
+    let (generation, path, draft) = state.registry().begin_unlock(&id)?;
+    let opened = match draft {
+        Some(draft) => draft.decrypt(&password)?,
+        None => (vault::open_file(&path, &password)?, None, false),
+    };
+    state.registry().finish_unlock(&id, generation, opened)
 }
 
 #[tauri::command(async)]
 pub fn lock_vault(state: State<'_, AppState>, id: String) -> AppResult<VaultInfo> {
     state.registry().lock(&id)
+}
+
+#[tauri::command(async)]
+pub fn idle_lock(
+    state: State<'_, AppState>,
+    editor_id: Option<String>,
+    editor: Option<String>,
+) -> AppResult<Vec<VaultInfo>> {
+    let editor = editor.map(zeroize::Zeroizing::new);
+    state
+        .registry()
+        .idle_lock(editor_id.as_deref(), editor.as_ref().map(|text| text.as_str()))
 }
 
 #[tauri::command(async)]
@@ -85,9 +93,12 @@ pub fn update_entry(
     state: State<'_, AppState>,
     vault_id: String,
     entry_id: String,
+    group_id: Option<String>,
     input: EntryInput,
 ) -> AppResult<EntryDetail> {
-    state.registry().update_entry(&vault_id, &entry_id, &input)
+    state
+        .registry()
+        .update_and_move(&vault_id, &entry_id, &input, group_id.as_deref())
 }
 
 #[tauri::command(async)]
@@ -142,12 +153,14 @@ pub fn delete_group(state: State<'_, AppState>, vault_id: String, group_id: Stri
 
 #[tauri::command(async)]
 pub fn save_vault(state: State<'_, AppState>, id: String, allow_upgrade: bool) -> AppResult<VaultInfo> {
-    let prepared = state.registry().prepare_save(&id, allow_upgrade)?;
+    let mut registry = state.registry();
+    let prepared = registry.prepare_save(&id, allow_upgrade)?;
+    let hash = registry.source_hash(&id)?.ok_or_else(AppError::locked)?;
 
-    match write_atomic(&prepared.path, &prepared.data) {
-        Ok(()) => state.registry().mark_saved(&id, prepared.revision),
+    match crate::fsutil::replace_checked(&prepared.path, &prepared.data, hash) {
+        Ok(()) => registry.mark_saved_hash(&id, prepared.revision, crate::sync::sha256_hex(&prepared.data)),
         Err(error) => {
-            state.registry().restore_version(&id, prepared.previous_version);
+            registry.restore_version(&id, prepared.previous_version);
             Err(error)
         }
     }
@@ -156,15 +169,14 @@ pub fn save_vault(state: State<'_, AppState>, id: String, allow_upgrade: bool) -
 #[tauri::command(async)]
 pub fn save_vault_as(state: State<'_, AppState>, id: String, path: String) -> AppResult<VaultInfo> {
     let dest = resolve_dest(Path::new(&path))?;
-    let (prepared, info) = state.registry().prepare_save_as(&id, &dest)?;
+    let mut registry = state.registry();
+    let (prepared, info) = registry.prepare_save_as(&id, &dest)?;
 
-    if let Err(error) = write_atomic(&prepared.path, &prepared.data) {
-        let mut registry = state.registry();
+    if let Err(error) = crate::fsutil::write_new(&prepared.path, &prepared.data) {
         let _ = registry.remove(&info.id);
         return Err(error);
     }
 
-    let registry = state.registry();
     state.persist(&registry);
     Ok(info)
 }
@@ -233,11 +245,7 @@ pub fn generate_password(options: PasswordOptions) -> AppResult<String> {
 /// Копирует секрет в буфер обмена и (опционально) очищает его через указанное
 /// время, если пользователь не успел скопировать что-то другое.
 #[tauri::command(async)]
-pub fn copy_secret<R: tauri::Runtime>(
-    app: AppHandle<R>,
-    text: String,
-    clear_after_secs: Option<u64>,
-) -> AppResult<()> {
+pub fn copy_secret<R: tauri::Runtime>(app: AppHandle<R>, text: String, clear_after_secs: Option<u64>) -> AppResult<()> {
     app.clipboard()
         .write_text(text.clone())
         .map_err(|e| AppError::internal(format!("Не удалось скопировать: {e}")))?;
@@ -286,7 +294,7 @@ pub fn create_vault(
     password.zeroize();
     let (open, data) = created?;
 
-    write_atomic(&dest, &data)?;
+    crate::fsutil::write_new(&dest, &data)?;
 
     let mut registry = state.registry();
     let info = registry.install_new(dest, open)?;
@@ -302,16 +310,13 @@ pub fn quit_app<R: tauri::Runtime>(app: AppHandle<R>) {
 
 /// Приводит путь назначения к абсолютному: файл может ещё не существовать,
 /// поэтому канонизируется только родительская папка.
-fn resolve_dest(path: &Path) -> AppResult<PathBuf> {
-    let name = path
-        .file_name()
-        .ok_or_else(|| AppError::invalid("Некорректный путь"))?;
+pub(crate) fn resolve_dest(path: &Path) -> AppResult<PathBuf> {
+    let name = path.file_name().ok_or_else(|| AppError::invalid("Некорректный путь"))?;
     let parent = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
     };
-    let parent = fs::canonicalize(parent)
-        .map_err(|_| AppError::new("io", format!("Папка недоступна: {}", parent.display())))?;
+    let parent =
+        fs::canonicalize(parent).map_err(|_| AppError::new("io", format!("Папка недоступна: {}", parent.display())))?;
     Ok(parent.join(name))
 }
-

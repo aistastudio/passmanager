@@ -1,4 +1,14 @@
-import { Fragment, useEffect, useRef, useState, type ChangeEvent, type FormEvent, type ReactNode } from "react";
+import {
+  Fragment,
+  useLayoutEffect,
+  type RefObject,
+  useEffect,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type FormEvent,
+  type ReactNode,
+} from "react";
 import { Eye, EyeOff, Plus, RefreshCw, Trash2 } from "lucide-react";
 
 import { api } from "../lib/api";
@@ -31,7 +41,24 @@ export type EditorState =
   | { mode: "create"; vaultId: string; groupId: string }
   | { mode: "edit"; vaultId: string; entry: EntryDetail };
 
+export interface EditorDraft {
+  state: EditorState;
+  title: string;
+  username: string;
+  password: string;
+  url: string;
+  notes: string;
+  totp: string;
+  tagsText: string;
+  kind: EntryKind;
+  typedValues: Record<string, string>;
+  customFields: CustomFieldInput[];
+  groupId: string;
+}
+
 interface EntryEditorProps {
+  draftRef: RefObject<EditorDraft | null>;
+  restored: EditorDraft | null;
   state: EditorState | null;
   groups: GroupDto | null;
   onClose: () => void;
@@ -61,7 +88,7 @@ function flatten(group: GroupDto, depth = 0, out: GroupOption[] = []): GroupOpti
   return out;
 }
 
-export function EntryEditor({ state, groups, onClose, onSubmit }: EntryEditorProps) {
+export function EntryEditor({ state, groups, onClose, onSubmit, restored, draftRef }: EntryEditorProps) {
   const [title, setTitle] = useState("");
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
@@ -73,7 +100,10 @@ export function EntryEditor({ state, groups, onClose, onSubmit }: EntryEditorPro
   const [typedValues, setTypedValues] = useState<Record<string, string>>({});
   const [customFields, setCustomFields] = useState<CustomFieldInput[]>([]);
   const [groupId, setGroupId] = useState("");
+  const [showSecrets, setShowSecrets] = useState(false);
   const [revealed, setRevealed] = useState(false);
+  const [confirmTotp, setConfirmTotp] = useState(false);
+  const [confirmSeed, setConfirmSeed] = useState(false);
   const [generatorOpen, setGeneratorOpen] = useState(false);
   const [generator, setGenerator] = useState<PasswordOptions>(DEFAULT_GENERATOR);
   const [errors, setErrors] = useState<Record<string, string>>({});
@@ -87,7 +117,19 @@ export function EntryEditor({ state, groups, onClose, onSubmit }: EntryEditorPro
     setGeneratorOpen(false);
     setGenerator(DEFAULT_GENERATOR);
 
-    if (state.mode === "edit") {
+    if (restored) {
+      setTitle(restored.title);
+      setUsername(restored.username);
+      setPassword(restored.password);
+      setUrl(restored.url);
+      setNotes(restored.notes);
+      setTotp(restored.totp);
+      setTagsText(restored.tagsText);
+      setTypedValues(restored.typedValues);
+      setCustomFields(restored.customFields);
+      setKind(restored.kind);
+      setGroupId(restored.groupId);
+    } else if (state.mode === "edit") {
       const { entry } = state;
       setTitle(entry.title);
       setUsername(entry.username);
@@ -120,7 +162,17 @@ export function EntryEditor({ state, groups, onClose, onSubmit }: EntryEditorPro
       setKind("login");
       setGroupId(state.groupId);
     }
-  }, [state]);
+  }, [state, restored]);
+
+  useLayoutEffect(() => {
+    draftRef.current =
+      state && !busy
+        ? { state, title, username, password, url, notes, totp, tagsText, kind, typedValues, customFields, groupId }
+        : null;
+    return () => {
+      draftRef.current = null;
+    };
+  });
 
   if (!state) return null;
 
@@ -130,6 +182,7 @@ export function EntryEditor({ state, groups, onClose, onSubmit }: EntryEditorPro
   const seedWords = (typedValues[SEED_PHRASE_KEY] ?? "").split(/\s+/).filter(Boolean).length;
 
   const setTypedValue = (key: string, value: string) => {
+    if (key === SEED_PHRASE_KEY) setConfirmSeed(false);
     setTypedValues((current) => ({ ...current, [key]: value }));
   };
 
@@ -138,6 +191,15 @@ export function EntryEditor({ state, groups, onClose, onSubmit }: EntryEditorPro
     if (busy) return;
 
     const nextErrors: Record<string, string> = {};
+    const previousSeed =
+      state.mode === "edit" && state.entry.customFields.find((f) => f.key === SEED_PHRASE_KEY)?.value;
+    if (previousSeed && previousSeed !== typedValues[SEED_PHRASE_KEY] && !confirmSeed) {
+      setConfirmSeed(true);
+      setErrors({
+        form: "Старая seed-фраза будет заменена. Проверьте резервную копию и нажмите «Сохранить» ещё раз для подтверждения.",
+      });
+      return;
+    }
     if (!title.trim()) nextErrors.title = "Укажите название записи";
 
     const trimmedTotp = totp.trim();
@@ -149,13 +211,19 @@ export function EntryEditor({ state, groups, onClose, onSubmit }: EntryEditorPro
     const currentKeys = new Set(typedFieldsForKind.map((field) => field.key));
     const typedFields: CustomFieldInput[] = [];
     for (const field of TYPED_FIELDS) {
-      const value = normalizeTypedValue(field, typedValues[field.key] ?? "");
+      const original = state.mode === "edit" ? state.entry.customFields.find((f) => f.key === field.key) : undefined;
+      const raw = typedValues[field.key] ?? "";
+      if (original && original.value === raw) {
+        typedFields.push(original);
+        continue;
+      }
+      const value = normalizeTypedValue(field, raw);
       if (!value) continue;
       if (currentKeys.has(field.key)) {
         const problem = validateTypedValue(field, value);
         if (problem) nextErrors[field.key] = problem;
       }
-      typedFields.push({ key: field.key, value, protected: Boolean(field.protected) });
+      typedFields.push({ key: field.key, value, protected: Boolean(original?.protected || field.protected) });
     }
 
     if (Object.keys(nextErrors).length > 0) {
@@ -197,11 +265,16 @@ export function EntryEditor({ state, groups, onClose, onSubmit }: EntryEditorPro
   };
 
   const generateSecret = async () => {
+    if (totp && !confirmTotp) {
+      setConfirmTotp(true);
+      return;
+    }
+    setConfirmTotp(false);
     try {
-      setTypedValue(SEED_PHRASE_KEY, await api.generateTotpSecret());
+      setTotp(await api.generateTotpSecret());
       setErrors((current) => {
         const next = { ...current };
-        delete next[SEED_PHRASE_KEY];
+        delete next.totp;
         return next;
       });
     } catch (cause) {
@@ -218,13 +291,6 @@ export function EntryEditor({ state, groups, onClose, onSubmit }: EntryEditorPro
       <span>
         {seedWords > 0 ? `Слов: ${seedWords}.` : "Слова через пробел."} Поле всегда защищено и не участвует в поиске.
       </span>
-      <button
-        type="button"
-        onClick={() => void generateSecret()}
-        className="text-primary underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-      >
-        {seedWords > 0 ? "Заменить на новый секрет" : "Сгенерировать секрет"}
-      </button>
     </span>
   );
 
@@ -284,7 +350,11 @@ export function EntryEditor({ state, groups, onClose, onSubmit }: EntryEditorPro
                   name="entry-kind"
                   value={definition.id}
                   checked={kind === definition.id}
-                  onChange={() => setKind(definition.id)}
+                  onChange={() => {
+                    setShowSecrets(false);
+                    setRevealed(false);
+                    setKind(definition.id);
+                  }}
                   className="sr-only"
                 />
                 <span className="block text-sm font-medium">{definition.label}</span>
@@ -352,7 +422,11 @@ export function EntryEditor({ state, groups, onClose, onSubmit }: EntryEditorPro
                   aria-label={revealed ? "Скрыть пароль" : "Показать пароль"}
                   className="absolute top-1/2 right-1.5 -translate-y-1/2 rounded-sm p-1.5 text-muted-foreground transition-colors duration-100 hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
-                  {revealed ? <EyeOff className="h-4 w-4" aria-hidden="true" /> : <Eye className="h-4 w-4" aria-hidden="true" />}
+                  {revealed ? (
+                    <EyeOff className="h-4 w-4" aria-hidden="true" />
+                  ) : (
+                    <Eye className="h-4 w-4" aria-hidden="true" />
+                  )}
                 </button>
               </div>
             </Field>
@@ -410,14 +484,26 @@ export function EntryEditor({ state, groups, onClose, onSubmit }: EntryEditorPro
             >
               <Input
                 id="entry-totp"
+                type={showSecrets ? "text" : "password"}
+                autoComplete="off"
                 value={totp}
-                onChange={(event) => setTotp(event.target.value)}
+                onChange={(event) => {
+                  setConfirmTotp(false);
+                  setTotp(event.target.value);
+                }}
                 spellCheck={false}
                 className="font-mono"
                 aria-invalid={errors.totp ? "true" : undefined}
                 aria-describedby={errors.totp ? "entry-totp-error" : undefined}
                 placeholder="JBSWY3DPEHPK3PXP"
               />
+              <Button variant="ghost" size="sm" onClick={() => void generateSecret()}>
+                {confirmTotp
+                  ? "Подтвердить замену секрета TOTP"
+                  : totp
+                    ? "Заменить секрет TOTP"
+                    : "Сгенерировать секрет TOTP"}
+              </Button>
             </Field>
           </>
         ) : null}
@@ -428,6 +514,13 @@ export function EntryEditor({ state, groups, onClose, onSubmit }: EntryEditorPro
               <TypedFieldInput
                 key={field.key}
                 field={field}
+                hidden={
+                  !showSecrets &&
+                  Boolean(
+                    field.protected ||
+                      (state.mode === "edit" && state.entry.customFields.find((f) => f.key === field.key)?.protected),
+                  )
+                }
                 value={typedValues[field.key] ?? ""}
                 error={errors[field.key]}
                 hint={field.key === SEED_PHRASE_KEY ? seedHint : undefined}
@@ -438,6 +531,15 @@ export function EntryEditor({ state, groups, onClose, onSubmit }: EntryEditorPro
           </div>
         ) : null}
 
+        {kind !== "note" && (
+          <Button size="sm" variant="ghost" onClick={() => setShowSecrets((shown) => !shown)}>
+            {showSecrets
+              ? "Скрыть защищённые поля"
+              : kind === "login"
+                ? "Показать секрет TOTP"
+                : "Показать защищённые поля"}
+          </Button>
+        )}
         <Field label="Заметки" htmlFor="entry-notes">
           <Textarea id="entry-notes" value={notes} onChange={(event) => setNotes(event.target.value)} rows={4} />
         </Field>
@@ -530,6 +632,7 @@ export function EntryEditor({ state, groups, onClose, onSubmit }: EntryEditorPro
 }
 
 interface TypedFieldInputProps {
+  hidden: boolean;
   field: TypedField;
   value: string;
   error?: string;
@@ -539,7 +642,7 @@ interface TypedFieldInputProps {
 }
 
 /** Поле типизированной записи: обычное, числовое или многострочное. */
-function TypedFieldInput({ field, value, error, hint, onChange, className }: TypedFieldInputProps) {
+function TypedFieldInput({ field, hidden, value, error, hint, onChange, className }: TypedFieldInputProps) {
   const id = `entry-typed-${field.key.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
   const numeric = field.format === "cardNumber" || field.format === "cvv" || field.format === "pin";
 
@@ -556,11 +659,12 @@ function TypedFieldInput({ field, value, error, hint, onChange, className }: Typ
 
   return (
     <Field label={field.label} htmlFor={id} error={error} hint={hint} className={className}>
-      {field.multiline ? (
+      {field.multiline && !hidden ? (
         <Textarea {...shared} rows={3} className="font-mono" />
       ) : (
         <Input
           {...shared}
+          type={hidden ? "password" : "text"}
           inputMode={numeric ? "numeric" : undefined}
           className={cn(field.format && field.format !== "text" && "font-mono")}
         />

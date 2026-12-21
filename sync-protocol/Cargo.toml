@@ -1,0 +1,18 @@
+[package]
+name = "passmanager-sync-protocol"
+version = "0.1.0"
+edition = "2024"
+description = "Общие криптографические примитивы протокола синхронизации Passmanager"
+
+[dependencies]
+# OPAQUE (RFC 9807). Версия 5.0.0-pre.0 выбрана потому, что в 4.x остаётся
+# неисправленное замечание RUSTSEC-2026-0387 (тайминг в crypto-bigint).
+opaque-ke = { version = "=5.0.0-pre.0", features = ["argon2"] }
+# Тот же rand, что использует opaque-ke: нужны SysRng и CryptoRng.
+rand = "0.10"
+sha2 = "0.11"
+hmac = "0.13"
+hkdf = "0.13"
+chacha20poly1305 = "0.11"
+base64 = "0.22"
+thiserror = "2"

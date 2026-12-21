@@ -5,7 +5,7 @@ import { FolderOutput, Lock, LockOpen, Save } from "lucide-react";
 
 import { CloudDialog, describeSync } from "./components/CloudDialog";
 import { EntryDetail } from "./components/EntryDetail";
-import { EntryEditor, type EditorState } from "./components/EntryEditor";
+import { EntryEditor, type EditorDraft, type EditorState } from "./components/EntryEditor";
 import { EntryList, type ListItem } from "./components/EntryList";
 import { NewVaultDialog } from "./components/NewVaultDialog";
 import { Sidebar, type View } from "./components/Sidebar";
@@ -37,8 +37,7 @@ const IDLE_LOCK_MS = 10 * 60 * 1000;
 /** Через сколько секунд очищается буфер обмена после копирования секрета. */
 const CLIPBOARD_CLEAR_SECS = 20;
 
-const isMac =
-  typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
+const isMac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
 
 interface ConfirmState {
   title: string;
@@ -89,16 +88,60 @@ function byTitle(a: ListItem, b: ListItem): number {
 }
 
 export default function App() {
+  // При блокировке размонтируем всё дерево с секретами до завершения IPC.
+  const [session, setSession] = useState(0);
+  const [blocking, setBlocking] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const pending = useRef<EditorDraft | null>(null);
+  const seal = useCallback(async (draft: EditorDraft | null) => {
+    pending.current = draft;
+    setSession((previous) => previous + 1);
+    setBlocking(true);
+    setFailed(false);
+    try {
+      await api.idleLock(draft?.state.vaultId, draft ? JSON.stringify(draft) : undefined);
+      pending.current = null;
+      setBlocking(false);
+    } catch {
+      setFailed(true);
+    }
+  }, []);
+  if (blocking)
+    return (
+      <main className="grid h-full place-content-center gap-3 text-center" role="status">
+        {failed ? (
+          <>
+            Не удалось защитить черновик. Доступ к записям приостановлен.
+            <Button onClick={() => void seal(pending.current)}>Повторить блокировку</Button>
+          </>
+        ) : (
+          "Блокировка баз…"
+        )}
+      </main>
+    );
   return (
-    <ToastProvider>
-      <AppShell />
+    <ToastProvider key={session}>
+      <AppShell onIdle={seal} />
     </ToastProvider>
   );
 }
 
-function AppShell() {
-  const { vaults, snapshots, loading, refresh, reload, applySnapshot, setVaultInfo, removeVault, unlock, lock, lockAll } =
-    useVaultStore();
+function AppShell({ onIdle }: { onIdle: (draft: EditorDraft | null) => void }) {
+  const draftRef = useRef<EditorDraft | null>(null);
+  const [restored, setRestored] = useState<EditorDraft | null>(null);
+  const {
+    vaults,
+    snapshots,
+    loading,
+    refresh,
+    reload,
+    applySnapshot,
+    setVaultInfo,
+    removeVault,
+    unlock,
+    lock,
+    lockAll,
+  } = useVaultStore();
   const toast = useToast();
   const { theme, cycle } = useTheme();
   const searchRef = useRef<HTMLInputElement>(null);
@@ -133,9 +176,12 @@ function AppShell() {
   const [syncConfig, setSyncConfig] = useState<SyncConfigInfo | null>(null);
   const [cloudOpen, setCloudOpen] = useState(false);
 
+  const syncRequest = useRef(0);
   const refreshSync = useCallback(async () => {
+    const request = ++syncRequest.current;
     try {
-      setSyncConfig(await api.syncConfig());
+      const config = await api.syncConfig();
+      if (request === syncRequest.current) setSyncConfig(config);
     } catch {
       // Состояние синхронизации не мешает работе с базами.
     }
@@ -146,10 +192,21 @@ function AppShell() {
   }, [refreshSync]);
 
   /** Перечитывает базы и состояние синхронизации после операций с облаком. */
-  const afterSyncChange = useCallback(async () => {
-    await refresh();
-    await refreshSync();
-  }, [refresh, refreshSync]);
+  const afterSyncChange = useCallback(
+    async (changed: string[] = []) => {
+      if (changed.length) {
+        setSelection((current) =>
+          current && (changed.includes("*") || changed.includes(current.vaultId)) ? null : current,
+        );
+        await refresh(changed.includes("*") ? undefined : changed);
+        if (changed.length === 1 && changed[0] !== "*") {
+          setView((current) => (current.kind === "welcome" ? { kind: "vault", id: changed[0] } : current));
+        }
+      }
+      await refreshSync();
+    },
+    [refresh, refreshSync],
+  );
 
   const syncByVault = useMemo(() => {
     const map: Record<string, VaultSyncStatus> = {};
@@ -163,14 +220,9 @@ function AppShell() {
     async (id: string) => {
       try {
         const status = await api.syncNow(id);
-        await afterSyncChange();
-        if (status.lastAction === "pulled" || status.lastAction === "merged") {
-          // Открытая запись могла измениться или исчезнуть в новой версии.
-          setSelection(null);
-          setDetail(null);
-        }
+        await afterSyncChange(status.lastAction === "pulled" || status.lastAction === "merged" ? [id] : []);
         toast.push({
-          variant: status.lastAction === "keptBoth" ? "info" : "success",
+          variant: status.lastAction === "keptBoth" || status.lastAction === "skipped" ? "info" : "success",
           title: "Синхронизация",
           description: describeSync(status),
         });
@@ -218,18 +270,27 @@ function AppShell() {
     }
   }, [vaults, selection]);
 
-  const activeVault: VaultInfo | undefined = view.kind === "vault" ? vaults.find((vault) => vault.id === view.id) : undefined;
+  const activeVault: VaultInfo | undefined =
+    view.kind === "vault" ? vaults.find((vault) => vault.id === view.id) : undefined;
   const activeSnapshot = view.kind === "vault" ? snapshots[view.id] : undefined;
   const anyUnlocked = vaults.some((vault) => !vault.locked);
-  const anyDirty = vaults.some((vault) => vault.dirty);
+  const anyDirty = vaults.some((vault) => !vault.locked && vault.dirty);
+
+  const clearSelection = useCallback(() => {
+    setSelection(null);
+    setDetail(null);
+    setDetailLoading(false);
+  }, []);
 
   const selectVault = useCallback((id: string) => {
+    clearSelection();
     setView({ kind: "vault", id });
     setGroupId(null);
     setQuery("");
   }, []);
 
   const selectAll = useCallback(() => {
+    clearSelection();
     setView({ kind: "all" });
     setGroupId(null);
     setQuery("");
@@ -245,21 +306,27 @@ function AppShell() {
       return;
     }
 
+    let stale = false;
+    setHits([]);
     setSearching(true);
     const timer = window.setTimeout(() => {
       void (async () => {
         try {
-          setHits(await api.searchEntries(trimmed));
+          const found = await api.searchEntries(trimmed);
+          if (!stale) setHits(found);
         } catch (cause) {
-          notifyError("Поиск не удался", cause);
+          if (!stale) notifyError("Поиск не удался", cause);
         } finally {
-          setSearching(false);
+          if (!stale) setSearching(false);
         }
       })();
     }, 150);
 
-    return () => window.clearTimeout(timer);
-  }, [query, notifyError]);
+    return () => {
+      stale = true;
+      window.clearTimeout(timer);
+    };
+  }, [query, notifyError, snapshots]);
 
   // --- Список записей ----------------------------------------------------------
 
@@ -268,7 +335,7 @@ function AppShell() {
       return hits
         .filter((hit) => {
           const snapshot = snapshots[hit.vaultId];
-          return !snapshot || !recycleBinIds(snapshot.root).has(hit.entry.groupId);
+          return snapshot?.entries.some((entry) => entry.id === hit.entry.id);
         })
         .map((hit) => ({ vaultId: hit.vaultId, vaultName: hit.vaultName, entry: hit.entry }));
     }
@@ -300,7 +367,7 @@ function AppShell() {
   }, [query, hits, view, snapshots, groupId]);
 
   const scopeTitle = useMemo(() => {
-    if (query.trim()) return "Результаты поиска";
+    if (query.trim()) return hits.length >= 300 ? "Первые 300 совпадений" : "Результаты поиска";
     if (view.kind === "all") return "Все базы";
     if (view.kind === "vault") {
       if (!activeSnapshot) return "База";
@@ -308,15 +375,17 @@ function AppShell() {
       return findGroup(activeSnapshot.root, groupId)?.name ?? activeSnapshot.vault.name;
     }
     return "";
-  }, [query, view, activeSnapshot, groupId]);
+  }, [query, hits.length, view, activeSnapshot, groupId]);
 
   const selectEntry = useCallback((item: ListItem) => {
+    setDetail(null);
     setSelection({ vaultId: item.vaultId, entryId: item.entry.id });
   }, []);
 
   useEffect(() => {
     if (!selection) {
       setDetail(null);
+      setDetailLoading(false);
       return;
     }
 
@@ -443,7 +512,14 @@ function AppShell() {
   const unlockVault = useCallback(
     async (id: string, password: string): Promise<string | null> => {
       try {
-        await unlock(id, password);
+        const serialized = await unlock(id, password);
+        clearSelection();
+        setQuery("");
+        if (serialized) {
+          const draft: EditorDraft = JSON.parse(serialized);
+          setRestored(draft);
+          setEditor(draft.state);
+        }
         setView({ kind: "vault", id });
         setGroupId(null);
         toast.push({ variant: "success", title: "База открыта" });
@@ -459,6 +535,8 @@ function AppShell() {
     async (id: string) => {
       try {
         await lock(id);
+        setQuery("");
+        clearSelection();
         toast.push({ variant: "info", title: "База заблокирована" });
       } catch (cause) {
         notifyError("Не удалось заблокировать базу", cause);
@@ -489,6 +567,8 @@ function AppShell() {
   const doLockAll = useCallback(async () => {
     try {
       await lockAll();
+      setHits([]);
+      setQuery("");
       setSelection(null);
       setDetail(null);
       toast.push({ variant: "info", title: "Все базы заблокированы" });
@@ -582,21 +662,26 @@ function AppShell() {
       if (!vault) return;
       setConfirm({
         title: `Убрать «${vault.name}» из списка?`,
-        description: vault.locked
-          ? "Файл базы остаётся на диске — он просто исчезнет из списка."
-          : "База открыта: она будет заблокирована, несохранённые изменения потеряются. Файл базы остаётся на диске.",
+        description:
+          vault.locked && vault.dirty
+            ? "При удалении из списка зашифрованный черновик будет потерян. Сначала разблокируйте базу и сохраните её."
+            : vault.locked
+              ? "Файл базы остаётся на диске — он просто исчезнет из списка."
+              : "База открыта: она будет заблокирована, несохранённые изменения потеряются. Файл базы остаётся на диске.",
         confirmLabel: "Убрать",
         destructive: true,
         action: async () => {
           await removeVault(id);
-          if (view.kind === "vault" && view.id === id) {
-            setView({ kind: "all" });
+          if (vaults.length === 1 || (view.kind === "vault" && view.id === id)) {
+            clearSelection();
+            setQuery("");
+            setView(vaults.length === 1 ? { kind: "welcome" } : { kind: "all" });
             setGroupId(null);
           }
         },
       });
     },
-    [vaults, removeVault, view],
+    [vaults, removeVault, view, clearSelection],
   );
 
   // --- Записи ------------------------------------------------------------------
@@ -630,13 +715,13 @@ function AppShell() {
           toast.push({ variant: "success", title: "Запись создана" });
         } else {
           entryId = editor.entry.id;
-          await api.updateEntry(vaultId, entryId, input);
-          if (groupId !== editor.entry.groupId) {
-            await api.moveEntry(vaultId, entryId, groupId);
-          }
+          await api.updateEntry(vaultId, entryId, input, groupId !== editor.entry.groupId ? groupId : undefined);
           toast.push({ variant: "success", title: "Запись обновлена" });
         }
 
+        setRestored(null);
+        selectVault(vaultId);
+        setGroupId(groupId);
         await reload(vaultId);
         setSelection({ vaultId, entryId });
         setDetail(await api.entryDetail(vaultId, entryId));
@@ -652,7 +737,7 @@ function AppShell() {
   const requestDeleteEntry = useCallback(() => {
     if (!selection || !detail) return;
     const snapshot = snapshots[selection.vaultId];
-    const permanent = detail.inRecycleBin || !snapshot || snapshot.recycleBinId === null;
+    const permanent = detail.inRecycleBin || !snapshot?.recycleBinEnabled;
 
     setConfirm({
       title: permanent ? "Удалить запись навсегда?" : "Удалить запись?",
@@ -789,19 +874,24 @@ function AppShell() {
   const requestDeleteGroup = useCallback(
     (id: string, name: string) => {
       if (view.kind !== "vault") return;
+      const permanent = !activeSnapshot?.recycleBinEnabled || recycleBinIds(activeSnapshot.root).has(id);
+      const count = activeSnapshot ? (findGroup(activeSnapshot.root, id)?.entryCount ?? 0) : 0;
       setConfirm({
-        title: `Удалить группу «${name}»?`,
-        description: "Группа и все записи в ней переместятся в корзину базы.",
-        confirmLabel: "Удалить",
+        title: permanent ? `Удалить группу «${name}» навсегда?` : `Удалить группу «${name}»?`,
+        description: permanent
+          ? `Группа и все вложенные группы будут удалены безвозвратно. Записей внутри — ${count}.`
+          : `Группа и все записи в ней переместятся в корзину. Записей внутри — ${count}.`,
+        confirmLabel: permanent ? "Удалить навсегда" : "В корзину",
         destructive: true,
         action: async () => {
           applySnapshot(await api.deleteGroup(view.id, id));
-          if (groupId === id) setGroupId(null);
+          setGroupId(null);
+          clearSelection();
           toast.push({ variant: "info", title: "Группа удалена" });
         },
       });
     },
-    [view, groupId, applySnapshot, toast],
+    [view, activeSnapshot, clearSelection, applySnapshot, toast],
   );
 
   // --- Подтверждения -----------------------------------------------------------
@@ -821,6 +911,7 @@ function AppShell() {
 
   // --- Горячие клавиши и автоблокировка -----------------------------------------
 
+  const saveTarget = selection ? vaults.find((v) => v.id === selection.vaultId) : activeVault;
   const modalOpen =
     editor !== null || confirm !== null || groupDialog !== null || totpOpen || newVaultOpen || cloudOpen;
 
@@ -839,8 +930,8 @@ function AppShell() {
         if (canCreate) openCreate();
       } else if (key === "s") {
         event.preventDefault();
-        if (activeVault && !activeVault.locked) {
-          void (activeVault.canSave ? save(activeVault.id) : saveAs(activeVault.id));
+        if (saveTarget && !saveTarget.locked) {
+          void (saveTarget.canSave ? save(saveTarget.id) : saveAs(saveTarget.id));
         }
       } else if (key === "l") {
         event.preventDefault();
@@ -854,25 +945,40 @@ function AppShell() {
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [modalOpen, canCreate, openCreate, activeVault, save, saveAs, requestLock, requestLockAll, addVaults]);
+  }, [modalOpen, canCreate, openCreate, activeVault, saveTarget, save, saveAs, requestLock, requestLockAll, addVaults]);
 
+  const needsIdleLock = anyUnlocked || totpOpen || newVaultOpen || cloudOpen;
   useEffect(() => {
-    // С несохранёнными изменениями базы не блокируются, чтобы ничего не потерять.
-    if (!anyUnlocked || anyDirty) return;
-
-    let timer = window.setTimeout(() => void doLockAll(), IDLE_LOCK_MS);
-    const reset = () => {
-      window.clearTimeout(timer);
-      timer = window.setTimeout(() => void doLockAll(), IDLE_LOCK_MS);
+    if (!needsIdleLock) return;
+    let deadline = Date.now() + IDLE_LOCK_MS;
+    let expired = false;
+    const expire = () => {
+      if (expired) return;
+      expired = true;
+      onIdle(draftRef.current);
     };
-
+    let timer = window.setTimeout(expire, IDLE_LOCK_MS);
+    const check = () => {
+      if (Date.now() >= deadline) expire();
+    };
+    const reset = () => {
+      check();
+      if (expired) return;
+      deadline = Date.now() + IDLE_LOCK_MS;
+      window.clearTimeout(timer);
+      timer = window.setTimeout(expire, IDLE_LOCK_MS);
+    };
     const events = ["mousemove", "mousedown", "keydown", "wheel", "touchstart"] as const;
-    for (const event of events) window.addEventListener(event, reset, { passive: true });
+    for (const event of events) window.addEventListener(event, reset, { passive: true, capture: true });
+    window.addEventListener("focus", check);
+    document.addEventListener("visibilitychange", check);
     return () => {
       window.clearTimeout(timer);
-      for (const event of events) window.removeEventListener(event, reset);
+      for (const event of events) window.removeEventListener(event, reset, true);
+      window.removeEventListener("focus", check);
+      document.removeEventListener("visibilitychange", check);
     };
-  }, [anyUnlocked, anyDirty, doLockAll]);
+  }, [needsIdleLock, onIdle]);
 
   // --- Отрисовка ---------------------------------------------------------------
 
@@ -887,13 +993,13 @@ function AppShell() {
   const selectedVaultName = selection ? (snapshots[selection.vaultId]?.vault.name ?? "") : "";
 
   return (
-    <div
-      className="flex h-full flex-col"
-      style={{ "--titlebar-inset": isMac ? "78px" : "0px" } as CSSProperties}
-    >
+    <div className="flex h-full flex-col" style={{ "--titlebar-inset": isMac ? "78px" : "0px" } as CSSProperties}>
       <Toolbar
         query={query}
-        onQueryChange={setQuery}
+        onQueryChange={(value) => {
+          clearSelection();
+          setQuery(value);
+        }}
         searchRef={searchRef}
         searching={searching}
         onAddVaults={() => void addVaults()}
@@ -915,7 +1021,11 @@ function AppShell() {
           groupId={groupId}
           onSelectAll={selectAll}
           onSelectVault={selectVault}
-          onSelectGroup={setGroupId}
+          onSelectGroup={(id) => {
+            clearSelection();
+            setQuery("");
+            setGroupId(id);
+          }}
           onRemoveVault={requestRemoveVault}
           onCreateGroup={(parentId) => {
             setGroupName("");
@@ -929,6 +1039,25 @@ function AppShell() {
         />
 
         <main className="flex min-w-0 flex-1 flex-col">
+          {vaults
+            .filter((v) => v.dirty && v.id !== activeVault?.id)
+            .map((v) => (
+              <div
+                key={v.id}
+                className="flex items-center justify-between gap-2 border-b border-border bg-warning/10 px-3 py-1 text-xs"
+              >
+                <span className="truncate">
+                  {v.name} · {v.locked ? "черновик до выхода из приложения" : "изменения не сохранены на диск"}
+                </span>
+                <Button
+                  size="sm"
+                  disabled={saving}
+                  onClick={() => (v.locked ? selectVault(v.id) : void (v.canSave ? save(v.id) : saveAs(v.id)))}
+                >
+                  {v.locked ? "Разблокировать" : v.canSave ? "Сохранить базу" : "Сохранить копию"}
+                </Button>
+              </div>
+            ))}
           {activeVault && !activeVault.locked ? (
             <div className="flex h-11 shrink-0 items-center gap-2 border-b border-border bg-background px-3">
               <LockOpen className="h-4 w-4 shrink-0 text-primary" aria-hidden="true" />
@@ -946,9 +1075,7 @@ function AppShell() {
                   Только чтение
                 </span>
               ) : null}
-              {activeVault.dirty ? (
-                <span className="shrink-0 text-xs text-warning">● не сохранено</span>
-              ) : null}
+              {activeVault.dirty ? <span className="shrink-0 text-xs text-warning">● не сохранено</span> : null}
 
               <div className="ml-auto flex shrink-0 items-center gap-1">
                 {activeVault.canSave ? (
@@ -964,11 +1091,21 @@ function AppShell() {
                     {saving ? "Сохраняем…" : "Сохранить"}
                   </Button>
                 ) : null}
-                <Button variant="secondary" size="sm" onClick={() => void saveAs(activeVault.id)} title="Сохранить копию в новом файле">
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => void saveAs(activeVault.id)}
+                  title="Сохранить копию в новом файле"
+                >
                   <FolderOutput className="h-3.5 w-3.5" aria-hidden="true" />
                   {activeVault.canSave ? "Сохранить как…" : "Сохранить как KDBX 4.1…"}
                 </Button>
-                <Button variant="ghost" size="sm" onClick={() => requestLock(activeVault.id)} title="Заблокировать (⌘L)">
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => requestLock(activeVault.id)}
+                  title="Заблокировать (⌘L)"
+                >
                   <Lock className="h-3.5 w-3.5" aria-hidden="true" />
                   Заблокировать
                 </Button>
@@ -1022,26 +1159,31 @@ function AppShell() {
         </main>
       </div>
 
-      <EntryEditor
-        state={editor}
-        groups={editor ? (snapshots[editor.vaultId]?.root ?? null) : null}
-        onClose={() => setEditor(null)}
-        onSubmit={submitEditor}
-      />
+      {editor && snapshots[editor.vaultId] && (
+        <EntryEditor
+          draftRef={draftRef}
+          restored={restored}
+          state={editor}
+          groups={editor ? (snapshots[editor.vaultId]?.root ?? null) : null}
+          onClose={() => {
+            setEditor(null);
+            setRestored(null);
+          }}
+          onSubmit={submitEditor}
+        />
+      )}
 
-      <NewVaultDialog
-        open={newVaultOpen}
-        onClose={() => setNewVaultOpen(false)}
-        onCreate={createVault}
-      />
+      <NewVaultDialog open={newVaultOpen} onClose={() => setNewVaultOpen(false)} onCreate={createVault} />
 
-      <CloudDialog
-        open={cloudOpen}
-        onClose={() => setCloudOpen(false)}
-        vaults={vaults}
-        config={syncConfig}
-        onChanged={afterSyncChange}
-      />
+      {cloudOpen && (
+        <CloudDialog
+          open={cloudOpen}
+          onClose={() => setCloudOpen(false)}
+          vaults={vaults}
+          config={syncConfig}
+          onChanged={afterSyncChange}
+        />
+      )}
 
       <TotpGenerator
         open={totpOpen}

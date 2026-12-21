@@ -2,6 +2,7 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 
@@ -25,15 +26,35 @@ pub enum BlobBackend {
 #[derive(Debug, Clone)]
 pub struct Config {
     pub bind: SocketAddr,
+    /// Отдельный адрес админ-панели. Если не задан, панель доступна на основном
+    /// адресе по пути `/admin` — так удобно при самостоятельном развёртывании.
+    pub admin_bind: Option<SocketAddr>,
     pub database_url: String,
-    /// Общий токен этапа 0: один на весь сервер, заменяет аккаунты.
-    pub shared_token: String,
     pub max_blob_bytes: usize,
     pub blobs: BlobBackend,
+    /// Время жизни токена доступа; токен устройства живёт до отзыва.
+    pub access_token_ttl: Duration,
+    pub admin_session_ttl: Duration,
+    /// Идентификатор и адрес, на которых браузер регистрирует passkey администратора.
+    pub admin_rp_id: String,
+    pub admin_rp_origin: String,
+    /// Папка со статическими файлами админ-панели.
+    pub admin_static_dir: PathBuf,
+    /// Публичный адрес сервера: попадает в письма.
+    pub public_url: Option<String>,
 }
 
 fn var(name: &str) -> Option<String> {
     std::env::var(name).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+fn seconds(name: &str, default: u64) -> Result<Duration> {
+    let value = var(name)
+        .map(|v| v.parse::<u64>())
+        .transpose()
+        .with_context(|| format!("{name} должен быть целым числом секунд"))?
+        .unwrap_or(default);
+    Ok(Duration::from_secs(value))
 }
 
 impl Config {
@@ -43,12 +64,12 @@ impl Config {
             .parse::<SocketAddr>()
             .context("BIND должен быть адресом вида 127.0.0.1:8787")?;
 
-        let database_url = var("DATABASE_URL").context("Не задана переменная DATABASE_URL")?;
+        let admin_bind = var("ADMIN_BIND")
+            .map(|value| value.parse::<SocketAddr>())
+            .transpose()
+            .context("ADMIN_BIND должен быть адресом вида 127.0.0.1:8788")?;
 
-        let shared_token = var("SHARED_TOKEN").context("Не задана переменная SHARED_TOKEN")?;
-        if shared_token.len() < 16 {
-            bail!("SHARED_TOKEN должен быть не короче 16 символов");
-        }
+        let database_url = var("DATABASE_URL").context("Не задана переменная DATABASE_URL")?;
 
         let max_blob_bytes = var("MAX_BLOB_BYTES")
             .map(|v| v.parse::<usize>())
@@ -73,10 +94,16 @@ impl Config {
 
         Ok(Self {
             bind,
+            admin_bind,
             database_url,
-            shared_token,
             max_blob_bytes,
             blobs,
+            access_token_ttl: seconds("ACCESS_TOKEN_TTL_SECS", 15 * 60)?,
+            admin_session_ttl: seconds("ADMIN_SESSION_TTL_SECS", 30 * 60)?,
+            admin_rp_id: var("ADMIN_RP_ID").unwrap_or_else(|| "localhost".to_string()),
+            admin_rp_origin: var("ADMIN_RP_ORIGIN").unwrap_or_else(|| "http://localhost:8787".to_string()),
+            admin_static_dir: PathBuf::from(var("ADMIN_STATIC_DIR").unwrap_or_else(|| "./admin/dist".to_string())),
+            public_url: var("PUBLIC_URL"),
         })
     }
 

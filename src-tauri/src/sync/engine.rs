@@ -9,11 +9,11 @@ use std::path::{Path, PathBuf};
 use chrono::Local;
 use keepass::db::Database;
 use keepass::db::merge::{MergeEventTarget, MergeEventType, MergeLog};
-use keepass::{DatabaseKey, DatabaseVersion, CURRENT_TARGET_DATABASE_VERSION};
+use keepass::{CURRENT_TARGET_DATABASE_VERSION, DatabaseKey, DatabaseVersion};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, AppResult};
-use crate::fsutil::write_atomic;
+use crate::fsutil::{replace_checked, write_new};
 use crate::sync::client::{IfMatch, PushOutcome, RemoteVault, SyncClient};
 use crate::sync::sha256_hex;
 use crate::sync::state::VaultSync;
@@ -68,6 +68,8 @@ pub struct MergeReport {
 
 /// Итог синхронизации. `Debug` намеренно не реализован: внутри расшифрованная база.
 pub struct SyncOutcome {
+    /// Файл меняется только под блокировкой реестра после проверки сеанса.
+    pub replacement: Option<(String, Vec<u8>)>,
     pub action: SyncAction,
     /// Ревизия сервера, соответствующая локальному файлу после синхронизации.
     pub base_revision: i64,
@@ -86,8 +88,26 @@ pub struct SyncOutcome {
 }
 
 impl SyncOutcome {
+    pub fn commit(&mut self, path: &Path) -> AppResult<()> {
+        if let Some((expected, data)) = self.replacement.take() {
+            let current = fs::read(path)?;
+            if sha256_hex(&current) != expected {
+                return Err(AppError::new(
+                    "external_change",
+                    "Файл изменился во время синхронизации",
+                ));
+            }
+            if current != data {
+                self.backup = Some(backup_file(path, &current)?);
+                replace_checked(path, &data, &expected)?;
+            }
+        }
+        Ok(())
+    }
+
     fn unchanged(action: SyncAction, link: &VaultSync) -> Self {
         Self {
+            replacement: None,
             action,
             base_revision: link.base_revision,
             synced_sha256: link.synced_sha256.clone(),
@@ -112,6 +132,12 @@ pub async fn sync(
     key: Option<DatabaseKey>,
     dirty: bool,
 ) -> AppResult<SyncOutcome> {
+    if link.conflict_copy.is_some() {
+        let mut pending = SyncOutcome::unchanged(SyncAction::KeptBoth, link);
+        pending.conflict_copy = link.conflict_copy.as_ref().map(PathBuf::from);
+        pending.warnings.push("Выберите версию в настройках облака".into());
+        return Ok(pending);
+    }
     if dirty {
         // Несохранённые изменения ещё не в файле: отправлять нечего, а заменять файл нельзя.
         return Ok(SyncOutcome::unchanged(SyncAction::Skipped, link));
@@ -150,7 +176,7 @@ pub async fn sync(
                 ..SyncOutcome::unchanged(SyncAction::UpToDate, link)
             });
         }
-        return pull(client, path, link, key, &remote).await;
+        return pull(client, local_sha, link, key, &remote).await;
     }
 
     resolve_conflict(client, path, link, key, local, local_sha).await
@@ -164,6 +190,7 @@ pub async fn adopt(
     remote_id: &str,
     key: Option<DatabaseKey>,
 ) -> AppResult<SyncOutcome> {
+    let expected = sha256_hex(&fs::read(path)?);
     let remote = client.get_vault(remote_id).await?;
     let (revision, data) = client.download(remote_id, None).await?;
     if sha256_hex(&data) != remote.sha256 {
@@ -171,16 +198,6 @@ pub async fn adopt(
             "sync_integrity",
             "Скачанная ревизия не совпала с метаданными сервера",
         ));
-    }
-
-    let current = fs::read(path).ok();
-    let unchanged = current.as_deref().is_some_and(|current| current == data.as_slice());
-    let backup = match &current {
-        Some(current) if !unchanged => Some(backup_file(path, current)?),
-        _ => None,
-    };
-    if !unchanged {
-        write_atomic(path, &data)?;
     }
 
     let (reopened, reload_failed) = reopen(&data, key);
@@ -192,9 +209,50 @@ pub async fn adopt(
         reload_failed,
         merge: None,
         conflict_copy: None,
-        backup,
+        backup: None,
+        replacement: Some((expected, data)),
         warnings: Vec::new(),
     })
+}
+
+/// Выбор относится только к показанной пользователю ревизии.
+/// Если версия уже другая, сохраняем новую копию и снова запрашиваем выбор.
+pub async fn resolve_choice(
+    client: &SyncClient,
+    path: &Path,
+    link: &VaultSync,
+    key: Option<DatabaseKey>,
+    use_remote: bool,
+) -> AppResult<SyncOutcome> {
+    if link.conflict_copy.is_none() {
+        return Err(AppError::invalid("Нет конфликта"));
+    }
+    if use_remote {
+        let outcome = adopt(client, path, &link.vault_id, key).await?;
+        if outcome.base_revision == link.base_revision && outcome.synced_sha256 == link.synced_sha256 {
+            return Ok(outcome);
+        }
+    } else {
+        let data = fs::read(path)?;
+        let hash = sha256_hex(&data);
+        if let PushOutcome::Created(vault) = client
+            .upload(&link.vault_id, data, IfMatch::Revision(link.base_revision))
+            .await?
+        {
+            return Ok(SyncOutcome {
+                base_revision: vault.revision,
+                synced_sha256: hash,
+                ..SyncOutcome::unchanged(SyncAction::Pushed, link)
+            });
+        }
+    }
+    let (revision, bytes) = client.download(&link.vault_id, None).await?;
+    keep_both(
+        path,
+        &bytes,
+        revision,
+        "Облачная версия изменилась. Сравните новую копию и выберите версию ещё раз.",
+    )
 }
 
 async fn push(
@@ -219,7 +277,7 @@ async fn push(
 
 async fn pull(
     client: &SyncClient,
-    path: &Path,
+    expected: String,
     link: &VaultSync,
     key: Option<DatabaseKey>,
     remote: &RemoteVault,
@@ -232,10 +290,6 @@ async fn pull(
         ));
     }
 
-    let current = fs::read(path)?;
-    let backup = backup_file(path, &current)?;
-    write_atomic(path, &data)?;
-
     let (reopened, reload_failed) = reopen(&data, key);
     Ok(SyncOutcome {
         action: SyncAction::Pulled,
@@ -245,17 +299,16 @@ async fn pull(
         reload_failed,
         merge: None,
         conflict_copy: None,
-        backup: Some(backup),
+        backup: None,
+        replacement: Some((expected, data)),
         warnings: Vec::new(),
     })
 }
 
 /// Разрешает конфликт: файл изменён и локально, и на сервере.
 ///
-/// Порядок важен для сохранности правок. Сначала слияние выполняется локально,
-/// и только затем на сервер отправляются обе версии: локальная (чтобы она
-/// осталась в истории) и результат слияния. Если слияние невозможно, на сервер
-/// ничего не отправляется, а удалённая версия сохраняется рядом с локальной.
+/// Публикуем только готовый результат слияния одним условным запросом.
+/// Исходная локальная версия остаётся в резервной копии на устройстве.
 async fn resolve_conflict(
     client: &SyncClient,
     path: &Path,
@@ -287,63 +340,27 @@ async fn resolve_conflict(
             log,
         } = merged;
 
-        // Обе исходные версии остаются в истории сервера: сначала локальная.
-        let pushed = match client
-            .upload(&link.vault_id, local.clone(), IfMatch::Revision(remote_revision))
-            .await
+        match client
+            .upload(&link.vault_id, merged_data.clone(), IfMatch::Revision(remote_revision))
+            .await?
         {
-            Ok(PushOutcome::Created(vault)) => vault,
-            // Пока шло слияние, на сервере появилась ещё одна ревизия: сливаем заново.
-            Ok(PushOutcome::Conflict { .. }) => continue,
-            // Сервер не изменён — состояние остаётся согласованным.
-            Err(error) => return Err(error),
-        };
-
-        let upload = client
-            .upload(
-                &link.vault_id,
-                merged_data.clone(),
-                IfMatch::Revision(pushed.revision),
-            )
-            .await;
-
-        match upload {
-            Ok(PushOutcome::Created(vault)) => {
-                let backup = backup_file(path, &local)?;
-                write_atomic(path, &merged_data)?;
+            PushOutcome::Conflict { .. } => continue,
+            PushOutcome::Created(vault) => {
                 return Ok(SyncOutcome {
                     action: SyncAction::Merged,
                     base_revision: vault.revision,
-                    synced_sha256: merged_sha,
-                    reopened: Some(OpenVault { db: merged_db, key }),
+                    synced_sha256: merged_sha.clone(),
+                    reopened: Some(OpenVault {
+                        db: merged_db,
+                        key,
+                        source_hash: merged_sha,
+                    }),
                     reload_failed: false,
                     merge: Some(report(&log)),
                     conflict_copy: None,
-                    backup: Some(backup),
+                    backup: None,
+                    replacement: Some((local_sha, merged_data)),
                     warnings: log.warnings.clone(),
-                });
-            }
-            // Кто-то успел загрузить ещё одну ревизию — начинаем заново с новой версией.
-            Ok(PushOutcome::Conflict { .. }) => continue,
-            Err(error) => {
-                // Локальная версия уже в истории сервера, а результат слияния записан на диск.
-                // synced_sha256 указывает на локальную версию (ревизию pushed.revision),
-                // поэтому следующая синхронизация отправит слитый файл как новую ревизию.
-                let backup = backup_file(path, &local)?;
-                write_atomic(path, &merged_data)?;
-                return Ok(SyncOutcome {
-                    action: SyncAction::Merged,
-                    base_revision: pushed.revision,
-                    synced_sha256: local_sha,
-                    reopened: Some(OpenVault { db: merged_db, key }),
-                    reload_failed: false,
-                    merge: Some(report(&log)),
-                    conflict_copy: None,
-                    backup: Some(backup),
-                    warnings: vec![format!(
-                        "Не удалось отправить слитую версию ({}). Она сохранена локально и будет отправлена при следующей синхронизации.",
-                        error.message
-                    )],
                 });
             }
         }
@@ -359,18 +376,13 @@ async fn resolve_conflict(
 }
 
 /// Запасной путь: локальная версия остаётся основной, удалённая сохраняется рядом.
-/// На сервер ничего не отправляется: `base_revision` — ревизия удалённой версии,
-/// поэтому следующая синхронизация отправит локальный файл как новую ревизию.
-fn keep_both(
-    path: &Path,
-    remote_data: &[u8],
-    base_revision: i64,
-    reason: &str,
-) -> AppResult<SyncOutcome> {
+/// До явного выбора пользователя обе версии остаются независимыми.
+fn keep_both(path: &Path, remote_data: &[u8], base_revision: i64, reason: &str) -> AppResult<SyncOutcome> {
     let copy = conflict_copy_path(path)?;
-    write_atomic(&copy, remote_data)?;
+    write_new(&copy, remote_data)?;
 
     Ok(SyncOutcome {
+        replacement: None,
         action: SyncAction::KeptBoth,
         base_revision,
         synced_sha256: sha256_hex(remote_data),
@@ -394,15 +406,18 @@ struct Merged {
 /// Сливает локальную и удалённую версии одним ключом. Ошибка возвращается
 /// текстом: он показывается пользователю как причина перехода к «сохранить обе».
 fn merge(local: &[u8], remote: &[u8], key: &DatabaseKey) -> Result<Merged, String> {
-    let mut base = open_db(local, key)
-        .map_err(|error| format!("Не удалось расшифровать локальную версию: {}", error.message))?;
+    let mut base =
+        open_db(local, key).map_err(|error| format!("Не удалось расшифровать локальную версию: {}", error.message))?;
     let other = open_db(remote, key)
         .map_err(|_| "У версий разные мастер-пароли: автоматическое слияние невозможно".to_string())?;
 
     // Слияние в keepass паникует, если корневые группы не совпадают, а в релизной
     // сборке паника обрывает процесс. Проверяем заранее: это две версии одной базы или нет.
     if base.root().id().uuid() != other.root().id().uuid() {
-        return Err("У версий разные корневые группы: это не две версии одной базы, автоматическое слияние невозможно".to_string());
+        return Err(
+            "У версий разные корневые группы: это не две версии одной базы, автоматическое слияние невозможно"
+                .to_string(),
+        );
     }
 
     let log = base
@@ -425,7 +440,7 @@ fn merge(local: &[u8], remote: &[u8], key: &DatabaseKey) -> Result<Merged, Strin
 /// Результат слияния всегда сохраняется в KDBX 4.1: версию 4.0 обновляем,
 /// KDBX 3.x конвертируем — так же, как при «Сохранить как…». Иначе файл,
 /// записанный другим клиентом в старом формате, нельзя было бы слить.
-fn prepare_for_save(db: &mut Database) -> AppResult<()> {
+pub(crate) fn prepare_for_save(db: &mut Database) -> AppResult<()> {
     match db.config.version {
         DatabaseVersion::KDB4(minor) if minor == crate::vault::target_minor() => Ok(()),
         DatabaseVersion::KDB4(_) => db
@@ -451,7 +466,14 @@ fn reopen(data: &[u8], key: Option<DatabaseKey>) -> (Option<OpenVault>, bool) {
         return (None, false);
     };
     match open_db(data, &key) {
-        Ok(db) => (Some(OpenVault { db, key }), false),
+        Ok(db) => (
+            Some(OpenVault {
+                db,
+                key,
+                source_hash: sha256_hex(data),
+            }),
+            false,
+        ),
         Err(_) => (None, true),
     }
 }
@@ -499,7 +521,7 @@ fn sibling_path(path: &Path, label: &str, stamp: &str) -> AppResult<PathBuf> {
 fn backup_file(path: &Path, data: &[u8]) -> AppResult<PathBuf> {
     let stamp = Local::now().format("%d.%m.%Y %H-%M-%S").to_string();
     let backup = sibling_path(path, "backup", &stamp)?;
-    write_atomic(&backup, data)?;
+    write_new(&backup, data)?;
     Ok(backup)
 }
 

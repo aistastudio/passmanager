@@ -54,6 +54,9 @@ pub struct VaultSnapshot {
     pub vault: VaultInfo,
     pub root: GroupDto,
     pub entries: Vec<EntrySummary>,
+    pub recycle_bin_enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub editor_draft: Option<String>,
     pub recycle_bin_id: Option<String>,
 }
 

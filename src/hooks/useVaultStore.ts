@@ -1,4 +1,4 @@
-import { useCallback, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 
 import { api } from "../lib/api";
 import type { VaultInfo, VaultSnapshot } from "../lib/types";
@@ -11,6 +11,7 @@ export function useVaultStore() {
   const [vaults, setVaults] = useState<VaultInfo[]>([]);
   const [snapshots, setSnapshots] = useState<Record<string, VaultSnapshot>>({});
   const [loading, setLoading] = useState(true);
+  const epoch = useRef(0);
 
   const applySnapshot = useCallback((snapshot: VaultSnapshot) => {
     setSnapshots((current) => ({ ...current, [snapshot.vault.id]: snapshot }));
@@ -37,14 +38,16 @@ export function useVaultStore() {
     }
   }, []);
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (changed?: string[]) => {
+    const current = ++epoch.current;
     setLoading(true);
     try {
       const list = await api.listVaults();
+      if (current !== epoch.current) return;
       setVaults(list);
       const loaded = await Promise.all(
         list
-          .filter((vault) => !vault.locked)
+          .filter((vault) => !vault.locked && (!changed || changed.includes(vault.id)))
           .map(async (vault) => {
             try {
               return [vault.id, await api.vaultSnapshot(vault.id)] as const;
@@ -53,15 +56,26 @@ export function useVaultStore() {
             }
           }),
       );
-      setSnapshots(Object.fromEntries(loaded.filter((item) => item !== null)));
+      if (current !== epoch.current) return;
+      const fresh = Object.fromEntries(loaded.filter((item) => item !== null));
+      setSnapshots((previous) => {
+        if (!changed) return fresh;
+        const result = { ...fresh };
+        for (const vault of list) {
+          if (!vault.locked && !changed.includes(vault.id) && previous[vault.id]) result[vault.id] = previous[vault.id];
+        }
+        return result;
+      });
     } finally {
-      setLoading(false);
+      if (current === epoch.current) setLoading(false);
     }
   }, []);
 
   const reload = useCallback(
     async (id: string) => {
-      applySnapshot(await api.vaultSnapshot(id));
+      const start = epoch.current;
+      const snap = await api.vaultSnapshot(id);
+      if (start === epoch.current) applySnapshot(snap);
     },
     [applySnapshot],
   );
@@ -95,20 +109,27 @@ export function useVaultStore() {
 
   const unlock = useCallback(
     async (id: string, password: string) => {
-      applySnapshot(await api.unlockVault(id, password));
+      const { editorDraft, ...snapshot } = await api.unlockVault(id, password);
+      applySnapshot(snapshot);
+      return editorDraft;
     },
     [applySnapshot],
   );
 
   const lock = useCallback(
     async (id: string) => {
-      setVaultInfo(await api.lockVault(id));
+      const info = await api.lockVault(id);
+      epoch.current++;
+      setLoading(false);
+      setVaultInfo(info);
     },
     [setVaultInfo],
   );
 
   const lockAll = useCallback(async () => {
     setVaults(await api.lockAllVaults());
+    epoch.current++;
+    setLoading(false);
     setSnapshots({});
   }, []);
 

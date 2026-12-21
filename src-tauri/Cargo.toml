@@ -34,7 +34,12 @@ argon2 = { package = "rust-argon2", version = "3.0" }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 sha2 = "0.11"
 hex = "0.4"
+base64 = "0.22"
 percent-encoding = "2"
+# Общие криптографические примитивы: OPAQUE, шифрование метаданных, токены, почта.
+passmanager-sync-protocol = { path = "../sync-protocol" }
+# Токен устройства и ключ шифрования названий — в системном хранилище ключей.
+keyring = "4"
 
 [dev-dependencies]
 tauri = { version = "2", features = ["test"] }

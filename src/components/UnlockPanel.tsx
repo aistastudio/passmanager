@@ -42,9 +42,12 @@ export function UnlockPanel({ vault, onUnlock, onRemove }: UnlockPanelProps) {
           <p className="truncate text-xs text-muted-foreground" title={vault.path}>
             {vault.path}
           </p>
-          {vault.format ? (
-            <p className="font-mono text-[11px] text-muted-foreground">{vault.format}</p>
-          ) : null}
+          {vault.dirty && (
+            <p className="text-sm text-warning">
+              Есть зашифрованный черновик. Разблокируйте базу и сохраните изменения до выхода.
+            </p>
+          )}
+          {vault.format ? <p className="font-mono text-[11px] text-muted-foreground">{vault.format}</p> : null}
         </div>
 
         {vault.missing ? (
@@ -73,12 +76,22 @@ export function UnlockPanel({ vault, onUnlock, onRemove }: UnlockPanelProps) {
               aria-label={revealed ? "Скрыть пароль" : "Показать пароль"}
               className="absolute top-1/2 right-1.5 -translate-y-1/2 rounded-sm p-1.5 text-muted-foreground transition-colors duration-100 hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
-              {revealed ? <EyeOff className="h-4 w-4" aria-hidden="true" /> : <Eye className="h-4 w-4" aria-hidden="true" />}
+              {revealed ? (
+                <EyeOff className="h-4 w-4" aria-hidden="true" />
+              ) : (
+                <Eye className="h-4 w-4" aria-hidden="true" />
+              )}
             </button>
           </div>
         </Field>
 
-        <Button type="submit" variant="primary" className="w-full" disabled={busy || password.length === 0} aria-busy={busy}>
+        <Button
+          type="submit"
+          variant="primary"
+          className="w-full"
+          disabled={busy || password.length === 0}
+          aria-busy={busy}
+        >
           {busy ? "Расшифровываем…" : "Разблокировать"}
         </Button>
 

@@ -1,15 +1,15 @@
+use crate::sync::sha256_hex;
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::BufReader;
 use std::path::{Path, PathBuf};
 
 use chrono::NaiveDateTime;
 use keepass::config::{CompressionConfig, DatabaseConfig, InnerCipherConfig, KdfConfig, OuterCipherConfig};
 use keepass::db::{
-    fields, CustomDataItem, CustomDataValue, Database, Entry, EntryId, EntryMut, EntryRef, GroupId, GroupRef, Times,
-    Value, TOTP,
+    CustomDataItem, CustomDataValue, Database, Entry, EntryId, EntryMut, EntryRef, GroupId, GroupRef, TOTP, Times,
+    Value, fields,
 };
-use keepass::{DatabaseKey, DatabaseVersion, CURRENT_TARGET_DATABASE_VERSION};
+use keepass::{CURRENT_TARGET_DATABASE_VERSION, DatabaseKey, DatabaseVersion};
 use uuid::Uuid;
 
 use crate::dto::{
@@ -36,7 +36,11 @@ fn is_protected_custom_field(key: &str) -> bool {
 
 /// Тип записи из её пользовательских данных.
 fn entry_kind(entry: &Entry) -> Option<String> {
-    match entry.custom_data.get(KIND_CUSTOM_DATA_KEY).and_then(|item| item.value.as_ref()) {
+    match entry
+        .custom_data
+        .get(KIND_CUSTOM_DATA_KEY)
+        .and_then(|item| item.value.as_ref())
+    {
         Some(CustomDataValue::String(kind)) if !kind.is_empty() => Some(kind.clone()),
         _ => None,
     }
@@ -107,9 +111,66 @@ const STANDARD_FIELDS: [&str; 5] = [
 pub struct OpenVault {
     pub db: Database,
     pub key: DatabaseKey,
+    pub source_hash: String,
+}
+
+#[derive(Clone)]
+pub struct Draft {
+    bytes: std::sync::Arc<[u8]>,
+    editor: Option<EntryId>,
+    source_hash: String,
+    version: DatabaseVersion,
+    dirty: bool,
+}
+
+impl Draft {
+    fn seal(open: &OpenVault, dirty: bool, editor: Option<&str>) -> AppResult<Self> {
+        // Только временная копия. Не добавляем черновик в настоящую историю KDBX.
+        let mut db = open.db.clone();
+        let version = db.config.version.clone();
+        crate::sync::engine::prepare_for_save(&mut db)?;
+        let editor = editor.map(|text| {
+            let mut root = db.root_mut();
+            let mut row = root.add_entry();
+            row.set_protected(fields::PASSWORD, text);
+            row.id()
+        });
+        let mut bytes = vec![];
+        db.save(&mut bytes, open.key.clone())?;
+        Ok(Self {
+            bytes: bytes.into(),
+            editor,
+            source_hash: open.source_hash.clone(),
+            version,
+            dirty,
+        })
+    }
+
+    pub fn decrypt(&self, password: &str) -> AppResult<(OpenVault, Option<String>, bool)> {
+        let key = DatabaseKey::new().with_password(password);
+        let mut db = Database::open(&mut self.bytes.as_ref(), key.clone())?;
+        db.config.version = self.version.clone();
+        let mut text = None;
+        if let Some(id) = self.editor {
+            let row = db.entry_mut(id).ok_or_else(|| AppError::not_found("черновик"))?;
+            text = row.get_password().map(str::to_owned);
+            row.remove();
+        }
+        Ok((
+            OpenVault {
+                db,
+                key,
+                source_hash: self.source_hash.clone(),
+            },
+            text,
+            self.dirty,
+        ))
+    }
 }
 
 pub struct Vault {
+    generation: Uuid,
+    draft: Option<Draft>,
     pub id: String,
     pub path: PathBuf,
     pub name: String,
@@ -124,6 +185,7 @@ impl Vault {
     fn touch(&mut self) {
         self.dirty = true;
         self.revision += 1;
+        self.generation = Uuid::new_v4();
     }
 
     fn info(&self) -> VaultInfo {
@@ -205,8 +267,8 @@ impl Registry {
     /// Регистрирует файл базы (пока заблокированной). Повторное добавление того же пути
     /// возвращает уже существующую запись.
     pub fn add(&mut self, path: &Path) -> AppResult<VaultInfo> {
-        let path = fs::canonicalize(path)
-            .map_err(|_| AppError::new("io", format!("Файл недоступен: {}", path.display())))?;
+        let path =
+            fs::canonicalize(path).map_err(|_| AppError::new("io", format!("Файл недоступен: {}", path.display())))?;
         let id = path.to_string_lossy().to_string();
 
         if let Some(existing) = self.vaults.iter().find(|v| v.id == id) {
@@ -227,6 +289,8 @@ impl Registry {
             .unwrap_or_else(|| id.clone());
 
         let vault = Vault {
+            generation: Uuid::new_v4(),
+            draft: None,
             id,
             name,
             path,
@@ -253,6 +317,8 @@ impl Registry {
     pub fn install(&mut self, id: &str, open: OpenVault) -> AppResult<VaultInfo> {
         let vault = self.get_mut(id)?;
         vault.version = Some(open.db.config.version.clone());
+        vault.generation = Uuid::new_v4();
+        vault.draft = None;
         vault.open = Some(open);
         vault.dirty = false;
         Ok(vault.info())
@@ -272,6 +338,8 @@ impl Registry {
         let version = Some(open.db.config.version.clone());
 
         let vault = Vault {
+            generation: Uuid::new_v4(),
+            draft: None,
             id,
             name,
             path,
@@ -285,17 +353,73 @@ impl Registry {
         Ok(info)
     }
 
+    pub fn generation(&self, id: &str) -> AppResult<Uuid> {
+        Ok(self.get(id)?.generation)
+    }
+
+    pub fn check_generation(&self, id: &str, generation: Uuid) -> AppResult<()> {
+        if self.generation(id)? != generation {
+            return Err(AppError::new("stale", "Состояние базы изменилось. Повторите операцию."));
+        }
+        Ok(())
+    }
+
+    pub fn begin_unlock(&self, id: &str) -> AppResult<(Uuid, PathBuf, Option<Draft>)> {
+        let vault = self.get(id)?;
+        if vault.open.is_some() {
+            return Err(AppError::invalid("База уже открыта"));
+        }
+        Ok((vault.generation, vault.path.clone(), vault.draft.clone()))
+    }
+
+    pub fn finish_unlock(
+        &mut self,
+        id: &str,
+        generation: Uuid,
+        opened: (OpenVault, Option<String>, bool),
+    ) -> AppResult<VaultSnapshot> {
+        self.check_generation(id, generation)?;
+        let (open, editor, dirty) = opened;
+        self.install(id, open)?;
+        self.get_mut(id)?.dirty = dirty;
+        let mut snap = self.snapshot(id)?;
+        snap.editor_draft = editor;
+        Ok(snap)
+    }
+
+    pub fn idle_lock(&mut self, editor_id: Option<&str>, editor: Option<&str>) -> AppResult<Vec<VaultInfo>> {
+        for vault in &mut self.vaults {
+            vault.generation = Uuid::new_v4();
+            let Some(open) = vault.open.as_ref() else { continue };
+            let text = editor.filter(|_| Some(vault.id.as_str()) == editor_id);
+            if vault.dirty || text.is_some() {
+                vault.draft = Some(Draft::seal(open, vault.dirty, text)?);
+                vault.dirty = true;
+            }
+            vault.open = None;
+        }
+        Ok(self.list())
+    }
+
+    pub fn source_hash(&self, id: &str) -> AppResult<Option<&str>> {
+        Ok(self.get(id)?.open.as_ref().map(|o| o.source_hash.as_str()))
+    }
+
     pub fn lock(&mut self, id: &str) -> AppResult<VaultInfo> {
         let vault = self.get_mut(id)?;
-        vault.open = None;
-        vault.dirty = false;
+        vault.generation = Uuid::new_v4();
+        if vault.open.take().is_some() {
+            vault.dirty = false;
+        }
         Ok(vault.info())
     }
 
     pub fn lock_all(&mut self) -> Vec<VaultInfo> {
         for vault in &mut self.vaults {
-            vault.open = None;
-            vault.dirty = false;
+            vault.generation = Uuid::new_v4();
+            if vault.open.take().is_some() {
+                vault.dirty = false;
+            }
         }
         self.list()
     }
@@ -317,6 +441,8 @@ impl Registry {
             vault: vault.info(),
             root,
             entries,
+            recycle_bin_enabled: db.meta.recyclebin_enabled == Some(true),
+            editor_draft: None,
             recycle_bin_id: bin.map(|b| b.uuid().to_string()),
         })
     }
@@ -331,15 +457,13 @@ impl Registry {
         let vault = self.get_mut(vault_id)?;
         let open = vault.open.as_mut().ok_or_else(AppError::locked)?;
         let group = parse_group_id(group_id)?;
+        let otp = checked_totp(input)?;
 
         let id = {
-            let mut group = open
-                .db
-                .group_mut(group)
-                .ok_or_else(|| AppError::not_found("группа"))?;
+            let mut group = open.db.group_mut(group).ok_or_else(|| AppError::not_found("группа"))?;
             let mut entry = group.add_entry();
             entry.set_icon_builtin(0);
-            apply_entry(&mut entry, input)?;
+            apply_validated(&mut entry, input, otp);
             entry.id()
         };
 
@@ -349,23 +473,37 @@ impl Registry {
     }
 
     pub fn update_entry(&mut self, vault_id: &str, entry_id: &str, input: &EntryInput) -> AppResult<EntryDetail> {
+        self.update_and_move(vault_id, entry_id, input, None)
+    }
+
+    pub fn update_and_move(
+        &mut self,
+        vault_id: &str,
+        entry_id: &str,
+        input: &EntryInput,
+        group_id: Option<&str>,
+    ) -> AppResult<EntryDetail> {
         let vault = self.get_mut(vault_id)?;
         let open = vault.open.as_mut().ok_or_else(AppError::locked)?;
         let id = parse_entry_id(entry_id)?;
-
-        let mut entry = open
-            .db
-            .entry_mut(id)
-            .ok_or_else(|| AppError::not_found("запись"))?;
+        let otp = checked_totp(input)?;
+        let target = group_id.map(parse_group_id).transpose()?;
+        if target.is_some_and(|group| open.db.group(group).is_none()) {
+            return Err(AppError::not_found("группа"));
+        }
+        let mut entry = open.db.entry_mut(id).ok_or_else(|| AppError::not_found("запись"))?;
         let mut result = Ok(());
         entry.edit_tracking(|tracked| {
-            result = apply_entry(&mut tracked.as_mut(), input);
+            if let Some(group) = target {
+                result = tracked.move_to(group).map_err(|_| AppError::not_found("группа"));
+            }
+            if result.is_ok() {
+                apply_validated(&mut tracked.as_mut(), input, otp);
+            }
         });
         result?;
-
-        let detail = entry_detail(&open.db, id)?;
         vault.touch();
-        Ok(detail)
+        self.entry_detail(vault_id, entry_id)
     }
 
     pub fn delete_entry(&mut self, vault_id: &str, entry_id: &str) -> AppResult<()> {
@@ -376,19 +514,13 @@ impl Registry {
         // Корзина создаётся при первом удалении, если она включена в настройках базы.
         let bin = ensure_recycle_bin(&mut open.db);
         let inside_bin = {
-            let entry = open
-                .db
-                .entry(id)
-                .ok_or_else(|| AppError::not_found("запись"))?;
+            let entry = open.db.entry(id).ok_or_else(|| AppError::not_found("запись"))?;
             in_recycle_bin(&open.db, entry.parent().id(), bin)
         };
 
         match bin {
             Some(bin_id) if !inside_bin => {
-                let mut entry = open
-                    .db
-                    .entry_mut(id)
-                    .ok_or_else(|| AppError::not_found("запись"))?;
+                let mut entry = open.db.entry_mut(id).ok_or_else(|| AppError::not_found("запись"))?;
                 let mut result = Ok(());
                 entry.edit_tracking(|tracked| {
                     result = tracked
@@ -417,15 +549,10 @@ impl Registry {
         let id = parse_entry_id(entry_id)?;
         let target = parse_group_id(group_id)?;
 
-        let mut entry = open
-            .db
-            .entry_mut(id)
-            .ok_or_else(|| AppError::not_found("запись"))?;
+        let mut entry = open.db.entry_mut(id).ok_or_else(|| AppError::not_found("запись"))?;
         let mut result = Ok(());
         entry.edit_tracking(|tracked| {
-            result = tracked
-                .move_to(target)
-                .map_err(|_| AppError::not_found("группа"));
+            result = tracked.move_to(target).map_err(|_| AppError::not_found("группа"));
         });
         result?;
 
@@ -440,20 +567,14 @@ impl Registry {
         let id = parse_entry_id(entry_id)?;
 
         let (old_fields, old_tags) = {
-            let entry = open
-                .db
-                .entry(id)
-                .ok_or_else(|| AppError::not_found("запись"))?;
+            let entry = open.db.entry(id).ok_or_else(|| AppError::not_found("запись"))?;
             let old = entry
                 .historical(index)
                 .ok_or_else(|| AppError::not_found("версия истории"))?;
             (old.fields.clone(), old.tags.clone())
         };
 
-        let mut entry = open
-            .db
-            .entry_mut(id)
-            .ok_or_else(|| AppError::not_found("запись"))?;
+        let mut entry = open.db.entry_mut(id).ok_or_else(|| AppError::not_found("запись"))?;
         entry.edit_tracking(|tracked| {
             let mut current = tracked.as_mut();
             current.fields = old_fields;
@@ -477,10 +598,7 @@ impl Registry {
         let parent = parse_group_id(parent_id)?;
 
         {
-            let mut group = open
-                .db
-                .group_mut(parent)
-                .ok_or_else(|| AppError::not_found("группа"))?;
+            let mut group = open.db.group_mut(parent).ok_or_else(|| AppError::not_found("группа"))?;
             group.add_group().edit(|g| {
                 g.name = name.to_string();
             });
@@ -524,10 +642,7 @@ impl Registry {
         let bin = ensure_recycle_bin(&mut open.db);
         let inside_bin = in_recycle_bin(&open.db, id, bin);
 
-        let mut group = open
-            .db
-            .group_mut(id)
-            .ok_or_else(|| AppError::not_found("группа"))?;
+        let mut group = open.db.group_mut(id).ok_or_else(|| AppError::not_found("группа"))?;
         match bin {
             Some(bin_id) if bin_id != id && !inside_bin => {
                 group
@@ -547,6 +662,7 @@ impl Registry {
         let previous_version = vault.version.clone();
         let open = vault.open.as_mut().ok_or_else(AppError::locked)?;
         let target = target_minor();
+        crate::fsutil::check_file(&vault.path, &open.source_hash)?;
 
         match open.db.config.version {
             DatabaseVersion::KDB4(minor) if minor == target => {}
@@ -570,9 +686,12 @@ impl Registry {
         }
 
         let mut data = Vec::new();
-        open.db.save(&mut data, open.key.clone())?;
-        vault.version = Some(open.db.config.version.clone());
-
+        if let Err(error) = open.db.save(&mut data, open.key.clone()) {
+            if let Some(version) = previous_version {
+                open.db.config.version = version;
+            }
+            return Err(error.into());
+        }
         Ok(PreparedSave {
             path: vault.path.clone(),
             data,
@@ -583,7 +702,18 @@ impl Registry {
 
     pub fn mark_saved(&mut self, id: &str, revision: u64) -> AppResult<VaultInfo> {
         let vault = self.get_mut(id)?;
+        let hash = sha256_hex(&fs::read(&vault.path)?);
+        self.mark_saved_hash(id, revision, hash)
+    }
+
+    pub fn mark_saved_hash(&mut self, id: &str, revision: u64, hash: String) -> AppResult<VaultInfo> {
+        let vault = self.get_mut(id)?;
         if vault.revision == revision {
+            if let Some(open) = &mut vault.open {
+                open.source_hash = hash;
+            }
+            vault.generation = Uuid::new_v4();
+            vault.version = vault.open.as_ref().map(|o| o.db.config.version.clone());
             vault.dirty = false;
         }
         Ok(vault.info())
@@ -591,6 +721,9 @@ impl Registry {
 
     pub fn restore_version(&mut self, id: &str, version: Option<DatabaseVersion>) {
         if let Ok(vault) = self.get_mut(id) {
+            if let (Some(open), Some(old)) = (&mut vault.open, &version) {
+                open.db.config.version = old.clone();
+            }
             vault.version = version;
         }
     }
@@ -636,11 +769,17 @@ impl Registry {
         let version = db.config.version.clone();
 
         let vault = Vault {
+            generation: Uuid::new_v4(),
+            draft: None,
             id: new_id,
             name,
             path: dest.to_path_buf(),
             version: Some(version),
-            open: Some(OpenVault { db, key }),
+            open: Some(OpenVault {
+                db,
+                key,
+                source_hash: sha256_hex(&data),
+            }),
             dirty: false,
             revision: 0,
         };
@@ -721,10 +860,7 @@ impl Registry {
         let open = vault.open.as_mut().ok_or_else(AppError::locked)?;
         let id = parse_entry_id(entry_id)?;
 
-        let mut entry = open
-            .db
-            .entry_mut(id)
-            .ok_or_else(|| AppError::not_found("запись"))?;
+        let mut entry = open.db.entry_mut(id).ok_or_else(|| AppError::not_found("запись"))?;
         entry.edit_tracking(|tracked| {
             tracked.add_attachment(name, Value::unprotected(data));
         });
@@ -752,10 +888,7 @@ impl Registry {
         let open = vault.open.as_mut().ok_or_else(AppError::locked)?;
         let id = parse_entry_id(entry_id)?;
 
-        let mut entry = open
-            .db
-            .entry_mut(id)
-            .ok_or_else(|| AppError::not_found("запись"))?;
+        let mut entry = open.db.entry_mut(id).ok_or_else(|| AppError::not_found("запись"))?;
         entry.edit_tracking(|tracked| {
             tracked.as_mut().remove_attachment_by_name(name);
         });
@@ -801,7 +934,14 @@ pub fn create_database(name: &str, password: &str) -> AppResult<(OpenVault, Vec<
     let key = DatabaseKey::new().with_password(password);
     let mut data = Vec::new();
     db.save(&mut data, key.clone())?;
-    Ok((OpenVault { db, key }, data))
+    Ok((
+        OpenVault {
+            db,
+            key,
+            source_hash: sha256_hex(&data),
+        },
+        data,
+    ))
 }
 
 /// Код по секрету или otpauth://-ссылке, введённым вручную (без записи в базу).
@@ -833,10 +973,15 @@ pub fn read_format(path: &Path) -> AppResult<DatabaseVersion> {
 
 /// Расшифровывает базу. Тяжёлая операция (KDF), поэтому вызывается вне блокировки.
 pub fn open_file(path: &Path, password: &str) -> AppResult<OpenVault> {
-    let mut reader = BufReader::new(File::open(path)?);
+    let data = fs::read(path)?;
+    let mut reader = data.as_slice();
     let key = DatabaseKey::new().with_password(password);
     let db = Database::open(&mut reader, key.clone())?;
-    Ok(OpenVault { db, key })
+    Ok(OpenVault {
+        db,
+        key,
+        source_hash: sha256_hex(&data),
+    })
 }
 
 pub(crate) fn target_minor() -> u16 {
@@ -871,10 +1016,7 @@ fn is_expired(times: &Times) -> bool {
 }
 
 fn is_reserved_field(key: &str) -> bool {
-    STANDARD_FIELDS.contains(&key)
-        || key == fields::OTP
-        || key == LEGACY_TOTP_SEED
-        || key == LEGACY_TOTP_SETTINGS
+    STANDARD_FIELDS.contains(&key) || key == fields::OTP || key == LEGACY_TOTP_SEED || key == LEGACY_TOTP_SETTINGS
 }
 
 /// Похоже ли значение на секрет TOTP: otpauth://-ссылка или Base32 нужной длины.
@@ -883,10 +1025,7 @@ fn looks_like_totp(value: &str) -> bool {
     if trimmed.to_ascii_lowercase().starts_with("otpauth://") {
         return true;
     }
-    let secret: String = trimmed
-        .chars()
-        .filter(|c| !c.is_whitespace() && *c != '-')
-        .collect();
+    let secret: String = trimmed.chars().filter(|c| !c.is_whitespace() && *c != '-').collect();
     secret.len() >= 16
         && secret
             .chars()
@@ -1114,14 +1253,8 @@ fn totp_uri(entry: &Entry) -> Option<String> {
 
     let settings = entry.get(LEGACY_TOTP_SETTINGS).unwrap_or_default();
     let mut parts = settings.split(';');
-    let period = parts
-        .next()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .unwrap_or(30);
-    let digits = parts
-        .next()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .unwrap_or(6);
+    let period = parts.next().and_then(|s| s.trim().parse::<u32>().ok()).unwrap_or(30);
+    let digits = parts.next().and_then(|s| s.trim().parse::<u32>().ok()).unwrap_or(6);
 
     Some(format!(
         "otpauth://totp/{}?secret={}&period={}&digits={}",
@@ -1133,18 +1266,22 @@ fn totp_uri(entry: &Entry) -> Option<String> {
 }
 
 fn entry_matches(entry: &Entry, needle: &str) -> bool {
-    let mut haystack: Vec<&str> = vec![
-        entry.get_title().unwrap_or_default(),
-        entry.get_username().unwrap_or_default(),
-        entry.get_url().unwrap_or_default(),
-        entry.get(fields::NOTES).unwrap_or_default(),
-    ];
+    let mut haystack: Vec<&str> = [fields::TITLE, fields::USERNAME, fields::URL, fields::NOTES]
+        .into_iter()
+        .filter_map(|key| entry.fields.get(key))
+        .filter(|value| !value.is_protected())
+        .map(|value| value.get().as_str())
+        .collect();
     for tag in &entry.tags {
         haystack.push(tag);
     }
     for (key, value) in &entry.fields {
         // Защищённые поля (пароли, PIN, seed-фразы) в поиске не участвуют.
-        if is_reserved_field(key) || is_totp_source_field(key, value.get()) || value.is_protected() {
+        if is_reserved_field(key)
+            || is_totp_source_field(key, value.get())
+            || value.is_protected()
+            || is_protected_custom_field(key)
+        {
             continue;
         }
         haystack.push(key);
@@ -1164,7 +1301,11 @@ fn normalize_totp(input: &str, title: &str) -> AppResult<String> {
             .filter(|c| !c.is_whitespace() && *c != '-')
             .collect::<String>()
             .to_ascii_uppercase();
-        if secret.is_empty() || !secret.chars().all(|c| c.is_ascii_uppercase() || ('2'..='7').contains(&c)) {
+        if secret.is_empty()
+            || !secret
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || ('2'..='7').contains(&c))
+        {
             return Err(AppError::invalid(
                 "Секрет TOTP должен быть в формате Base32 (A–Z, 2–7) или otpauth://-ссылкой",
             ));
@@ -1199,6 +1340,8 @@ fn percent_encode(input: &str) -> String {
 fn set_text(entry: &mut EntryMut<'_>, key: &str, value: &str) {
     if value.is_empty() {
         entry.fields.remove(key);
+    } else if entry.fields.get(key).is_some_and(|field| field.is_protected()) {
+        entry.set_protected(key, value);
     } else {
         entry.set_unprotected(key, value);
     }
@@ -1206,7 +1349,23 @@ fn set_text(entry: &mut EntryMut<'_>, key: &str, value: &str) {
 
 /// Записывает значения из формы в запись. При обновлении вызывается внутри
 /// edit_tracking, поэтому предыдущая версия попадает в историю.
+#[cfg(test)]
 fn apply_entry(entry: &mut EntryMut<'_>, input: &EntryInput) -> AppResult<()> {
+    apply_validated(entry, input, checked_totp(input)?);
+    Ok(())
+}
+
+fn checked_totp(input: &EntryInput) -> AppResult<Option<String>> {
+    input
+        .totp
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| normalize_totp(raw, &input.title))
+        .transpose()
+}
+
+fn apply_validated(entry: &mut EntryMut<'_>, input: &EntryInput, otp: Option<String>) {
     set_text(entry, fields::TITLE, &input.title);
     set_text(entry, fields::USERNAME, &input.username);
     set_text(entry, fields::URL, &input.url);
@@ -1228,8 +1387,7 @@ fn apply_entry(entry: &mut EntryMut<'_>, input: &EntryInput) -> AppResult<()> {
     for key in old_totp_keys {
         entry.fields.remove(&key);
     }
-    if let Some(raw) = input.totp.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let uri = normalize_totp(raw, &input.title)?;
+    if let Some(uri) = otp {
         entry.set_protected(fields::OTP, uri);
     }
 
@@ -1266,7 +1424,6 @@ fn apply_entry(entry: &mut EntryMut<'_>, input: &EntryInput) -> AppResult<()> {
     set_entry_kind(entry, input.kind.as_deref());
 
     entry.times.last_modification = Some(Times::now());
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1293,8 +1450,33 @@ mod tests {
     }
 
     #[test]
+    fn imported_secrets_are_hidden_even_without_kdbx_protected_flag() {
+        for key in PROTECTED_CUSTOM_FIELDS {
+            let (mut db, id, _) = new_db_with_entry();
+            db.entry_mut(id).unwrap().set_unprotected(key, "unique_test_value");
+            let entry = db.entry(id).unwrap();
+            assert!(!entry_matches(&entry, "unique_test_value"));
+            assert!(custom_fields(&entry).iter().any(|f| f.key == key && f.protected));
+        }
+    }
+
+    #[test]
+    fn protected_imported_notes_stay_out_of_search_after_editing() {
+        let (mut db, id, _) = new_db_with_entry();
+        let mut entry = db.entry_mut(id).unwrap();
+        entry.set_protected(fields::NOTES, "private note");
+        set_text(&mut entry, fields::NOTES, "updated private note");
+        assert!(!entry_matches(&entry, "private note"));
+        assert!(entry.fields[fields::NOTES].is_protected());
+    }
+
+    #[test]
     fn normalize_accepts_otpauth_uri() {
-        let uri = normalize_totp("otpauth://totp/GitHub?secret=JBSWY3DPEHPK3PXP&digits=6&period=30", "GitHub").unwrap();
+        let uri = normalize_totp(
+            "otpauth://totp/GitHub?secret=JBSWY3DPEHPK3PXP&digits=6&period=30",
+            "GitHub",
+        )
+        .unwrap();
         assert!(uri.starts_with("otpauth://totp/"));
     }
 
@@ -1323,7 +1505,10 @@ mod tests {
         assert!(uri.contains("secret=JBSWY3DPEHPK3PXP"));
         assert!(uri.contains("period=30"));
         assert!(uri.contains("digits=6"));
-        assert!(custom_fields(&entry).is_empty(), "legacy-поля не показываются как пользовательские");
+        assert!(
+            custom_fields(&entry).is_empty(),
+            "legacy-поля не показываются как пользовательские"
+        );
     }
 
     #[test]
@@ -1486,7 +1671,10 @@ mod tests {
         assert_eq!(entry_kind(&entry).as_deref(), Some("card"));
         assert!(entry.fields.get("Card number").unwrap().is_protected());
         assert!(entry.fields.get("CVV").unwrap().is_protected());
-        assert!(!entry.fields.get("Expiry").unwrap().is_protected(), "срок действия не секрет");
+        assert!(
+            !entry.fields.get("Expiry").unwrap().is_protected(),
+            "срок действия не секрет"
+        );
 
         let custom = custom_fields(&entry);
         assert_eq!(custom.len(), 3);
@@ -1523,7 +1711,11 @@ mod tests {
         assert!(recycle_bin_id(&db).is_none());
         let bin = ensure_recycle_bin(&mut db).expect("корзина должна быть создана");
         assert_eq!(recycle_bin_id(&db), Some(bin));
-        assert_eq!(ensure_recycle_bin(&mut db), Some(bin), "повторный вызов не создаёт вторую корзину");
+        assert_eq!(
+            ensure_recycle_bin(&mut db),
+            Some(bin),
+            "повторный вызов не создаёт вторую корзину"
+        );
     }
 
     #[test]

@@ -28,7 +28,7 @@ export function pluralize(count: number, forms: [string, string, string]): strin
 }
 
 export function groupPathLabel(path: string[], vaultName: string): string {
-  return path.length > 0 ? path.join(" / ") : vaultName;
+  return [vaultName, ...path].filter(Boolean).join(" / ");
 }
 
 /** Код TOTP группами по три цифры: 123 456. */

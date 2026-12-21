@@ -12,14 +12,21 @@ pub enum ApiError {
     #[error("{0}")]
     Unauthorized(String),
     #[error("{0}")]
+    Forbidden(String),
+    #[error("{0}")]
     NotFound(String),
     /// Ревизия клиента устарела: в ответе передаётся текущая ревизия сервера.
     #[error("Ревизия устарела: на сервере ревизия {current_revision}")]
     Conflict { current_revision: i64 },
+    /// Конфликт без ревизии: например, почта уже занята.
+    #[error("{0}")]
+    ConflictMessage(String),
     #[error("{0}")]
     PreconditionRequired(String),
     #[error("{0}")]
     TooLarge(String),
+    #[error("{0}")]
+    TooManyRequests(String),
     #[error("Внутренняя ошибка сервера")]
     Internal(String),
 }
@@ -50,10 +57,13 @@ impl IntoResponse for ApiError {
         let (status, code, current_revision) = match &self {
             Self::BadRequest(_) => (StatusCode::BAD_REQUEST, "bad_request", None),
             Self::Unauthorized(_) => (StatusCode::UNAUTHORIZED, "unauthorized", None),
+            Self::Forbidden(_) => (StatusCode::FORBIDDEN, "forbidden", None),
             Self::NotFound(_) => (StatusCode::NOT_FOUND, "not_found", None),
             Self::Conflict { current_revision } => (StatusCode::CONFLICT, "conflict", Some(*current_revision)),
+            Self::ConflictMessage(_) => (StatusCode::CONFLICT, "conflict", None),
             Self::PreconditionRequired(_) => (StatusCode::PRECONDITION_REQUIRED, "precondition_required", None),
             Self::TooLarge(_) => (StatusCode::PAYLOAD_TOO_LARGE, "too_large", None),
+            Self::TooManyRequests(_) => (StatusCode::TOO_MANY_REQUESTS, "too_many_requests", None),
             Self::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal", None),
         };
 

@@ -1,25 +1,43 @@
-//! Команды Tauri для облачной синхронизации.
+//! Команды Tauri для облачной синхронизации: аккаунт, устройства, базы.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use passmanager_sync_protocol::meta;
 use serde::Serialize;
 use tauri::State;
+use zeroize::Zeroize;
 
-use crate::error::{AppError, AppResult};
-use crate::sync::client::{RemoteRevision, SyncClient};
-use crate::sync::engine::{self, MergeReport, SyncAction};
-use crate::sync::sha256_hex;
-use crate::sync::state::{SyncState, VaultSync};
 use crate::AppState;
+use crate::error::{AppError, AppResult};
+use crate::sync::client::{AccountInfo, RemoteRevision, SyncClient, platform};
+use crate::sync::engine::{self, MergeReport, SyncAction};
+use crate::sync::session::Session;
+use crate::sync::sha256_hex;
+use crate::sync::state::{Account, VaultSync};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncConfigInfo {
     pub server_url: Option<String>,
-    pub has_token: bool,
+    pub account: Option<AccountDto>,
     pub device_id: String,
     pub vaults: Vec<VaultSyncStatus>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountDto {
+    pub user_id: String,
+    pub email: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthStatus {
+    /// `authenticated` или `verification_required`.
+    pub status: String,
+    pub email: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -39,28 +57,81 @@ pub struct VaultSyncStatus {
     pub conflict_copy: Option<String>,
 }
 
-fn client_from(state: &SyncState) -> AppResult<SyncClient> {
-    let url = state
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceDto {
+    pub id: String,
+    /// Название, расшифрованное на устройстве.
+    pub name: String,
+    pub platform: String,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub last_seen_at: chrono::DateTime<chrono::Utc>,
+    pub revoked: bool,
+    pub current: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteVaultDto {
+    pub id: String,
+    /// Название, расшифрованное на устройстве.
+    pub name: String,
+    pub revision: i64,
+    pub size: i64,
+}
+
+// --- Вспомогательное ---
+
+fn server_url(state: &AppState) -> AppResult<String> {
+    state
+        .sync()
         .server_url
-        .as_deref()
+        .clone()
         .filter(|url| !url.is_empty())
-        .ok_or_else(|| AppError::new("sync_not_configured", "Сервер синхронизации не настроен"))?;
-    let token = state
-        .token
-        .as_deref()
-        .filter(|token| !token.is_empty())
-        .ok_or_else(|| AppError::new("sync_not_configured", "Не задан токен сервера"))?;
-    SyncClient::new(url, token, &state.device_id)
+        .ok_or_else(|| AppError::new("sync_not_configured", "Сервер синхронизации не настроен"))
+}
+
+fn session_of(state: &AppState) -> AppResult<Session> {
+    let url = server_url(state)?;
+    if state.sync().account.is_none() {
+        return Err(AppError::new("sync_not_logged_in", "Нет входа в аккаунт"));
+    }
+    Session::load(state.credentials(), &url).ok_or_else(|| AppError::new("sync_not_logged_in", "Нет входа в аккаунт"))
+}
+
+fn client_of(state: &AppState) -> AppResult<(SyncClient, Session)> {
+    let session = session_of(state)?;
+    let client = SyncClient::new(&session.server_url, Some(session.device_token.clone()))?;
+    Ok((client, session))
+}
+
+fn encrypt_name(session: &Session, kind: &str, name: &str) -> String {
+    meta::encrypt_name(&session.metadata_key(), kind.as_bytes(), name)
+}
+
+fn decrypt_name(session: &Session, kind: &str, encoded: &str) -> String {
+    meta::decrypt_name(&session.metadata_key(), kind.as_bytes(), encoded).unwrap_or_else(|_| "Без названия".to_string())
+}
+
+fn device_title() -> String {
+    format!(
+        "Passmanager на {}",
+        match platform() {
+            "macos" => "macOS",
+            "windows" => "Windows",
+            "linux" => "Linux",
+            other => other,
+        }
+    )
 }
 
 fn status_from(vault_id: &str, link: &VaultSync) -> VaultSyncStatus {
-    let local_sha = fs::read(Path::new(vault_id)).ok().map(|data| sha256_hex(&data));
     VaultSyncStatus {
         vault_id: vault_id.to_string(),
         remote_id: Some(link.vault_id.clone()),
         name: Some(link.name.clone()),
         revision: Some(link.base_revision),
-        local_changed: local_sha.is_some_and(|sha| sha != link.synced_sha256),
+        local_changed: link.conflict_copy.is_some() || link.last_action.as_deref() == Some("skipped"),
         last_action: link.last_action.clone(),
         last_error: link.last_error.clone(),
         last_warning: link.last_warning.clone(),
@@ -75,65 +146,360 @@ fn normalize_url(url: &str) -> AppResult<String> {
     if !(lower.starts_with("https://") || lower.starts_with("http://"))
         || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
     {
-        return Err(AppError::invalid("Адрес сервера должен начинаться с http:// или https://"));
+        return Err(AppError::invalid(
+            "Адрес сервера должен начинаться с http:// или https://",
+        ));
     }
     Ok(trimmed.to_string())
 }
 
-#[tauri::command]
+// --- Настройка и аккаунт ---
+
+#[tauri::command(async)]
 pub fn sync_config(state: State<'_, AppState>) -> SyncConfigInfo {
-    let sync = state.sync();
+    let sync = state.sync().clone();
     SyncConfigInfo {
         server_url: sync.server_url.clone(),
-        has_token: sync.token.as_deref().is_some_and(|token| !token.is_empty()),
+        account: sync.account.as_ref().map(|account| AccountDto {
+            user_id: account.user_id.clone(),
+            email: account.email.clone(),
+        }),
         device_id: sync.device_id.clone(),
         vaults: sync
             .vaults
             .iter()
-            .map(|(id, link)| status_from(id, link))
+            .map(|(id, link)| {
+                let mut status = status_from(id, link);
+                match state.status_cache.hash(Path::new(id)) {
+                    Ok(hash) => status.local_changed |= hash != link.synced_sha256,
+                    Err(_) => status.last_error = Some("Локальный файл недоступен".into()),
+                }
+                status
+            })
             .collect(),
     }
 }
 
-/// Сохраняет адрес и токен сервера, предварительно проверив, что он отвечает
-/// и принимает токен.
+/// Сохраняет адрес сервера, проверив, что он отвечает. При смене сервера
+/// привязки баз и аккаунт сбрасываются: они относятся к прежнему серверу.
 #[tauri::command]
-pub async fn sync_set_server(state: State<'_, AppState>, url: String, token: String) -> AppResult<SyncConfigInfo> {
+pub async fn sync_set_server(state: State<'_, AppState>, url: String) -> AppResult<SyncConfigInfo> {
+    let _operation = state.sync_operation.lock().await;
     let url = normalize_url(&url)?;
-    let token = token.trim().to_string();
-    if token.is_empty() {
-        return Err(AppError::invalid("Укажите токен сервера"));
-    }
-
-    let device_id = state.sync().device_id.clone();
-    let client = SyncClient::new(&url, &token, &device_id)?;
-    client.health().await?;
-    client.list_vaults().await?;
+    SyncClient::new(&url, None)?.server_config().await?;
 
     {
         let mut sync = state.sync();
-        sync.server_url = Some(url);
-        sync.token = Some(token);
+        if sync.server_url.as_deref() != Some(url.as_str()) {
+            sync.sign_out();
+            sync.server_url = Some(url);
+        }
         state.persist_sync(&sync)?;
     }
-    Ok(sync_config(state))
+    Ok(sync_config(state.clone()))
+}
+
+/// Регистрация или вход: OPAQUE выполняется на клиенте, пароль серверу не передаётся.
+async fn authenticate(state: &AppState, email: String, mut password: String, register: bool) -> AppResult<AuthStatus> {
+    let url = server_url(state)?;
+    let client = SyncClient::new(&url, None)?;
+    let outcome = if register {
+        client.register(&email, password.as_bytes()).await
+    } else {
+        client.login(&email, password.as_bytes()).await
+    };
+    password.zeroize();
+    let outcome = outcome?;
+
+    let email = email.trim().to_lowercase();
+    if outcome.tokens.status != "authenticated" {
+        return Ok(AuthStatus {
+            status: outcome.tokens.status,
+            email,
+        });
+    }
+
+    let missing = |what: &str| AppError::new("sync_protocol", format!("Сервер не вернул {what}"));
+    let device_token = outcome
+        .tokens
+        .device_token
+        .clone()
+        .ok_or_else(|| missing("токен устройства"))?;
+    let user_id = outcome
+        .tokens
+        .user_id
+        .clone()
+        .ok_or_else(|| missing("идентификатор пользователя"))?;
+    let device_id = outcome
+        .tokens
+        .device_id
+        .clone()
+        .ok_or_else(|| missing("идентификатор устройства"))?;
+
+    // Публичный ключ сервера должен совпадать с тем, что был при первом входе.
+    if let Some(previous) = Session::load(state.credentials(), &url) {
+        previous.check_server_key(&outcome.server_public_key)?;
+    }
+
+    let session = Session {
+        server_url: url.clone(),
+        device_token,
+        export_key: outcome.export_key,
+        server_public_key: Some(outcome.server_public_key),
+    };
+    session.save(state.credentials())?;
+
+    // Название устройства шифруется ключом метаданных, который появляется только после входа.
+    let authed = SyncClient::new(&url, Some(session.device_token.clone()))?;
+    let _ = authed
+        .rename_device(&device_id, &encrypt_name(&session, "device", &device_title()))
+        .await;
+
+    {
+        let mut sync = state.sync();
+        sync.sign_in(Account {
+            user_id,
+            email: email.clone(),
+            device_id,
+        });
+        state.persist_sync(&sync)?;
+    }
+
+    Ok(AuthStatus {
+        status: "authenticated".to_string(),
+        email,
+    })
+}
+
+#[tauri::command]
+pub async fn sync_register(state: State<'_, AppState>, email: String, password: String) -> AppResult<AuthStatus> {
+    let _operation = state.sync_operation.lock().await;
+    authenticate(&state, email, password, true).await
+}
+
+#[tauri::command]
+pub async fn sync_login(state: State<'_, AppState>, email: String, password: String) -> AppResult<AuthStatus> {
+    let _operation = state.sync_operation.lock().await;
+    authenticate(&state, email, password, false).await
+}
+
+/// Выход на этом устройстве: устройство отзывается, учётные данные удаляются.
+#[tauri::command]
+pub async fn sync_logout(state: State<'_, AppState>) -> AppResult<()> {
+    let _operation = state.sync_operation.lock().await;
+    let url = server_url(&state)?;
+    let device_id = state.sync().account.as_ref().map(|account| account.device_id.clone());
+
+    if let (Some(device_id), Some(session)) = (device_id, Session::load(state.credentials(), &url)) {
+        let client = SyncClient::new(&url, Some(session.device_token))?;
+        // Если сервер недоступен, локальный выход всё равно выполняется.
+        let _ = client.revoke_device(&device_id).await;
+    }
+    Session::clear(state.credentials(), &url);
+
+    let mut sync = state.sync();
+    sync.sign_out();
+    state.persist_sync(&sync)?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn sync_verify_email(state: State<'_, AppState>, email: String, code: String) -> AppResult<()> {
+    let url = server_url(&state)?;
+    SyncClient::new(&url, None)?.verify_email(&email, code.trim()).await
+}
+
+#[tauri::command]
+pub async fn sync_resend_code(state: State<'_, AppState>, email: String) -> AppResult<()> {
+    let url = server_url(&state)?;
+    SyncClient::new(&url, None)?.resend_code(&email).await
+}
+
+#[tauri::command]
+pub async fn sync_account(state: State<'_, AppState>) -> AppResult<AccountInfo> {
+    client_of(&state)?.0.account().await
+}
+
+/// Удаление аккаунта вместе со всеми данными на сервере.
+#[tauri::command]
+pub async fn sync_delete_account(state: State<'_, AppState>) -> AppResult<()> {
+    let _operation = state.sync_operation.lock().await;
+    let (client, session) = client_of(&state)?;
+    client.delete_account().await?;
+    Session::clear(state.credentials(), &session.server_url);
+
+    let mut sync = state.sync();
+    sync.account = None;
+    sync.vaults.clear();
+    state.persist_sync(&sync)?;
+    Ok(())
+}
+
+// --- Устройства ---
+
+#[tauri::command]
+pub async fn sync_devices(state: State<'_, AppState>) -> AppResult<Vec<DeviceDto>> {
+    let (client, session) = client_of(&state)?;
+    let devices = client.devices().await?;
+    Ok(devices
+        .into_iter()
+        .map(|device| DeviceDto {
+            name: decrypt_name(&session, "device", &device.name),
+            id: device.id,
+            platform: device.platform,
+            created_at: device.created_at,
+            last_seen_at: device.last_seen_at,
+            revoked: device.revoked,
+            current: device.current,
+        })
+        .collect())
+}
+
+#[tauri::command]
+pub async fn sync_rename_device(state: State<'_, AppState>, device_id: String, name: String) -> AppResult<()> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 100 {
+        return Err(AppError::invalid(
+            "Название устройства должно быть от 1 до 100 символов",
+        ));
+    }
+    let (client, session) = client_of(&state)?;
+    client
+        .rename_device(&device_id, &encrypt_name(&session, "device", name))
+        .await
+}
+
+#[tauri::command]
+pub async fn sync_revoke_device(state: State<'_, AppState>, device_id: String) -> AppResult<()> {
+    client_of(&state)?.0.revoke_device(&device_id).await
+}
+
+#[tauri::command]
+pub async fn sync_revoke_others(state: State<'_, AppState>) -> AppResult<()> {
+    client_of(&state)?.0.revoke_other_devices().await
+}
+
+// --- Базы ---
+
+fn clean_generation(registry: &crate::vault::Registry, id: &str) -> AppResult<uuid::Uuid> {
+    if registry.is_dirty(id) {
+        return Err(AppError::new("dirty", "Сначала сохраните изменения базы"));
+    }
+    registry.generation(id)
+}
+
+fn apply_download(
+    state: &AppState,
+    id: &str,
+    generation: uuid::Uuid,
+    outcome: &mut engine::SyncOutcome,
+) -> AppResult<()> {
+    let mut registry = state.registry();
+    registry.check_generation(id, generation)?;
+    if let Some((expected, _)) = &outcome.replacement {
+        clean_generation(&registry, id)?;
+        if registry.source_hash(id)?.is_some_and(|hash| hash != expected) {
+            return Err(AppError::new(
+                "external_change",
+                "Файл изменился. Откройте базу заново.",
+            ));
+        }
+        outcome.commit(&registry.path_of(id)?)?;
+        if let Some(open) = outcome.reopened.take() {
+            registry.install(id, open)?;
+        } else {
+            registry.lock(id)?;
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn sync_download(state: State<'_, AppState>, remote_id: String, path: String) -> AppResult<VaultSyncStatus> {
+    let _operation = state.sync_operation.lock().await;
+    let dest = crate::commands::resolve_dest(Path::new(&path))?;
+    let (client, session) = client_of(&state)?;
+    let remote = client.get_vault(&remote_id).await?;
+    let (revision, bytes) = client.download(&remote_id, Some(remote.revision)).await?;
+    if sha256_hex(&bytes) != remote.sha256 || revision != remote.revision {
+        return Err(AppError::new("sync_integrity", "Версия файла не совпала с метаданными"));
+    }
+    let version = keepass::db::Database::get_version(&mut bytes.as_slice())?;
+    if !matches!(
+        version,
+        keepass::DatabaseVersion::KDB3(_) | keepass::DatabaseVersion::KDB4(_)
+    ) {
+        return Err(AppError::invalid("Неподдерживаемый формат базы"));
+    }
+    let mut registry = state.registry();
+    if registry.path_of(&dest.to_string_lossy()).is_ok() {
+        return Err(AppError::invalid("Этот путь уже используется"));
+    }
+    crate::fsutil::write_new(&dest, &bytes)?;
+    let info = registry.add(&dest)?;
+    state.persist(&registry);
+    drop(registry);
+    let link = VaultSync {
+        vault_id: remote_id,
+        name: decrypt_name(&session, "vault", &remote.name),
+        base_revision: revision,
+        synced_sha256: remote.sha256,
+        last_action: Some("pulled".into()),
+        ..Default::default()
+    };
+    let status = status_from(&info.id, &link);
+    let mut sync = state.sync();
+    sync.vaults.insert(info.id, link);
+    state.persist_sync(&sync)?;
+    Ok(status)
+}
+
+#[tauri::command]
+pub async fn sync_resolve(
+    state: State<'_, AppState>,
+    vault_id: String,
+    use_remote: bool,
+) -> AppResult<VaultSyncStatus> {
+    let _operation = state.sync_operation.lock().await;
+    let link = state
+        .sync()
+        .vaults
+        .get(&vault_id)
+        .cloned()
+        .filter(|link| link.conflict_copy.is_some())
+        .ok_or_else(|| AppError::invalid("Нет конфликта"))?;
+    let (generation, path, key) = {
+        let reg = state.registry();
+        (
+            clean_generation(&reg, &vault_id)?,
+            reg.path_of(&vault_id)?,
+            reg.key_of(&vault_id),
+        )
+    };
+    let (client, _) = client_of(&state)?;
+    let outcome = engine::resolve_choice(&client, &path, &link, key, use_remote).await?;
+    finish_sync(&state, &vault_id, generation, outcome)
 }
 
 /// Привязывает базу к облаку: текущий файл становится первой ревизией.
 #[tauri::command]
 pub async fn sync_link(state: State<'_, AppState>, vault_id: String) -> AppResult<VaultSyncStatus> {
+    let _operation = state.sync_operation.lock().await;
     let (path, name) = {
         let registry = state.registry();
+        clean_generation(&registry, &vault_id)?;
         (registry.path_of(&vault_id)?, registry.name_of(&vault_id))
     };
     if state.sync().vaults.contains_key(&vault_id) {
         return Err(AppError::invalid("База уже привязана к облаку"));
     }
+    let (client, session) = client_of(&state)?;
 
-    let client = client_from(&state.sync())?;
     let data = fs::read(&path)?;
     let sha = sha256_hex(&data);
-    let remote = client.create_vault(data, &name).await?;
+    let remote = client
+        .create_vault(data, &encrypt_name(&session, "vault", &name))
+        .await?;
 
     let link = VaultSync {
         vault_id: remote.id,
@@ -153,54 +519,54 @@ pub async fn sync_link(state: State<'_, AppState>, vault_id: String) -> AppResul
     Ok(status)
 }
 
-/// Базы на сервере, которые ещё не привязаны ни к одному локальному файлу.
+/// Базы в облаке, которые ещё не привязаны ни к одному локальному файлу.
 #[tauri::command]
-pub async fn sync_remote_vaults(state: State<'_, AppState>) -> AppResult<Vec<crate::sync::client::RemoteVault>> {
-    let (client, linked) = {
-        let sync = state.sync();
-        (
-            client_from(&sync)?,
-            sync.vaults.values().map(|link| link.vault_id.clone()).collect::<Vec<_>>(),
-        )
-    };
+pub async fn sync_remote_vaults(state: State<'_, AppState>) -> AppResult<Vec<RemoteVaultDto>> {
+    let (client, session) = client_of(&state)?;
+    let linked: Vec<String> = state.sync().vaults.values().map(|link| link.vault_id.clone()).collect();
     let vaults = client.list_vaults().await?;
-    Ok(vaults.into_iter().filter(|vault| !linked.contains(&vault.id)).collect())
+    Ok(vaults
+        .into_iter()
+        .filter(|vault| !linked.contains(&vault.id))
+        .map(|vault| RemoteVaultDto {
+            name: decrypt_name(&session, "vault", &vault.name),
+            id: vault.id,
+            revision: vault.revision,
+            size: vault.size,
+        })
+        .collect())
 }
 
 /// Привязывает локальный файл к существующей базе в облаке: файл заменяется
 /// текущей ревизией сервера, прежнее содержимое сохраняется рядом.
 #[tauri::command]
-pub async fn sync_attach(state: State<'_, AppState>, vault_id: String, remote_id: String) -> AppResult<VaultSyncStatus> {
-    let (path, key, name) = {
+pub async fn sync_attach(
+    state: State<'_, AppState>,
+    vault_id: String,
+    remote_id: String,
+) -> AppResult<VaultSyncStatus> {
+    let _operation = state.sync_operation.lock().await;
+    let (path, key, name, generation) = {
         let registry = state.registry();
         (
             registry.path_of(&vault_id)?,
             registry.key_of(&vault_id),
             registry.name_of(&vault_id),
+            clean_generation(&registry, &vault_id)?,
         )
     };
     if state.sync().vaults.contains_key(&vault_id) {
         return Err(AppError::invalid("База уже привязана к облаку"));
     }
-    let client = client_from(&state.sync())?;
+    let (client, _) = client_of(&state)?;
 
-    let outcome = engine::adopt(&client, &path, &remote_id, key).await?;
+    let mut outcome = engine::adopt(&client, &path, &remote_id, key).await?;
+    apply_download(&state, &vault_id, generation, &mut outcome)?;
     let engine::SyncOutcome {
         base_revision,
         synced_sha256,
-        reopened,
-        reload_failed,
         ..
     } = outcome;
-
-    {
-        let mut registry = state.registry();
-        if let Some(open) = reopened {
-            registry.install(&vault_id, open)?;
-        } else if reload_failed {
-            registry.lock(&vault_id)?;
-        }
-    }
 
     let link = VaultSync {
         vault_id: remote_id,
@@ -222,6 +588,7 @@ pub async fn sync_attach(state: State<'_, AppState>, vault_id: String, remote_id
 /// Отвязывает базу от облака. Локальный файл остаётся на месте.
 #[tauri::command]
 pub async fn sync_unlink(state: State<'_, AppState>, vault_id: String, delete_remote: bool) -> AppResult<()> {
+    let _operation = state.sync_operation.lock().await;
     let remote_id = state
         .sync()
         .vaults
@@ -230,8 +597,7 @@ pub async fn sync_unlink(state: State<'_, AppState>, vault_id: String, delete_re
         .ok_or_else(|| AppError::new("sync_not_linked", "База не привязана к облаку"))?;
 
     if delete_remote {
-        let client = client_from(&state.sync())?;
-        client.delete_vault(&remote_id).await?;
+        client_of(&state)?.0.delete_vault(&remote_id).await?;
     }
 
     let mut sync = state.sync();
@@ -242,21 +608,26 @@ pub async fn sync_unlink(state: State<'_, AppState>, vault_id: String, delete_re
 
 #[tauri::command]
 pub async fn sync_now(state: State<'_, AppState>, vault_id: String) -> AppResult<VaultSyncStatus> {
-    run_sync(&state, &vault_id).await
+    let _operation = state.sync_operation.lock().await;
+    run_sync(&state, &vault_id, None).await
 }
 
 /// Синхронизирует все привязанные базы. Ошибка одной базы не отменяет остальные.
 #[tauri::command]
 pub async fn sync_all(state: State<'_, AppState>) -> AppResult<Vec<VaultSyncStatus>> {
+    let _operation = state.sync_operation.lock().await;
     let ids: Vec<String> = state.sync().vaults.keys().cloned().collect();
     let mut statuses = Vec::with_capacity(ids.len());
     for id in ids {
-        match run_sync(&state, &id).await {
+        match run_sync(&state, &id, None).await {
             Ok(status) => statuses.push(status),
-            Err(_) => {
-                let sync = state.sync();
-                if let Some(link) = sync.vaults.get(&id) {
-                    statuses.push(status_from(&id, link));
+            Err(error) => {
+                let link = state.sync().vaults.get(&id).cloned();
+                if let Some(link) = link {
+                    let mut status = status_from(&id, &link);
+                    status.last_action = None;
+                    status.last_error = Some(error.message);
+                    statuses.push(status);
                 }
             }
         }
@@ -266,87 +637,97 @@ pub async fn sync_all(state: State<'_, AppState>) -> AppResult<Vec<VaultSyncStat
 
 #[tauri::command]
 pub async fn sync_revisions(state: State<'_, AppState>, vault_id: String) -> AppResult<Vec<RemoteRevision>> {
-    let (client, remote_id) = {
-        let sync = state.sync();
-        let remote_id = sync
-            .vaults
-            .get(&vault_id)
-            .map(|link| link.vault_id.clone())
-            .ok_or_else(|| AppError::new("sync_not_linked", "База не привязана к облаку"))?;
-        (client_from(&sync)?, remote_id)
-    };
-    client.revisions(&remote_id).await
+    let remote_id = state
+        .sync()
+        .vaults
+        .get(&vault_id)
+        .map(|link| link.vault_id.clone())
+        .ok_or_else(|| AppError::new("sync_not_linked", "База не привязана к облаку"))?;
+    client_of(&state)?.0.revisions(&remote_id).await
 }
 
 /// Восстанавливает ревизию на сервере и подтягивает результат локально.
 #[tauri::command]
 pub async fn sync_restore(state: State<'_, AppState>, vault_id: String, revision: i64) -> AppResult<VaultSyncStatus> {
-    let (client, remote_id) = {
-        let sync = state.sync();
-        let remote_id = sync
-            .vaults
-            .get(&vault_id)
-            .map(|link| link.vault_id.clone())
-            .ok_or_else(|| AppError::new("sync_not_linked", "База не привязана к облаку"))?;
-        (client_from(&sync)?, remote_id)
-    };
+    let _operation = state.sync_operation.lock().await;
+    let remote_id = state
+        .sync()
+        .vaults
+        .get(&vault_id)
+        .map(|link| link.vault_id.clone())
+        .ok_or_else(|| AppError::new("sync_not_linked", "База не привязана к облаку"))?;
+    let generation = clean_generation(&state.registry(), &vault_id)?;
+    let link = state
+        .sync()
+        .vaults
+        .get(&vault_id)
+        .cloned()
+        .ok_or_else(|| AppError::invalid("База не привязана"))?;
+    if link.conflict_copy.is_some() {
+        return Err(AppError::invalid("Сначала разрешите конфликт версий"));
+    }
+    crate::fsutil::check_file(Path::new(&vault_id), &link.synced_sha256)?;
+    let client = client_of(&state)?.0;
     client.restore(&remote_id, revision).await?;
-    run_sync(&state, &vault_id).await
+    run_sync(&state, &vault_id, Some(generation)).await
 }
 
-async fn run_sync(state: &AppState, vault_id: &str) -> AppResult<VaultSyncStatus> {
-    let (path, key, dirty) = {
+async fn run_sync(state: &AppState, vault_id: &str, expected: Option<uuid::Uuid>) -> AppResult<VaultSyncStatus> {
+    let result = sync_attempt(state, vault_id, expected).await;
+    if let Err(error) = &result {
+        let mut sync = state.sync();
+        if let Some(entry) = sync.vaults.get_mut(vault_id) {
+            entry.last_action = None;
+            entry.last_error = Some(error.message.clone());
+            entry.last_warning = None;
+            entry.merge = None;
+            let _ = state.persist_sync(&sync);
+        }
+    }
+    result
+}
+
+async fn sync_attempt(state: &AppState, vault_id: &str, expected: Option<uuid::Uuid>) -> AppResult<VaultSyncStatus> {
+    let (path, key, dirty, generation) = {
         let registry = state.registry();
+        if let Some(expected) = expected {
+            registry.check_generation(vault_id, expected)?;
+        }
         (
             registry.path_of(vault_id)?,
             registry.key_of(vault_id),
             registry.is_dirty(vault_id),
+            registry.generation(vault_id)?,
         )
     };
-    let (client, link) = {
-        let sync = state.sync();
-        let link = sync
-            .vaults
-            .get(vault_id)
-            .cloned()
-            .ok_or_else(|| AppError::new("sync_not_linked", "База не привязана к облаку"))?;
-        (client_from(&sync)?, link)
-    };
+    let link = state
+        .sync()
+        .vaults
+        .get(vault_id)
+        .cloned()
+        .ok_or_else(|| AppError::new("sync_not_linked", "База не привязана к облаку"))?;
+    let (client, _) = client_of(state)?;
 
-    let outcome = match engine::sync(&client, &path, &link, key, dirty).await {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            let mut sync = state.sync();
-            if let Some(entry) = sync.vaults.get_mut(vault_id) {
-                entry.last_error = Some(error.message.clone());
-                entry.last_warning = None;
-                let _ = state.persist_sync(&sync);
-            }
-            return Err(error);
-        }
-    };
+    let outcome = engine::sync(&client, &path, &link, key, dirty).await?;
+    finish_sync(state, vault_id, generation, outcome)
+}
 
+fn finish_sync(
+    state: &AppState,
+    vault_id: &str,
+    generation: uuid::Uuid,
+    mut outcome: engine::SyncOutcome,
+) -> AppResult<VaultSyncStatus> {
+    apply_download(state, vault_id, generation, &mut outcome)?;
     let engine::SyncOutcome {
         action,
         base_revision,
         synced_sha256,
-        reopened,
-        reload_failed,
         merge,
         conflict_copy,
         warnings,
         ..
     } = outcome;
-
-    {
-        let mut registry = state.registry();
-        if let Some(open) = reopened {
-            registry.install(vault_id, open)?;
-        } else if reload_failed {
-            // Мастер-пароль новой ревизии другой: открытая база больше не соответствует файлу.
-            registry.lock(vault_id)?;
-        }
-    }
 
     let mut sync = state.sync();
     let entry = sync
@@ -368,4 +749,75 @@ async fn run_sync(state: &AppState, vault_id: &str) -> AppResult<VaultSyncStatus
 /// Путь к файлу состояния синхронизации в папке конфигурации приложения.
 pub fn state_path(config_dir: &Path) -> PathBuf {
     crate::sync::state::default_path(config_dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        dto::EntryInput,
+        vault::{Registry, create_database},
+    };
+
+    #[test]
+    fn download_cannot_reopen_locked_vault_or_erase_later_edits() {
+        for lock in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("vault.kdbx");
+            let (open, local) = create_database("initial", "fixture").unwrap();
+            fs::write(&path, &local).unwrap();
+            let state = AppState::new(Registry::default(), None);
+            let id = state.registry().install_new(path.clone(), open).unwrap().id;
+            let started = state.registry().generation(&id).unwrap();
+            let (new, bytes) = create_database("download", "fixture").unwrap();
+            let mut outcome = engine::SyncOutcome {
+                replacement: Some((sha256_hex(&local), bytes.clone())),
+                reopened: Some(new),
+                reload_failed: false,
+                action: SyncAction::Pulled,
+                base_revision: 2,
+                synced_sha256: sha256_hex(&bytes),
+                merge: None,
+                conflict_copy: None,
+                backup: None,
+                warnings: vec![],
+            };
+            if lock {
+                state.registry().lock_all();
+            } else {
+                let root = state.registry().snapshot(&id).unwrap().root.id;
+                state
+                    .registry()
+                    .create_entry(&id, &root, &EntryInput::default())
+                    .unwrap();
+            }
+            assert_eq!(
+                apply_download(&state, &id, started, &mut outcome).unwrap_err().code,
+                "stale"
+            );
+            assert_eq!(state.registry().list()[0].locked, lock);
+            assert_eq!(state.registry().is_dirty(&id), !lock);
+            assert_eq!(fs::read(path).unwrap(), local);
+        }
+    }
+
+    #[test]
+    fn transport_requires_tls_except_loopback() {
+        for url in [
+            "http://sync.example.com",
+            "http://localhost.example.com",
+            "http://localhost@sync.example.com",
+            "https://user@sync.example.com",
+        ] {
+            assert!(SyncClient::new(url, None).is_err());
+        }
+        for url in [
+            "http://localhost:8787",
+            "http://127.0.0.1:8787",
+            "http://[::1]:8787",
+            "https://sync.example.com",
+        ] {
+            assert!(SyncClient::new(url, None).is_ok());
+        }
+    }
 }

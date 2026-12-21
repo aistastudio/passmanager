@@ -3,6 +3,9 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 
 import { createMockApi } from "./mock";
 import type {
+  AccountInfo,
+  AuthStatus,
+  DeviceInfo,
   EntryDetail,
   EntryInput,
   PasswordOptions,
@@ -23,11 +26,12 @@ export interface Api {
   removeVault(id: string): Promise<VaultInfo[]>;
   unlockVault(id: string, password: string): Promise<VaultSnapshot>;
   lockVault(id: string): Promise<VaultInfo>;
+  idleLock(editorId?: string, editor?: string): Promise<VaultInfo[]>;
   lockAllVaults(): Promise<VaultInfo[]>;
   vaultSnapshot(id: string): Promise<VaultSnapshot>;
   entryDetail(vaultId: string, entryId: string): Promise<EntryDetail>;
   createEntry(vaultId: string, groupId: string, input: EntryInput): Promise<EntryDetail>;
-  updateEntry(vaultId: string, entryId: string, input: EntryInput): Promise<EntryDetail>;
+  updateEntry(vaultId: string, entryId: string, input: EntryInput, groupId?: string): Promise<EntryDetail>;
   deleteEntry(vaultId: string, entryId: string): Promise<void>;
   moveEntry(vaultId: string, entryId: string, groupId: string): Promise<EntryDetail>;
   restoreEntry(vaultId: string, entryId: string, index: number): Promise<EntryDetail>;
@@ -48,8 +52,21 @@ export interface Api {
   openUrl(url: string): Promise<void>;
   quit(): Promise<void>;
   syncConfig(): Promise<SyncConfigInfo>;
-  syncSetServer(url: string, token: string): Promise<SyncConfigInfo>;
+  syncSetServer(url: string): Promise<SyncConfigInfo>;
+  syncRegister(email: string, password: string): Promise<AuthStatus>;
+  syncLogin(email: string, password: string): Promise<AuthStatus>;
+  syncLogout(): Promise<void>;
+  syncVerifyEmail(email: string, code: string): Promise<void>;
+  syncResendCode(email: string): Promise<void>;
+  syncAccount(): Promise<AccountInfo>;
+  syncDeleteAccount(): Promise<void>;
+  syncDevices(): Promise<DeviceInfo[]>;
+  syncRenameDevice(deviceId: string, name: string): Promise<void>;
+  syncRevokeDevice(deviceId: string): Promise<void>;
+  syncRevokeOthers(): Promise<void>;
   syncLink(vaultId: string): Promise<VaultSyncStatus>;
+  syncDownload(remoteId: string, path: string): Promise<VaultSyncStatus>;
+  syncResolve(vaultId: string, useRemote: boolean): Promise<VaultSyncStatus>;
   syncAttach(vaultId: string, remoteId: string): Promise<VaultSyncStatus>;
   syncRemoteVaults(): Promise<RemoteVault[]>;
   syncUnlink(vaultId: string, deleteRemote: boolean): Promise<void>;
@@ -66,11 +83,13 @@ const tauriApi: Api = {
   removeVault: (id) => invoke<VaultInfo[]>("remove_vault", { id }),
   unlockVault: (id, password) => invoke<VaultSnapshot>("unlock_vault", { id, password }),
   lockVault: (id) => invoke<VaultInfo>("lock_vault", { id }),
+  idleLock: (editorId, editor) => invoke<VaultInfo[]>("idle_lock", { editorId, editor }),
   lockAllVaults: () => invoke<VaultInfo[]>("lock_all_vaults"),
   vaultSnapshot: (id) => invoke<VaultSnapshot>("vault_snapshot", { id }),
   entryDetail: (vaultId, entryId) => invoke<EntryDetail>("entry_detail", { vaultId, entryId }),
   createEntry: (vaultId, groupId, input) => invoke<EntryDetail>("create_entry", { vaultId, groupId, input }),
-  updateEntry: (vaultId, entryId, input) => invoke<EntryDetail>("update_entry", { vaultId, entryId, input }),
+  updateEntry: (vaultId, entryId, input, groupId) =>
+    invoke<EntryDetail>("update_entry", { vaultId, entryId, input, groupId }),
   deleteEntry: (vaultId, entryId) => invoke<void>("delete_entry", { vaultId, entryId }),
   moveEntry: (vaultId, entryId, groupId) => invoke<EntryDetail>("move_entry", { vaultId, entryId, groupId }),
   restoreEntry: (vaultId, entryId, index) => invoke<EntryDetail>("restore_entry", { vaultId, entryId, index }),
@@ -86,15 +105,27 @@ const tauriApi: Api = {
   addAttachment: (vaultId, entryId, path) => invoke<EntryDetail>("add_attachment", { vaultId, entryId, path }),
   exportAttachment: (vaultId, entryId, name, path) =>
     invoke<void>("export_attachment", { vaultId, entryId, name, path }),
-  removeAttachment: (vaultId, entryId, name) =>
-    invoke<EntryDetail>("remove_attachment", { vaultId, entryId, name }),
+  removeAttachment: (vaultId, entryId, name) => invoke<EntryDetail>("remove_attachment", { vaultId, entryId, name }),
   generatePassword: (options) => invoke<string>("generate_password", { options }),
   copySecret: (text, clearAfterSecs) => invoke<void>("copy_secret", { text, clearAfterSecs }),
   openUrl: (url) => invoke<void>("open_url", { url }),
   quit: () => invoke<void>("quit_app"),
   syncConfig: () => invoke<SyncConfigInfo>("sync_config"),
-  syncSetServer: (url, token) => invoke<SyncConfigInfo>("sync_set_server", { url, token }),
+  syncSetServer: (url) => invoke<SyncConfigInfo>("sync_set_server", { url }),
+  syncRegister: (email, password) => invoke<AuthStatus>("sync_register", { email, password }),
+  syncLogin: (email, password) => invoke<AuthStatus>("sync_login", { email, password }),
+  syncLogout: () => invoke<void>("sync_logout"),
+  syncVerifyEmail: (email, code) => invoke<void>("sync_verify_email", { email, code }),
+  syncResendCode: (email) => invoke<void>("sync_resend_code", { email }),
+  syncAccount: () => invoke<AccountInfo>("sync_account"),
+  syncDeleteAccount: () => invoke<void>("sync_delete_account"),
+  syncDevices: () => invoke<DeviceInfo[]>("sync_devices"),
+  syncRenameDevice: (deviceId, name) => invoke<void>("sync_rename_device", { deviceId, name }),
+  syncRevokeDevice: (deviceId) => invoke<void>("sync_revoke_device", { deviceId }),
+  syncRevokeOthers: () => invoke<void>("sync_revoke_others"),
   syncLink: (vaultId) => invoke<VaultSyncStatus>("sync_link", { vaultId }),
+  syncDownload: (remoteId, path) => invoke<VaultSyncStatus>("sync_download", { remoteId, path }),
+  syncResolve: (vaultId, useRemote) => invoke<VaultSyncStatus>("sync_resolve", { vaultId, useRemote }),
   syncAttach: (vaultId, remoteId) => invoke<VaultSyncStatus>("sync_attach", { vaultId, remoteId }),
   syncRemoteVaults: () => invoke<RemoteVault[]>("sync_remote_vaults"),
   syncUnlink: (vaultId, deleteRemote) => invoke<void>("sync_unlink", { vaultId, deleteRemote }),

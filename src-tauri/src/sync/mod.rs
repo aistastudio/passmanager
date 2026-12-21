@@ -5,7 +5,9 @@
 
 pub mod client;
 pub mod commands;
+pub mod credentials;
 pub mod engine;
+pub mod session;
 pub mod state;
 
 use sha2::{Digest, Sha256};

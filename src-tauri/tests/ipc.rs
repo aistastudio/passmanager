@@ -3,14 +3,14 @@
 
 use std::path::Path;
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tauri::ipc::{CallbackFn, InvokeBody};
-use tauri::test::{mock_builder, MockRuntime, INVOKE_KEY};
+use tauri::test::{INVOKE_KEY, MockRuntime, mock_builder};
 use tauri::webview::InvokeRequest;
 use tauri::{Manager, WebviewWindow, WebviewWindowBuilder};
 
-use passmanager_lib::vault::Registry;
 use passmanager_lib::AppState;
+use passmanager_lib::vault::Registry;
 
 fn setup() -> WebviewWindow<MockRuntime> {
     // Настоящий контекст (а не mock_context): в нём есть ACL из capabilities и манифест
@@ -79,21 +79,13 @@ fn commands_work_over_ipc() {
 
     let entries = snapshot["entries"].as_array().expect("entries");
     assert_eq!(entries.len(), 5);
-    let github = entries
-        .iter()
-        .find(|entry| entry["title"] == "GitHub")
-        .expect("GitHub");
+    let github = entries.iter().find(|entry| entry["title"] == "GitHub").expect("GitHub");
     assert_eq!(github["attachmentCount"], 1);
     assert_eq!(github["hasTotp"], false);
     assert_eq!(github["groupPath"], json!(["Work"]));
     let entry_id = github["id"].as_str().expect("entry id").to_string();
 
-    let detail = call(
-        &webview,
-        "entry_detail",
-        json!({ "vaultId": id, "entryId": entry_id }),
-    )
-    .expect("detail");
+    let detail = call(&webview, "entry_detail", json!({ "vaultId": id, "entryId": entry_id })).expect("detail");
     assert_eq!(detail["password"], "hunter2");
     assert_eq!(detail["attachments"][0]["name"], "hello.txt");
     assert_eq!(detail["customFields"], json!([]));
@@ -207,4 +199,126 @@ fn commands_work_over_ipc() {
 
     let error = call(&webview, "vault_snapshot", json!({ "id": id })).expect_err("ошибка");
     assert_eq!(error["code"], "locked");
+}
+
+#[test]
+fn rejected_changes_leave_entry_history_group_and_dirty_flag_intact() {
+    let ui = setup();
+    let dir = tempfile::tempdir().unwrap();
+    let snap = call(
+        &ui,
+        "create_vault",
+        json!({"path":dir.path().join("vault.kdbx"),"password":"sample password","name":"test"}),
+    )
+    .unwrap();
+    let id = &snap["vault"]["id"];
+    let mut args = json!({"vaultId":id, "groupId":snap["root"]["id"],"input":{"title":"initial","password":"one","totp":"JBSWY3DPEHPK3PXP"}});
+    let entry = call(&ui, "create_entry", args.clone()).unwrap();
+    call(&ui, "save_vault", json!({"id":id,"allowUpgrade":false})).unwrap();
+    let snapshot = || call(&ui, "vault_snapshot", json!({"id":id})).unwrap();
+    let before = snapshot();
+    args["input"] = json!({"title":"rejected","password":"two","totp":"otpauth://totp/missing"});
+    assert!(call(&ui, "create_entry", args.clone()).is_err());
+    args["entryId"] = entry["id"].clone();
+    assert!(call(&ui, "update_entry", args.clone()).is_err());
+    args["input"]["totp"] = Value::Null;
+    args["groupId"] = json!(uuid::Uuid::new_v4().to_string());
+    assert!(call(&ui, "update_entry", args.clone()).is_err());
+    assert_eq!(snapshot(), before);
+    assert_eq!(call(&ui, "entry_detail", args).unwrap(), entry);
+}
+
+#[test]
+fn idle_lock_seals_dirty_vault_and_unsent_editor_until_reauthentication() {
+    let ui = setup();
+    let dir = tempfile::tempdir().unwrap();
+    let create = |name: &str| {
+        call(
+            &ui,
+            "create_vault",
+            json!({"path":dir.path().join(name),"password":"sample password","name":name}),
+        )
+        .unwrap()
+    };
+    let a = create("a.kdbx");
+    let b = create("b.kdbx");
+    let id = &a["vault"]["id"];
+    let other = &b["vault"]["id"];
+    let disk = std::fs::read(id.as_str().unwrap()).unwrap();
+    call(
+        &ui,
+        "create_entry",
+        json!({"vaultId":id,"groupId":a["root"]["id"],"input":{"title":"pending"}}),
+    )
+    .unwrap();
+    let locked = call(&ui, "idle_lock", json!({"editorId":other,"editor":"unsent"})).unwrap();
+    assert!(locked.as_array().unwrap().iter().all(|v| v["locked"] == true));
+    for vault in [id, other] {
+        assert!(call(&ui, "vault_snapshot", json!({"id":vault})).is_err());
+        assert!(call(&ui, "unlock_vault", json!({"id":vault,"password":"wrong"})).is_err());
+    }
+    let unlock = |vault: &Value| call(&ui, "unlock_vault", json!({"id":vault,"password":"sample password"})).unwrap();
+    let restored = unlock(id);
+    assert_eq!(restored["vault"]["dirty"], true);
+    assert_eq!(restored["entries"][0]["title"], "pending");
+    let edit = unlock(other);
+    assert_eq!(edit["editorDraft"], "unsent");
+    assert_eq!(edit["entries"], json!([]));
+    assert_eq!(edit["vault"]["dirty"], false);
+    assert_eq!(disk, std::fs::read(id.as_str().unwrap()).unwrap());
+}
+
+#[test]
+fn concurrent_external_save_is_not_overwritten() {
+    let ui = setup();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault.kdbx");
+    let a = call(
+        &ui,
+        "create_vault",
+        json!({"path":path,"password":"sample password","name":"base"}),
+    )
+    .unwrap();
+    let id = &a["vault"]["id"];
+    let (_, external) = passmanager_lib::vault::create_database("external", "sample password").unwrap();
+    std::fs::write(&path, &external).unwrap();
+    call(
+        &ui,
+        "create_entry",
+        json!({"vaultId":id,"groupId":a["root"]["id"],"input":{"title":"local"}}),
+    )
+    .unwrap();
+    let error = call(&ui, "save_vault", json!({"id":id,"allowUpgrade":false})).unwrap_err();
+    assert_eq!(error["code"], "external_change");
+    assert_eq!(std::fs::read(&path).unwrap(), external);
+    let another = dir.path().join("existing.kdbx");
+    std::fs::write(&another, &external).unwrap();
+    assert!(call(&ui, "save_vault_as", json!({"id":id,"path":another})).is_err());
+    assert_eq!(std::fs::read(&another).unwrap(), external);
+    let copy = dir.path().join("recovered.kdbx");
+    call(&ui, "save_vault_as", json!({"id":id,"path":copy})).unwrap();
+    let opened = passmanager_lib::vault::open_file(&copy, "sample password").unwrap();
+    assert!(opened.db.iter_all_entries().any(|e| e.get_title() == Some("local")));
+    assert_eq!(
+        call(&ui, "vault_snapshot", json!({"id":id})).unwrap()["vault"]["dirty"],
+        true
+    );
+}
+
+#[test]
+fn legacy_draft_survives_repeated_locks_without_upgrading_the_source() {
+    let ui = setup();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/keepassxc31.kdbx");
+    let info = call(&ui, "add_vault", json!({"path":fixture})).unwrap();
+    let id = &info["id"];
+    let open = || call(&ui, "unlock_vault", json!({"id":id,"password":"test"})).unwrap();
+    let original = open();
+    call(&ui, "idle_lock", json!({"editorId":id,"editor":"draft"})).unwrap();
+    call(&ui, "lock_all_vaults", json!({})).unwrap();
+    call(&ui, "lock_vault", json!({"id":id})).unwrap();
+    let restored = open();
+    assert_eq!(restored["vault"]["format"], "KDBX3.1");
+    assert_eq!(restored["vault"]["canSave"], false);
+    assert_eq!(restored["entries"], original["entries"]);
+    assert_eq!(restored["editorDraft"], "draft");
 }

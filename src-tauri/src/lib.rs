@@ -9,10 +9,11 @@ pub mod totp;
 pub mod vault;
 
 use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use tauri::{Emitter, Manager};
 
+use sync::credentials::{CredentialStore, KeyringStore, MemoryStore};
 use sync::state::SyncState;
 use vault::Registry;
 
@@ -20,7 +21,11 @@ pub struct AppState {
     registry: Mutex<Registry>,
     store_path: Option<PathBuf>,
     sync: Mutex<SyncState>,
+    sync_operation: tauri::async_runtime::Mutex<()>,
+    status_cache: sync::state::StatusCache,
     sync_path: Option<PathBuf>,
+    /// Токен устройства и ключ шифрования названий: системное хранилище ключей.
+    credentials: Arc<dyn CredentialStore>,
 }
 
 impl AppState {
@@ -28,13 +33,26 @@ impl AppState {
         Self::with_paths(registry, store_path, None)
     }
 
+    /// Состояние с хранилищем учётных данных в памяти — для тестов.
     pub fn with_paths(registry: Registry, store_path: Option<PathBuf>, sync_path: Option<PathBuf>) -> Self {
+        Self::with_credentials(registry, store_path, sync_path, Arc::new(MemoryStore::default()))
+    }
+
+    pub fn with_credentials(
+        registry: Registry,
+        store_path: Option<PathBuf>,
+        sync_path: Option<PathBuf>,
+        credentials: Arc<dyn CredentialStore>,
+    ) -> Self {
         let sync = sync_path.as_deref().map(SyncState::load).unwrap_or_default();
         Self {
             registry: Mutex::new(registry),
             store_path,
             sync: Mutex::new(sync),
+            sync_operation: Default::default(),
+            status_cache: Default::default(),
             sync_path,
+            credentials,
         }
     }
 
@@ -45,6 +63,10 @@ impl AppState {
 
     pub fn sync(&self) -> MutexGuard<'_, SyncState> {
         self.sync.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn credentials(&self) -> &dyn CredentialStore {
+        self.credentials.as_ref()
     }
 
     pub fn persist(&self, registry: &Registry) {
@@ -72,6 +94,7 @@ pub fn with_handlers<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Bu
         commands::unlock_vault,
         commands::lock_vault,
         commands::lock_all_vaults,
+        commands::idle_lock,
         commands::vault_snapshot,
         commands::entry_detail,
         commands::create_entry,
@@ -97,8 +120,21 @@ pub fn with_handlers<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Bu
         commands::quit_app,
         sync::commands::sync_config,
         sync::commands::sync_set_server,
+        sync::commands::sync_register,
+        sync::commands::sync_login,
+        sync::commands::sync_logout,
+        sync::commands::sync_verify_email,
+        sync::commands::sync_resend_code,
+        sync::commands::sync_account,
+        sync::commands::sync_delete_account,
+        sync::commands::sync_devices,
+        sync::commands::sync_rename_device,
+        sync::commands::sync_revoke_device,
+        sync::commands::sync_revoke_others,
         sync::commands::sync_link,
         sync::commands::sync_attach,
+        sync::commands::sync_download,
+        sync::commands::sync_resolve,
         sync::commands::sync_remote_vaults,
         sync::commands::sync_unlink,
         sync::commands::sync_now,
@@ -116,35 +152,40 @@ pub fn run() {
             .plugin(tauri_plugin_dialog::init())
             .plugin(tauri_plugin_clipboard_manager::init())
             .setup(|app| {
-            let config_dir = app.path().app_config_dir().ok();
-            let store_path = config_dir.as_ref().map(|dir| dir.join("vaults.json"));
-            let sync_path = config_dir.as_deref().map(sync::commands::state_path);
+                let config_dir = app.path().app_config_dir().ok();
+                let store_path = config_dir.as_ref().map(|dir| dir.join("vaults.json"));
+                let sync_path = config_dir.as_deref().map(sync::commands::state_path);
 
-            let mut registry = Registry::default();
-            if let Some(path) = &store_path {
-                for vault_path in store::load(path) {
-                    // Недоступные файлы просто не попадают в список.
-                    let _ = registry.add(&vault_path);
-                }
-            }
-            app.manage(AppState::with_paths(registry, store_path, sync_path));
-
-            // Закрытие окна с несохранёнными изменениями откладывается:
-            // фронтенд спрашивает подтверждение и сам вызывает quit_app.
-            if let Some(window) = app.get_webview_window("main") {
-                let handle = app.handle().clone();
-                window.on_window_event(move |event| {
-                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                        let state = handle.state::<AppState>();
-                        if state.registry().list().iter().any(|vault| vault.dirty) {
-                            api.prevent_close();
-                            let _ = handle.emit("close-requested", ());
-                        }
+                let mut registry = Registry::default();
+                if let Some(path) = &store_path {
+                    for vault_path in store::load(path) {
+                        // Недоступные файлы просто не попадают в список.
+                        let _ = registry.add(&vault_path);
                     }
-                });
-            }
-            Ok(())
-        }),
+                }
+                app.manage(AppState::with_credentials(
+                    registry,
+                    store_path,
+                    sync_path,
+                    Arc::new(KeyringStore::new("dev.passmanager.app.sync")),
+                ));
+
+                // Закрытие окна с несохранёнными изменениями откладывается:
+                // фронтенд спрашивает подтверждение и сам вызывает quit_app.
+                if let Some(window) = app.get_webview_window("main") {
+                    let handle = app.handle().clone();
+                    window.on_window_event(move |event| {
+                        if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                            let state = handle.state::<AppState>();
+                            if state.registry().list().iter().any(|vault| vault.dirty) {
+                                api.prevent_close();
+                                let _ = handle.emit("close-requested", ());
+                            }
+                        }
+                    });
+                }
+                Ok(())
+            }),
     )
     .run(tauri::generate_context!())
     .expect("error while running tauri application")

@@ -3,7 +3,6 @@
 /** Ключ пользовательского поля, в котором хранится seed-фраза криптокошелька. */
 export const SEED_PHRASE_KEY = "Seed phrase";
 
-
 export interface VaultInfo {
   id: string;
   path: string;
@@ -48,6 +47,8 @@ export interface VaultSnapshot {
   root: GroupDto;
   entries: EntrySummary[];
   recycleBinId: string | null;
+  recycleBinEnabled: boolean;
+  editorDraft?: string;
 }
 
 export interface CustomField {
@@ -158,19 +159,53 @@ export interface VaultSyncStatus {
 
 export interface SyncConfigInfo {
   serverUrl: string | null;
-  hasToken: boolean;
+  /** Аккаунт, под которым выполнен вход на этом устройстве. */
+  account: { userId: string; email: string } | null;
   deviceId: string;
   vaults: VaultSyncStatus[];
 }
 
+export interface AuthStatus {
+  /** `authenticated` или `verification_required`. */
+  status: string;
+  email: string;
+}
+
+export interface DeviceInfo {
+  id: string;
+  /** Название, расшифрованное на устройстве. */
+  name: string;
+  platform: string;
+  createdAt: string;
+  lastSeenAt: string;
+  revoked: boolean;
+  current: boolean;
+}
+
+export interface Quotas {
+  maxDevices: number;
+  maxVaults: number;
+  maxVaultBytes: number;
+  maxRevisions: number;
+  retentionDays: number;
+}
+
+export interface AccountInfo {
+  userId: string;
+  emailVerified: boolean;
+  plan: string;
+  quotas: Quotas;
+  vaults: number;
+  devices: number;
+  bytes: number;
+}
+
+/** База в облаке, ещё не привязанная к локальному файлу (название расшифровано). */
 export interface RemoteVault {
   id: string;
   name: string;
   revision: number;
   size: number;
-  sha256: string;
-  createdAt: string;
-  updatedAt: string;
 }
 
 export interface RemoteRevision {

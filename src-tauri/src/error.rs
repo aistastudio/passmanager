@@ -40,6 +40,17 @@ impl From<std::io::Error> for AppError {
     }
 }
 
+impl From<passmanager_sync_protocol::opaque::OpaqueError> for AppError {
+    fn from(error: passmanager_sync_protocol::opaque::OpaqueError) -> Self {
+        use passmanager_sync_protocol::opaque::OpaqueError as E;
+        match error {
+            E::InvalidLogin => Self::new("sync_wrong_password", "Неверная почта или пароль"),
+            E::Protocol => Self::new("sync_protocol", "Сервер вернул некорректные данные"),
+            E::Internal(message) => Self::new("sync_protocol", format!("Ошибка криптографии: {message}")),
+        }
+    }
+}
+
 impl From<keepass::db::DatabaseOpenError> for AppError {
     fn from(e: keepass::db::DatabaseOpenError) -> Self {
         use keepass::db::{DatabaseFormatError, DatabaseOpenError as E};

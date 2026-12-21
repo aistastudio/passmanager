@@ -2,7 +2,7 @@
 name = "passmanager-sync-server"
 version = "0.1.0"
 edition = "2024"
-description = "Сервер облачной синхронизации Passmanager (прототип этапа 0)"
+description = "Сервер облачной синхронизации Passmanager"
 
 [lib]
 name = "passmanager_sync_server"
@@ -32,12 +32,23 @@ uuid = { version = "1", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 sha2 = "0.11"
 hex = "0.4"
-subtle = "2"
+base64 = "0.22"
+rand = "0.10"
+url = "2"
+# Раздача статических файлов админ-панели.
+tower-http = { version = "0.7", features = ["fs"] }
+# Общие криптографические примитивы: OPAQUE, шифрование метаданных, токены, почта.
+passmanager-sync-protocol = { path = "../sync-protocol" }
+# Тот же крейт и с теми же функциями, что в sync-protocol: нужен тип ServerSetup.
+opaque-ke = { version = "=5.0.0-pre.0", features = ["argon2"] }
+# Вход администраторов по passkey.
+webauthn-rs = "0.6"
 percent-encoding = "2"
 thiserror = "2"
 anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1-rustls-tls"] }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
