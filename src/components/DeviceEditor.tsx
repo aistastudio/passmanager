@@ -25,10 +25,66 @@ interface Props {
   validate: boolean;
   onReading: (reading: boolean) => void;
   hostError?: string;
+  addressesError?: string;
 }
 
 const selectClass =
   "h-9 w-full rounded-md border border-input bg-background px-2 text-sm focus-visible:outline-2 focus-visible:outline-ring";
+
+function ChoiceField({
+  id,
+  label,
+  value,
+  choices,
+  secret,
+  disabledOption,
+  optionLabel = (choice) => choice,
+  onChange,
+}: {
+  id: string;
+  label: string;
+  value: string;
+  choices: string[];
+  secret?: boolean;
+  disabledOption?: (value: string) => boolean;
+  optionLabel?: (value: string) => string;
+  onChange: (value: string) => void;
+}) {
+  const [revealed, setRevealed] = useDisclosure();
+  return (
+    <Field label={label} htmlFor={id}>
+      <div className={cn(secret && "flex gap-1")}>
+        {secret && !revealed ? (
+          <Input id={id} type="password" value={value} readOnly autoComplete="off" className="min-w-0" />
+        ) : (
+          <select
+            id={id}
+            className={cn(selectClass, "min-w-0")}
+            value={value}
+            onChange={(e) => onChange(e.target.value)}
+          >
+            {!choices.includes(value) && <option value={value}>{optionLabel(value)}</option>}
+            {choices.map((choice) => (
+              <option key={choice} value={choice} disabled={disabledOption?.(choice)}>
+                {optionLabel(choice)}
+              </option>
+            ))}
+          </select>
+        )}
+        {secret && (
+          <Button
+            variant="ghost"
+            size="icon"
+            aria-label={`${revealed ? "Скрыть" : "Показать"} ${label.toLowerCase()}`}
+            onClick={() => setRevealed(!revealed)}
+          >
+            {revealed ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
+          </Button>
+        )}
+      </div>
+    </Field>
+  );
+}
 
 export function DeviceEditor({
   device,
@@ -40,9 +96,11 @@ export function DeviceEditor({
   validate,
   onReading,
   hostError,
+  addressesError,
 }: Props) {
-  const { accounts } = device;
+  const { accounts, addresses } = device;
   const user = accounts.find((row) => row.id === active) ?? accounts[0];
+  const protectedPromotion = accounts[0] === user && accounts[1]?.protectedFields?.includes("Username");
   const [removeId, setRemoveId] = useState<string | null>(null);
   const update = (patch: Partial<Account>) => {
     setDevice((old) => ({
@@ -58,31 +116,45 @@ export function DeviceEditor({
     const next = newAccount();
     next.protocol = user.protocol;
     next.port = user.port;
+    next.protectedFields = user.protectedFields?.filter((name) => name === "Protocol" || name === "Port");
     setDevice({ ...device, accounts: [...accounts, next] });
     select(next.id);
   };
   const remove = () => {
+    if (protectedPromotion) return;
     const remaining = accounts.filter((a) => a.id !== user.id);
     if (!remaining.length) return;
     setDevice({ ...device, accounts: remaining });
     select(remaining[0].id);
   };
-  const error = validate ? accountError(user) : undefined;
+  const boundAddress = (address: string) => Boolean(address && accounts.some((row) => row.address === address));
+  const updateAddress = (index: number, value: string) => {
+    if (boundAddress(addresses[index])) return;
+    setDevice((old) => ({
+      ...old,
+      addresses: old.addresses.map((address, i) => (index === i ? value : address)),
+    }));
+  };
+  const removeAddress = (index: number) => {
+    if (boundAddress(addresses[index])) return;
+    setDevice((old) => ({
+      ...old,
+      addresses: old.addresses.filter((_, i) => index !== i),
+      protectedAddresses: old.protectedAddresses?.filter((i) => i !== index).map((i) => (i > index ? i - 1 : i)),
+    }));
+  };
+  const error = validate ? accountError(user, addresses) : undefined;
   return (
     <section className="space-y-3" aria-label="Доступ к устройству">
       <div className="grid gap-3 sm:grid-cols-[2fr_3fr]">
-        <Field label="Устройство" htmlFor="device-type">
-          <select
-            id="device-type"
-            className={selectClass}
-            value={device.type}
-            onChange={(event) => setDevice({ ...device, type: event.target.value })}
-          >
-            {DEVICE_TYPES.map((type) => (
-              <option key={type}>{type}</option>
-            ))}
-          </select>
-        </Field>
+        <ChoiceField
+          label="Устройство"
+          id="device-type"
+          choices={DEVICE_TYPES}
+          secret={device.protectedType}
+          value={device.type}
+          onChange={(type) => setDevice({ ...device, type })}
+        />
         <Field label="IP-адрес или имя хоста" htmlFor="device-host" error={hostError}>
           <Input
             id="device-host"
@@ -94,6 +166,59 @@ export function DeviceEditor({
             aria-invalid={Boolean(hostError)}
           />
         </Field>
+      </div>
+      <div className="space-y-2">
+        <div className="flex items-center justify-between gap-2">
+          <h3 className="text-sm font-medium">Дополнительные адреса</h3>
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => setDevice((old) => ({ ...old, addresses: [...old.addresses, ""] }))}
+          >
+            <Plus className="size-4" aria-hidden />
+            Добавить адрес
+          </Button>
+        </div>
+        {addresses.map((address, index) => {
+          const bound = boundAddress(address);
+          const isProtected = device.protectedAddresses?.includes(index);
+          return (
+            <div key={index} className="space-y-1">
+              <div className="flex items-center gap-1">
+                <Input
+                  aria-label={`Дополнительный адрес ${index + 1}`}
+                  value={address}
+                  type={isProtected ? "password" : "text"}
+                  onChange={(event) => updateAddress(index, event.target.value)}
+                  readOnly={bound}
+                  spellCheck={false}
+                  autoComplete="off"
+                  placeholder="IP-адрес или имя хоста"
+                  aria-invalid={Boolean(addressesError)}
+                />
+                <Button
+                  size="icon"
+                  variant="ghost"
+                  aria-label={`Удалить адрес ${index + 1}`}
+                  disabled={bound}
+                  onClick={() => removeAddress(index)}
+                >
+                  <Trash2 className="size-4 text-destructive" aria-hidden />
+                </Button>
+              </div>
+              {bound && (
+                <p className="text-xs text-muted-foreground">
+                  Чтобы изменить или удалить адрес, сначала выберите другой адрес у связанных пользователей.
+                </p>
+              )}
+            </div>
+          );
+        })}
+        {addressesError && (
+          <p role="alert" className="text-xs text-destructive">
+            {addressesError}
+          </p>
+        )}
       </div>
       <div className="space-y-2">
         <div className="flex items-center justify-between">
@@ -123,14 +248,18 @@ export function DeviceEditor({
                     row.id === user.id
                       ? "bg-background text-primary shadow-sm"
                       : "text-muted-foreground hover:bg-accent",
-                    validate && accountError(row) && "text-destructive",
+                    validate && accountError(row, addresses) && "text-destructive",
                   )}
                 >
                   <UserRound className="size-3.5 shrink-0" aria-hidden />
-                  <span className="max-w-36 truncate">{row.username || `Пользователь ${i + 1}`}</span>
+                  <span className="max-w-36 truncate">
+                    {row.protectedFields?.includes("Username")
+                      ? `Пользователь ${i + 1}`
+                      : row.username || `Пользователь ${i + 1}`}
+                  </span>
                   <span className="text-[11px] opacity-70">
-                    {row.protocol}
-                    {row.port && " · " + row.port}
+                    {!row.protectedFields?.includes("Protocol") && row.protocol}
+                    {!row.protectedFields?.includes("Port") && row.port && " · " + row.port}
                   </span>
                 </button>
               ))}
@@ -141,6 +270,7 @@ export function DeviceEditor({
               <Field label="Логин" htmlFor="device-user">
                 <Input
                   id="device-user"
+                  type={user.protectedFields?.includes("Username") ? "password" : "text"}
                   autoComplete="off"
                   spellCheck={false}
                   placeholder="admin"
@@ -148,30 +278,70 @@ export function DeviceEditor({
                   onChange={(e) => update({ username: e.target.value })}
                 />
               </Field>
-              <Field label="Протокол" htmlFor="device-protocol">
-                <select
-                  id="device-protocol"
-                  className={selectClass}
-                  value={user.protocol}
-                  onChange={(event) => {
-                    const protocol = event.target.value;
-                    update({ protocol, port: PORTS[protocol], keyError: undefined });
-                  }}
-                >
-                  {Object.keys(PORTS).map((protocol) => (
-                    <option disabled={Boolean(user.privateKey) && protocol !== "SSH"} key={protocol}>
-                      {protocol}
-                    </option>
-                  ))}
-                </select>
-              </Field>
+              <ChoiceField
+                key={user.id}
+                label="Протокол"
+                id="device-protocol"
+                value={user.protocol}
+                choices={Object.keys(PORTS)}
+                secret={user.protectedFields?.includes("Protocol")}
+                disabledOption={(protocol) => Boolean(user.privateKey) && protocol !== "SSH"}
+                onChange={(protocol) => update({ protocol, port: PORTS[protocol], keyError: undefined })}
+              />
               <Field label="Порт" htmlFor="device-port">
                 <Input
                   id="device-port"
+                  type={user.protectedFields?.includes("Port") ? "password" : "text"}
                   inputMode="numeric"
                   autoComplete="off"
                   value={user.port}
                   onChange={(e) => update({ port: e.target.value })}
+                />
+              </Field>
+            </div>
+            <ChoiceField
+              key={`${user.id}-address`}
+              label="Адрес подключения"
+              id="device-account-address"
+              value={user.address}
+              choices={["", ...new Set(addresses.filter((address) => address.trim()))]}
+              secret={user.protectedFields?.includes("Address")}
+              optionLabel={(address) => {
+                if (!address) return "Основной адрес";
+                const index = addresses.indexOf(address);
+                if (index < 0) return `${address} (нет в списке)`;
+                return device.protectedAddresses?.includes(index) ? `Защищённый адрес ${index + 1}` : address;
+              }}
+              onChange={(address) => update({ address })}
+            />
+            <div className="grid gap-3 sm:grid-cols-3">
+              <Field label="Роль" htmlFor="device-account-role">
+                <Input
+                  id="device-account-role"
+                  value={user.role}
+                  type={user.protectedFields?.includes("Role") ? "password" : "text"}
+                  onChange={(event) => update({ role: event.target.value })}
+                  placeholder="Администратор"
+                  autoComplete="off"
+                />
+              </Field>
+              <Field label="Окружение" htmlFor="device-account-environment">
+                <Input
+                  id="device-account-environment"
+                  value={user.environment}
+                  type={user.protectedFields?.includes("Environment") ? "password" : "text"}
+                  onChange={(event) => update({ environment: event.target.value })}
+                  placeholder="Production"
+                  autoComplete="off"
+                />
+              </Field>
+              <Field label="Дата ротации" htmlFor="device-account-rotate-at">
+                <Input
+                  id="device-account-rotate-at"
+                  value={user.rotateAt}
+                  type={user.protectedFields?.includes("RotateAt") ? "password" : "date"}
+                  onChange={(event) => update({ rotateAt: event.target.value })}
+                  autoComplete="off"
                 />
               </Field>
             </div>
@@ -182,10 +352,16 @@ export function DeviceEditor({
               </p>
             )}
             {accounts.length > 1 &&
-              (removeId === user.id ? (
+              (protectedPromotion ? (
+                <p className="text-xs text-muted-foreground">
+                  Сначала удалите следующий доступ с защищённым логином. Основной логин доступен обычным клиентам
+                  KeePass.
+                </p>
+              ) : removeId === user.id ? (
                 <div className="flex items-center justify-between gap-2 text-xs">
                   <span className="min-w-0 break-all">
-                    Удалить доступ {user.username || "пользователя"} вместе с его секретами?
+                    Удалить доступ {(!user.protectedFields?.includes("Username") && user.username) || "пользователя"}{" "}
+                    вместе с его секретами?
                   </span>
                   <Button size="sm" variant="ghost" onClick={() => setRemoveId(null)}>
                     Оставить
@@ -283,7 +459,11 @@ function Secrets({
         label="Пароль"
         value={user.password}
         onChange={(password) => update({ password })}
-        placeholder={user.protocol === "SSH" ? "Необязательно при входе по ключу" : "Пароль пользователя"}
+        placeholder={
+          user.protocol === "SSH" && !user.protectedFields?.includes("Protocol")
+            ? "Необязательно при входе по ключу"
+            : "Пароль пользователя"
+        }
       />
       {user.protocol === "SSH" && (
         <div className="space-y-2">
@@ -371,6 +551,13 @@ function Secrets({
           )}
         </div>
       )}
+      <SecretInput
+        id="device-account-totp"
+        label="TOTP пользователя"
+        value={user.totp}
+        onChange={(totp) => update({ totp })}
+        placeholder="otpauth:// или секрет Base32"
+      />
     </>
   );
 }

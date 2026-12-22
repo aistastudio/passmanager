@@ -5,6 +5,7 @@
 
 pub mod client;
 pub mod commands;
+pub mod conflict;
 pub mod credentials;
 pub mod engine;
 pub mod session;

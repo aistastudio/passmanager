@@ -21,6 +21,10 @@ pub fn load(path: &Path) -> Vec<PathBuf> {
 }
 
 pub fn save(path: &Path, vaults: &[PathBuf]) {
+    let _ = save_checked(path, vaults);
+}
+
+pub(crate) fn save_checked(path: &Path, vaults: &[PathBuf]) -> crate::error::AppResult<()> {
     let file = StoreFile {
         vaults: vaults
             .iter()
@@ -28,9 +32,9 @@ pub fn save(path: &Path, vaults: &[PathBuf]) {
             .collect(),
     };
     if let Some(dir) = path.parent() {
-        let _ = fs::create_dir_all(dir);
+        fs::create_dir_all(dir)?;
     }
-    if let Ok(json) = serde_json::to_string_pretty(&file) {
-        let _ = fs::write(path, json);
-    }
+    let json = serde_json::to_string_pretty(&file)
+        .map_err(|_| crate::error::AppError::internal("Не удалось записать список баз"))?;
+    crate::fsutil::write_atomic(path, json.as_bytes())
 }

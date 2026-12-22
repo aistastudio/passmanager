@@ -11,6 +11,7 @@ use zeroize::Zeroize;
 use crate::AppState;
 use crate::error::{AppError, AppResult};
 use crate::sync::client::{AccountInfo, RemoteRevision, SyncClient, platform};
+use crate::sync::conflict::{self, ConflictPreview, ConflictSnapshot};
 use crate::sync::engine::{self, MergeReport, SyncAction};
 use crate::sync::session::Session;
 use crate::sync::sha256_hex;
@@ -197,6 +198,7 @@ pub async fn sync_set_server(state: State<'_, AppState>, url: String) -> AppResu
     {
         let mut sync = state.sync();
         if sync.server_url.as_deref() != Some(url.as_str()) {
+            state.conflict_tokens.lock().unwrap_or_else(|e| e.into_inner()).clear();
             sync.sign_out();
             sync.server_url = Some(url);
         }
@@ -268,6 +270,7 @@ async fn authenticate(state: &AppState, email: String, mut password: String, reg
 
     {
         let mut sync = state.sync();
+        state.conflict_tokens.lock().unwrap_or_else(|e| e.into_inner()).clear();
         sync.sign_in(Account {
             user_id,
             email: email.clone(),
@@ -315,6 +318,7 @@ pub async fn sync_logout(state: State<'_, AppState>) -> AppResult<()> {
     Session::clear(state.credentials(), &url);
 
     let mut sync = state.sync();
+    state.conflict_tokens.lock().unwrap_or_else(|e| e.into_inner()).clear();
     sync.sign_out();
     state.persist_sync(&sync)?;
     Ok(())
@@ -346,6 +350,7 @@ pub async fn sync_delete_account(state: State<'_, AppState>) -> AppResult<()> {
     Session::clear(state.credentials(), &session.server_url);
 
     let mut sync = state.sync();
+    state.conflict_tokens.lock().unwrap_or_else(|e| e.into_inner()).clear();
     sync.account = None;
     sync.vaults.clear();
     state.persist_sync(&sync)?;
@@ -411,10 +416,18 @@ fn apply_download(
     generation: uuid::Uuid,
     outcome: &mut engine::SyncOutcome,
 ) -> AppResult<()> {
-    let mut registry = state.registry();
+    apply_download_locked(&mut state.registry(), id, generation, outcome)
+}
+
+fn apply_download_locked(
+    registry: &mut crate::vault::Registry,
+    id: &str,
+    generation: uuid::Uuid,
+    outcome: &mut engine::SyncOutcome,
+) -> AppResult<()> {
     registry.check_generation(id, generation)?;
     if let Some((expected, _)) = &outcome.replacement {
-        clean_generation(&registry, id)?;
+        clean_generation(registry, id)?;
         if registry.source_hash(id)?.is_some_and(|hash| hash != expected) {
             return Err(AppError::new(
                 "external_change",
@@ -471,31 +484,337 @@ pub async fn sync_download(state: State<'_, AppState>, remote_id: String, path: 
     Ok(status)
 }
 
+fn conflict_link(state: &AppState, vault_id: &str) -> AppResult<VaultSync> {
+    state
+        .sync()
+        .vaults
+        .get(vault_id)
+        .cloned()
+        .filter(|link| link.conflict_copy.is_some())
+        .ok_or_else(conflict::stale)
+}
+
+fn copy_path(link: &VaultSync) -> AppResult<PathBuf> {
+    link.conflict_copy
+        .as_ref()
+        .map(PathBuf::from)
+        .ok_or_else(conflict::stale)
+}
+
+fn verify_distinct_files(path: &Path, copy: &Path) -> AppResult<()> {
+    if path == copy {
+        return Err(AppError::invalid("Конфликтная копия должна быть отдельным файлом"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let local = path.metadata()?;
+        let remote = copy.metadata()?;
+        if local.dev() == remote.dev() && local.ino() == remote.ino() {
+            return Err(AppError::invalid("Конфликтная копия должна быть отдельным файлом"));
+        }
+    }
+    Ok(())
+}
+
+// Для переноса облачной привязки удерживаем оба файловых замка до записи
+// состояния. Это также согласуется с replace_checked, который используется при сохранении базы.
+fn lock_conflict_file(path: &Path, expected: &str) -> AppResult<fs::File> {
+    use std::io::Read;
+    let mut file = fs::File::open(path)?;
+    file.try_lock()
+        .map_err(|_| AppError::new("busy", "Файл занят другим приложением"))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    if sha256_hex(&bytes) != expected {
+        return Err(conflict::stale());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let opened = file.metadata()?;
+        let current = path.metadata()?;
+        if opened.dev() != current.dev() || opened.ino() != current.ino() {
+            return Err(conflict::stale());
+        }
+    }
+    Ok(file)
+}
+
+fn validate_snapshot(
+    state: &AppState,
+    registry: &crate::vault::Registry,
+    snapshot: &ConflictSnapshot,
+) -> AppResult<()> {
+    let sync = state.sync();
+    let account = sync.account.as_ref().ok_or_else(conflict::stale)?;
+    if sync.server_url.as_deref() != Some(snapshot.server_url.as_str())
+        || account.user_id != snapshot.user_id
+        || account.device_id != snapshot.device_id
+        || !sync.vaults.get(&snapshot.vault_id).is_some_and(|link| {
+            link.vault_id == snapshot.remote_id
+                && link.base_revision == snapshot.revision
+                && link.synced_sha256 == snapshot.remote_sha
+                && copy_path(link).is_ok_and(|path| path == snapshot.copy_path)
+        })
+    {
+        return Err(conflict::stale());
+    }
+    drop(sync);
+    registry.check_generation(&snapshot.vault_id, snapshot.generation)?;
+    clean_generation(registry, &snapshot.vault_id)?;
+    if registry.path_of(&snapshot.vault_id)? != snapshot.path
+        || registry.generation(&snapshot.copy_path.to_string_lossy()).ok() != snapshot.copy_generation
+        || fs::canonicalize(&snapshot.copy_path).ok().as_ref() != Some(&snapshot.copy_path)
+        || fs::canonicalize(&snapshot.path).ok().as_ref() != Some(&snapshot.path)
+    {
+        return Err(conflict::stale());
+    }
+    crate::fsutil::check_file(&snapshot.path, &snapshot.local_sha).map_err(|_| conflict::stale())?;
+    crate::fsutil::check_file(&snapshot.copy_path, &snapshot.remote_sha).map_err(|_| conflict::stale())?;
+    verify_distinct_files(&snapshot.path, &snapshot.copy_path)?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn sync_conflict_preview(
+    state: State<'_, AppState>,
+    vault_id: String,
+    remote_id: String,
+    revision: i64,
+) -> AppResult<ConflictPreview> {
+    let _operation = state.sync_operation.lock().await;
+    let mut link = conflict_link(&state, &vault_id)?;
+    let (server_url, user_id, device_id) = {
+        let sync = state.sync();
+        let account = sync.account.as_ref().ok_or_else(conflict::stale)?;
+        (
+            sync.server_url.clone().ok_or_else(conflict::stale)?,
+            account.user_id.clone(),
+            account.device_id.clone(),
+        )
+    };
+    if link.vault_id != remote_id || link.base_revision != revision {
+        return Err(conflict::stale());
+    }
+    let (generation, path, key) = {
+        let registry = state.registry();
+        (
+            clean_generation(&registry, &vault_id)?,
+            registry.path_of(&vault_id)?,
+            registry.key_of(&vault_id),
+        )
+    };
+    let mut copy = copy_path(&link)?;
+    let remote = match fs::read(&copy) {
+        Ok(data) if sha256_hex(&data) == link.synced_sha256 => data,
+        _ => {
+            let client = client_of(&state)?.0;
+            let recovered = engine::recover_conflict(&client, &path, &link).await?;
+            let data = fs::read(&recovered)?;
+            if sha256_hex(&data) != link.synced_sha256 {
+                return Err(conflict::stale());
+            }
+            let registry = state.registry();
+            registry.check_generation(&vault_id, generation)?;
+            clean_generation(&registry, &vault_id)?;
+            copy = recovered.canonicalize()?;
+            let mut sync = state.sync();
+            let mut next = sync.clone();
+            link.conflict_copy = Some(copy.to_string_lossy().to_string());
+            next.vaults.insert(vault_id.clone(), link.clone());
+            state.persist_sync(&next)?;
+            *sync = next;
+            data
+        }
+    };
+    // Не следуем за подменённой символьной ссылкой и не используем оригинал в качестве копии.
+    if fs::canonicalize(&copy)? != copy {
+        return Err(conflict::stale());
+    }
+    let local = fs::read(&path)?;
+    let local_modified = fs::metadata(&path)?
+        .modified()
+        .ok()
+        .map(chrono::DateTime::<chrono::Utc>::from);
+    let local_sha = sha256_hex(&local);
+    verify_distinct_files(&path, &copy)?;
+    let copy_generation = state.registry().generation(&copy.to_string_lossy()).ok();
+    let conflict::Comparison {
+        changes,
+        total,
+        reason,
+        local_valid,
+        remote_valid,
+    } = conflict::compare(&local, &remote, key);
+    let snapshot = ConflictSnapshot {
+        server_url,
+        user_id,
+        device_id,
+        vault_id,
+        remote_id,
+        revision,
+        generation,
+        copy_generation,
+        local_sha,
+        path,
+        copy_path: copy,
+        remote_sha: link.synced_sha256,
+        remote_valid,
+    };
+    let registry = state.registry();
+    validate_snapshot(&state, &registry, &snapshot)?;
+    let copy_path = snapshot.copy_path.to_string_lossy().to_string();
+    let token = state
+        .conflict_tokens
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .issue(snapshot);
+    Ok(ConflictPreview {
+        token,
+        copy_path,
+        local_modified,
+        local_size: local.len(),
+        remote_size: remote.len(),
+        local_valid,
+        remote_valid,
+        changes,
+        total,
+        reason,
+    })
+}
+
 #[tauri::command]
 pub async fn sync_resolve(
     state: State<'_, AppState>,
     vault_id: String,
     use_remote: bool,
+    token: String,
 ) -> AppResult<VaultSyncStatus> {
     let _operation = state.sync_operation.lock().await;
-    let link = state
-        .sync()
-        .vaults
-        .get(&vault_id)
-        .cloned()
-        .filter(|link| link.conflict_copy.is_some())
-        .ok_or_else(|| AppError::invalid("Нет конфликта"))?;
-    let (generation, path, key) = {
-        let reg = state.registry();
-        (
-            clean_generation(&reg, &vault_id)?,
-            reg.path_of(&vault_id)?,
-            reg.key_of(&vault_id),
-        )
+    let snapshot = state
+        .conflict_tokens
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take(&vault_id, &token)?;
+    let link = conflict_link(&state, &vault_id)?;
+    let (key, local) = {
+        let registry = state.registry();
+        validate_snapshot(&state, &registry, &snapshot)?;
+        let local = fs::read(&snapshot.path)?;
+        if sha256_hex(&local) != snapshot.local_sha {
+            return Err(conflict::stale());
+        }
+        if registry
+            .source_hash(&vault_id)?
+            .is_some_and(|hash| hash != snapshot.local_sha)
+        {
+            return Err(AppError::new(
+                "external_change",
+                "Файл изменился. Откройте базу заново.",
+            ));
+        }
+        (registry.key_of(&vault_id), local)
     };
     let (client, _) = client_of(&state)?;
-    let outcome = engine::resolve_choice(&client, &path, &link, key, use_remote).await?;
-    finish_sync(&state, &vault_id, generation, outcome)
+    let validate = || validate_snapshot(&state, &state.registry(), &snapshot);
+    let mut outcome =
+        engine::resolve_choice_checked(&client, &snapshot.path, &link, key, use_remote, local, validate).await?;
+    let mut registry = state.registry();
+    validate_snapshot(&state, &registry, &snapshot)?;
+    apply_download_locked(&mut registry, &vault_id, snapshot.generation, &mut outcome)?;
+    finish_status(&state, &vault_id, outcome)
+}
+
+#[tauri::command]
+pub async fn sync_keep_both(state: State<'_, AppState>, vault_id: String, token: String) -> AppResult<VaultSyncStatus> {
+    let _operation = state.sync_operation.lock().await;
+    let snapshot = state
+        .conflict_tokens
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take(&vault_id, &token)?;
+    let copy_bytes = fs::read(&snapshot.copy_path)?;
+    if sha256_hex(&copy_bytes) != snapshot.remote_sha {
+        return Err(conflict::stale());
+    }
+    engine::check_kdbx(&copy_bytes)?;
+    let key = state.registry().key_of(&vault_id);
+    engine::reopen_conflict(&copy_bytes, key)?;
+    let mut registry = state.registry();
+    validate_snapshot(&state, &registry, &snapshot)?;
+    // Вне сети проверка структуры не обнаружит ошибку содержимого,
+    // которую уже выявило сравнение с ключом открытой базы.
+    if !snapshot.remote_valid {
+        return Err(AppError::new("sync_integrity", "Облачная копия не прошла проверку"));
+    }
+    let copy_id = snapshot.copy_path.to_string_lossy().to_string();
+    if registry
+        .source_hash(&vault_id)?
+        .is_some_and(|hash| hash != snapshot.local_sha)
+    {
+        return Err(AppError::new(
+            "external_change",
+            "Файл изменился. Откройте базу заново.",
+        ));
+    }
+    if snapshot.copy_generation.is_some() {
+        clean_generation(&registry, &copy_id)?;
+        if registry
+            .source_hash(&copy_id)?
+            .is_some_and(|hash| hash != snapshot.remote_sha)
+        {
+            return Err(conflict::stale());
+        }
+    }
+    let mut sync = state.sync();
+    if sync.vaults.contains_key(&copy_id)
+        || sync.inactive.values().any(|links| links.contains_key(&copy_id))
+        || sync
+            .vaults
+            .iter()
+            .any(|(id, link)| id != &vault_id && link.vault_id == snapshot.remote_id)
+    {
+        return Err(AppError::invalid("Конфликтная копия или облачная база уже привязана"));
+    }
+    let mut next = sync.clone();
+    let mut link = next.vaults.remove(&vault_id).ok_or_else(conflict::stale)?;
+    link.conflict_copy = None;
+    link.last_action = Some(SyncAction::KeptBoth.as_str().into());
+    link.last_error = None;
+    link.last_warning = None;
+    link.merge = None;
+    let status = status_from(&copy_id, &link);
+    next.vaults.insert(copy_id.clone(), link);
+
+    let added = snapshot.copy_generation.is_none();
+    if added {
+        registry.add(&snapshot.copy_path)?;
+    }
+    let persist_registry = |registry: &crate::vault::Registry| -> AppResult<()> {
+        if let Some(path) = &state.store_path {
+            crate::store::save_checked(path, &registry.paths())?;
+        }
+        Ok(())
+    };
+    let result = (|| {
+        // Повторяем проверку после регистрации, непосредственно перед переносом привязки.
+        let _local_lock = lock_conflict_file(&snapshot.path, &snapshot.local_sha)?;
+        let _copy_lock = lock_conflict_file(&snapshot.copy_path, &snapshot.remote_sha)?;
+        if added {
+            persist_registry(&registry)?;
+        }
+        state.persist_sync(&next)
+    })();
+    if let Err(error) = result {
+        if added {
+            registry.remove(&copy_id)?;
+            persist_registry(&registry)?;
+        }
+        return Err(error);
+    }
+    *sync = next;
+    Ok(status)
 }
 
 /// Привязывает базу к облаку: текущий файл становится первой ревизией.
@@ -618,6 +937,11 @@ pub async fn sync_unlink(state: State<'_, AppState>, vault_id: String, delete_re
     }
 
     let mut sync = state.sync();
+    state
+        .conflict_tokens
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .forget(&vault_id);
     sync.vaults.remove(&vault_id);
     state.persist_sync(&sync)?;
     Ok(())
@@ -851,6 +1175,10 @@ fn finish_sync(
     mut outcome: engine::SyncOutcome,
 ) -> AppResult<VaultSyncStatus> {
     apply_download(state, vault_id, generation, &mut outcome)?;
+    finish_status(state, vault_id, outcome)
+}
+
+fn finish_status(state: &AppState, vault_id: &str, outcome: engine::SyncOutcome) -> AppResult<VaultSyncStatus> {
     let engine::SyncOutcome {
         action,
         base_revision,
@@ -862,7 +1190,8 @@ fn finish_sync(
     } = outcome;
 
     let mut sync = state.sync();
-    let entry = sync
+    let mut next = sync.clone();
+    let entry = next
         .vaults
         .get_mut(vault_id)
         .ok_or_else(|| AppError::new("sync_not_linked", "База не привязана к облаку"))?;
@@ -882,7 +1211,8 @@ fn finish_sync(
         entry.remote_revision = Some(base_revision);
     }
     let status = status_from(vault_id, entry);
-    state.persist_sync(&sync)?;
+    state.persist_sync(&next)?;
+    *sync = next;
     Ok(status)
 }
 

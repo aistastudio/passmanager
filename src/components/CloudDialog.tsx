@@ -14,6 +14,7 @@ import type {
   VaultInfo,
   VaultSyncStatus,
 } from "../lib/types";
+import { ConflictReview, type ConflictChoice } from "./ConflictReview";
 import { Button } from "./ui/Button";
 import { Dialog } from "./ui/Dialog";
 import { Field, Input } from "./ui/Input";
@@ -106,6 +107,7 @@ export function CloudDialog({ open, onClose, vaults, config, onChanged, onBusyCh
   const remoteRequest = useRef(0);
   const [confirmation, setConfirmation] = useState<{ text: string; execute: () => void; label?: string } | null>(null);
   const [attachChoice, setAttachChoice] = useState<Record<string, string>>({});
+  const [reviewId, setReviewId] = useState<string | null>(null);
   const [historyFor, setHistoryFor] = useState<string | null>(null);
   const [history, setHistory] = useState<RemoteRevision[]>([]);
   const [confirmUnlink, setConfirmUnlink] = useState<string | null>(null);
@@ -123,6 +125,7 @@ export function CloudDialog({ open, onClose, vaults, config, onChanged, onBusyCh
   const connected = Boolean(config?.serverUrl);
   const account = config?.account ?? null;
   const linked = config?.vaults ?? [];
+  const review = linked.find((status) => status.vaultId === reviewId && status.conflictCopy);
   const linkedIds = new Set(linked.map((status) => status.vaultId));
   const unlinked = vaults.filter((vault) => !linkedIds.has(vault.id));
 
@@ -170,6 +173,7 @@ export function CloudDialog({ open, onClose, vaults, config, onChanged, onBusyCh
   useEffect(() => {
     if (!open) return;
     setFormError(null);
+    setReviewId(null);
     setHistoryFor(null);
     setAttachChoice({});
     setConfirmation(null);
@@ -435,17 +439,24 @@ export function CloudDialog({ open, onClose, vaults, config, onChanged, onBusyCh
       return [status.vaultId];
     });
 
-  const resolve = (vaultId: string, useRemote: boolean) =>
-    setConfirmation({
-      text: useRemote
-        ? `Заменить файл ${vaultId} облачной версией? Локальная копия останется рядом.`
-        : `Сделать файл ${vaultId} основной версией для всех устройств? Это заменит текущую облачную версию.`,
-      execute: () =>
-        void run("resolve", async () => {
-          const result = await api.syncResolve(vaultId, useRemote);
-          toast.push({ variant: "info", title: describeSync(result) });
-          return [vaultId];
-        }),
+  const resolve = (vaultId: string, choice: ConflictChoice, token: string) =>
+    run("resolve", async () => {
+      try {
+        if (choice === "both") {
+          const linkedCopy = await api.syncKeepBoth(vaultId, token);
+          toast.push({
+            variant: "success",
+            title: "Обе базы сохранены",
+            description: "К облаку подключена отдельная копия.",
+          });
+          return [vaultId, linkedCopy.vaultId];
+        }
+        const result = await api.syncResolve(vaultId, choice === "remote", token);
+        toast.push({ variant: result.lastError ? "error" : "info", title: describeSync(result) });
+        return [vaultId];
+      } finally {
+        setReviewId(null);
+      }
     });
 
   const link = (vaultId: string) =>
@@ -513,7 +524,7 @@ export function CloudDialog({ open, onClose, vaults, config, onChanged, onBusyCh
           : "Укажите адрес сервера. Сервер хранит только зашифрованные файлы и не знает паролей."
       }
       footer={
-        account && !editingServer && !confirmation ? (
+        account && !editingServer && !confirmation && !review ? (
           <>
             <Button variant="ghost" onClick={onClose} disabled={busy !== null}>
               Закрыть
@@ -531,7 +542,24 @@ export function CloudDialog({ open, onClose, vaults, config, onChanged, onBusyCh
         ) : undefined
       }
     >
-      {confirmation ? (
+      {review && account && connected && !editingServer ? (
+        <ConflictReview
+          key={JSON.stringify([
+            config?.serverUrl,
+            account.userId,
+            review.vaultId,
+            review.remoteId,
+            review.revision,
+            review.conflictCopy,
+          ])}
+          status={review}
+          name={localName(review.vaultId)}
+          devices={devices}
+          busy={busy !== null}
+          onBack={() => setReviewId(null)}
+          onChoose={(choice, token) => void resolve(review.vaultId, choice, token)}
+        />
+      ) : confirmation ? (
         <div role="alert" className="space-y-3 break-words">
           <p>{confirmation.text}</p>
           <Button onClick={() => setConfirmation(null)}>Отмена</Button>
@@ -995,7 +1023,7 @@ export function CloudDialog({ open, onClose, vaults, config, onChanged, onBusyCh
                             size="sm"
                             variant="secondary"
                             onClick={() => void syncOne(status.vaultId)}
-                            disabled={busy !== null}
+                            disabled={busy !== null || !!status.conflictCopy}
                             aria-busy={busy === `sync:${status.vaultId}`}
                           >
                             <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1026,11 +1054,8 @@ export function CloudDialog({ open, onClose, vaults, config, onChanged, onBusyCh
                         {status.conflictCopy && (
                           <div className="mt-2 space-y-2 break-words text-xs">
                             <p>Синхронизация приостановлена. Копия облачной версии — {status.conflictCopy}</p>
-                            <Button size="sm" disabled={!!busy} onClick={() => resolve(status.vaultId, true)}>
-                              Выбрать облачную
-                            </Button>
-                            <Button size="sm" disabled={!!busy} onClick={() => resolve(status.vaultId, false)}>
-                              Выбрать локальную
+                            <Button size="sm" disabled={!!busy} onClick={() => setReviewId(status.vaultId)}>
+                              Сравнить версии
                             </Button>
                           </div>
                         )}

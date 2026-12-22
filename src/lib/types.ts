@@ -116,7 +116,27 @@ export interface TotpCode {
   period: number;
 }
 
+export interface SearchFilters {
+  vaultId?: string;
+  kind?: string;
+  tag?: string;
+  protocol?: string;
+  expiry?: "expired" | "soon" | "valid" | "none";
+}
+
+/** Только открытые реквизиты. id — номер доступа в текущей версии KDBX. */
+export interface AccessMatch {
+  id: string;
+  username: string;
+  protocol: string;
+  port: string;
+  address?: string;
+  role?: string;
+  environment?: string;
+}
+
 export interface SearchHit {
+  access?: AccessMatch | null;
   vaultId: string;
   vaultName: string;
   entry: EntrySummary;
@@ -140,6 +160,20 @@ export interface MergeReport {
   groupsChanged: number;
   otherChanges: number;
   warnings: string[];
+}
+
+/** Сводка конфликта на диске. Значения полей из обеих баз в неё не входят. */
+export interface ConflictPreview {
+  localValid: boolean;
+  remoteValid: boolean;
+  token: string;
+  copyPath: string;
+  localModified: string | null;
+  localSize: number;
+  remoteSize: number;
+  changes: { kind: "localOnly" | "remoteOnly" | "modified"; title: string; remoteTitle?: string | null }[];
+  total: number;
+  reason: string | null;
 }
 
 /** Состояние синхронизации одной базы. */

@@ -4,10 +4,9 @@ import { api } from "../lib/api";
 import type { TotpCode } from "../lib/types";
 
 /**
- * Код TOTP обновляется раз в секунду: секрет остаётся в бэкенде,
- * во фронтенд приходит только текущий код и время жизни.
+ * Раз в секунду запрашиваем текущий код и время жизни для выбранного доступа.
  */
-export function useTotp(vaultId: string | null, entryId: string | null, enabled: boolean) {
+export function useTotp(vaultId: string | null, entryId: string | null, enabled: boolean, accessId?: string) {
   const [code, setCode] = useState<TotpCode | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -19,7 +18,7 @@ export function useTotp(vaultId: string | null, entryId: string | null, enabled:
     let cancelled = false;
     const load = async () => {
       try {
-        const next = await api.totpCode(vaultId, entryId);
+        const next = await api.totpCode(vaultId, entryId, accessId);
         if (!cancelled) {
           setCode(next);
           setError(null);
@@ -38,7 +37,7 @@ export function useTotp(vaultId: string | null, entryId: string | null, enabled:
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [vaultId, entryId, enabled]);
+  }, [vaultId, entryId, enabled, accessId]);
 
   return { code, error };
 }

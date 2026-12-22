@@ -310,3 +310,127 @@ test("проверяет изменения при фокусе, восстан�
   });
   expect(check).toHaveBeenCalledTimes(4);
 });
+
+const conflicted = { ...connected, vaults: [{ ...status, revision: 2, conflictCopy: "cloud-copy.kdbx" }] };
+const preview = {
+  localValid: true,
+  remoteValid: true,
+  token: "preview-id",
+  copyPath: "cloud-copy.kdbx",
+  localModified: "2026-03-01T00:00:00Z",
+  localSize: 123,
+  remoteSize: 567,
+  changes: [{ kind: "modified" as const, title: "Gateway", remoteTitle: "Edge" }],
+  total: 1,
+  reason: null,
+};
+
+test.each([true, false])(
+  "замена при конфликте требует подтверждения и проверенной версии (облако %s)",
+  async (useRemote) => {
+    const compare = vi.spyOn(api, "syncConflictPreview").mockResolvedValue(preview);
+    const resolve = vi.spyOn(api, "syncResolve").mockResolvedValue(status);
+    vi.spyOn(api, "syncRevisions").mockResolvedValue([
+      {
+        revision: 2,
+        deviceId: "phone",
+        size: 567,
+        sha256: "hash",
+        restoredFrom: null,
+        createdAt: "2026-03-02T00:00:00Z",
+      },
+    ]);
+    vi.spyOn(api, "syncDevices").mockResolvedValue([
+      { id: "phone", name: "Телефон", platform: "ios", lastSeenAt: "", createdAt: "", current: false, revoked: false },
+    ]);
+    const changed = vi.fn(async () => {});
+    dialog(conflicted, changed);
+    click("Сравнить версии");
+    await flush();
+    expect(compare).toHaveBeenCalledWith("local", "remote", 2);
+    expect(screen.getByText("Gateway → Edge")).toBeTruthy();
+    expect(screen.getByText("Телефон")).toBeTruthy();
+    const action = useRemote ? "Выбрать облачную" : "Выбрать локальную";
+    click(action);
+    expect(document.activeElement?.textContent).toBe("Отмена");
+    click("Отмена");
+    click(action);
+    expect(resolve).not.toHaveBeenCalled();
+    click("Подтвердить замену");
+    await flush();
+    expect(resolve).toHaveBeenCalledWith("local", useRemote, "preview-id");
+    expect(changed).toHaveBeenCalledWith(["local"]);
+  },
+);
+
+test("конфликт без сети и без ключа можно сохранить в виде двух независимых файлов", async () => {
+  vi.spyOn(api, "syncConflictPreview").mockResolvedValue({
+    ...preview,
+    reason: "База заблокирована",
+    changes: [],
+    total: 0,
+  });
+  vi.spyOn(api, "syncRevisions").mockRejectedValue(new Error("offline"));
+  const keep = vi.spyOn(api, "syncKeepBoth").mockResolvedValue({ ...status, vaultId: preview.copyPath });
+  const resolve = vi.spyOn(api, "syncResolve");
+  const changed = vi.fn(async () => {});
+  dialog(conflicted, changed);
+  click("Сравнить версии");
+  await flush();
+  expect(screen.getByText("База заблокирована")).toBeTruthy();
+  expect(screen.queryByText("Различий в записях не найдено")).toBeNull();
+  click("Оставить обе");
+  expect(keep).not.toHaveBeenCalled();
+  click("Сохранить обе базы");
+  await flush();
+  expect(keep).toHaveBeenCalledWith("local", "preview-id");
+  expect(resolve).not.toHaveBeenCalled();
+  expect(changed).toHaveBeenCalledWith(["local", preview.copyPath]);
+});
+
+test("ошибка сравнения блокирует выбор, а устаревший результат требует нового сравнения", async () => {
+  const compare = vi
+    .spyOn(api, "syncConflictPreview")
+    .mockRejectedValueOnce(new Error("Ошибка чтения"))
+    .mockResolvedValueOnce(preview)
+    .mockResolvedValue({ ...preview, token: "fresh" });
+  const resolve = vi
+    .spyOn(api, "syncResolve")
+    .mockRejectedValueOnce(new Error("Файл изменился"))
+    .mockResolvedValue(status);
+  const changed = vi.fn(async () => {});
+  dialog(conflicted, changed);
+  click("Сравнить версии");
+  await flush();
+  expect(screen.queryByText("Выбрать облачную")).toBeNull();
+  click("Повторить сравнение");
+  await flush();
+  click("Выбрать локальную");
+  click("Подтвердить замену");
+  await flush();
+  expect(changed).toHaveBeenCalledWith(["*"]);
+  expect(screen.queryByText("Подтвердить замену")).toBeNull();
+  click("Сравнить версии");
+  await flush();
+  click("Выбрать локальную");
+  click("Подтвердить замену");
+  await flush();
+  expect(compare).toHaveBeenCalledTimes(3);
+  expect(resolve).toHaveBeenLastCalledWith("local", false, "fresh");
+});
+
+test.each([true, false])("повреждённую версию нельзя выбрать основной (локальная исправна %s)", async (localValid) => {
+  vi.spyOn(api, "syncConflictPreview").mockResolvedValue({
+    ...preview,
+    reason: "Ошибка формата KDBX",
+    localValid,
+    remoteValid: !localValid,
+  });
+  dialog(conflicted);
+  click("Сравнить версии");
+  await flush();
+  expect(screen.getByText("Ошибка формата KDBX")).toBeTruthy();
+  expect(Boolean(screen.queryByText("Выбрать локальную"))).toBe(localValid);
+  expect(Boolean(screen.queryByText("Выбрать облачную"))).toBe(!localValid);
+  expect(Boolean(screen.queryByText("Оставить обе"))).toBe(!localValid);
+});

@@ -14,7 +14,19 @@ import { Eye, EyeOff, Plus, RefreshCw, Trash2 } from "lucide-react";
 
 import { api } from "../lib/api";
 import { DeviceEditor } from "./DeviceEditor";
-import { accountError, deviceFields, isDeviceField, readDevice, type Device } from "../lib/device";
+import {
+  accountError,
+  accessTotpId,
+  addressesError,
+  deviceFields,
+  hostError,
+  isDeviceField,
+  isDeviceSecret,
+  isPrimaryCredentialField,
+  readDevice,
+  totpError,
+  type Device,
+} from "../lib/device";
 import { cn } from "../lib/cn";
 import { errorMessage } from "../lib/errors";
 import {
@@ -42,7 +54,7 @@ import { Field, Input, Textarea } from "./ui/Input";
 
 export type EditorState =
   | { mode: "create"; vaultId: string; groupId: string }
-  | { mode: "edit"; vaultId: string; entry: EntryDetail };
+  | { mode: "edit"; vaultId: string; entry: EntryDetail; accessId?: string };
 
 export interface EditorDraft {
   state: EditorState;
@@ -82,7 +94,27 @@ const DEFAULT_GENERATOR: PasswordOptions = {
   excludeAmbiguous: true,
 };
 
-const BASE32 = /^[A-Za-z2-7\s-]+$/;
+// Стандартные ключи KeePass и источники TOTP Rust-бэкенд обрабатывает отдельно от customFields.
+const RESERVED_CUSTOM_FIELDS = new Set([
+  "Title",
+  "UserName",
+  "Password",
+  "URL",
+  "Notes",
+  "otp",
+  "OTP",
+  "TOTP Seed",
+  "TOTP Settings",
+]);
+
+function isReservedCustomField(field: CustomFieldInput) {
+  const key = field.key.trim();
+  if (RESERVED_CUSTOM_FIELDS.has(key)) return true;
+  if (key !== "TOTP" && key !== "totp") return false;
+  // В старых базах эти имена могут принадлежать обычным текстовым полям.
+  const value = field.value.trim();
+  return value.toLowerCase().startsWith("otpauth://") || /^[A-Za-z2-7]{16,}$/.test(value.replace(/[\s-]/g, ""));
+}
 
 interface GroupOption {
   id: string;
@@ -101,13 +133,28 @@ function initialDraft(state: EditorState): EditorDraft {
   const entry = state.mode === "edit" ? state.entry : null;
   const entryKind = entry?.kind;
   const kind = isEntryKind(entryKind) ? entryKind : "login";
+  const device =
+    kind === "server" && entry
+      ? readDevice(entry.username, entry.password, entry.customFields)
+      : readDevice("", "", []);
   const typedValues: Record<string, string> = {};
   const customFields: CustomFieldInput[] = [];
   for (const field of entry?.customFields ?? []) {
-    if (kind === "server" && isDeviceField(field.key)) continue;
+    if (kind === "server" && isDeviceField(field.key)) {
+      const totpId = accessTotpId(field.key);
+      // При совпадающих именах TOTP в разном регистре нельзя потерять второе значение.
+      // Оно остаётся дополнительным защищённым полем, пока пользователь сам его не разрешит.
+      if (!totpId || device.accounts.find((row) => row.id === totpId)?.totp.trim() === field.value.trim()) continue;
+    }
     if (isTypedFieldKey(field.key)) typedValues[field.key] = field.value;
-    else customFields.push({ key: field.key, value: field.value, protected: field.protected });
+    else
+      customFields.push({
+        key: field.key,
+        value: field.value,
+        protected: field.protected || isDeviceSecret(field.key),
+      });
   }
+  const accessId = state.mode === "edit" ? state.accessId : undefined;
   return {
     state,
     title: entry?.title ?? "",
@@ -121,11 +168,27 @@ function initialDraft(state: EditorState): EditorDraft {
     typedValues,
     customFields,
     groupId: state.mode === "create" ? state.groupId : state.entry.groupId,
-    device:
-      kind === "server" && entry
-        ? readDevice(entry.username, entry.password, entry.customFields)
-        : readDevice("", "", []),
-    activeAccount: "1",
+    device,
+    activeAccount: device.accounts.find((account) => account.id === accessId)?.id ?? device.accounts[0].id,
+  };
+}
+
+// В сохранённом до обновления черновике этих полей может ещё не быть.
+function completeDevice(device: Device, original?: Device): Device {
+  return {
+    ...device,
+    addresses: device.addresses ?? [],
+    protectedType: device.protectedType ?? original?.protectedType,
+    accounts: device.accounts.map((account) => ({
+      ...account,
+      address: account.address ?? "",
+      role: account.role ?? "",
+      environment: account.environment ?? "",
+      totp: account.totp ?? "",
+      rotateAt: account.rotateAt ?? "",
+      protectedFields:
+        account.protectedFields ?? original?.accounts.find((row) => row.id === account.id)?.protectedFields,
+    })),
   };
 }
 
@@ -149,7 +212,10 @@ export function draftChanged(draft: EditorDraft | null): boolean {
       fields.kind === "server"
         ? {
             type: device.type,
-            accounts: device.accounts.map(({ id: _id, keyError: _keyError, ...account }) => account),
+            addresses: device.addresses ?? [],
+            accounts: completeDevice(device).accounts.map(
+              ({ id: _id, keyError: _keyError, protectedFields: _protectedFields, ...account }) => account,
+            ),
           }
         : undefined,
   });
@@ -196,7 +262,11 @@ export function EntryEditor({
   useEffect(() => {
     if (!state) return;
     setErrors({});
+    setShowSecrets(false);
     setRevealed(false);
+    setSwitchTo(null);
+    setConfirmTotp(false);
+    setConfirmSeed(false);
     setGeneratorOpen(false);
     setGenerator(DEFAULT_GENERATOR);
 
@@ -208,7 +278,7 @@ export function EntryEditor({
     setNotes(initial.notes);
     setTotp(initial.totp);
     setTagsText(initial.tagsText);
-    setDevice(initial.device);
+    setDevice(completeDevice(initial.device, restored ? initialDraft(state).device : undefined));
     setActiveAccount(initial.activeAccount);
     setTypedValues(initial.typedValues);
     setCustomFields(initial.customFields);
@@ -292,23 +362,52 @@ export function EntryEditor({
     }
     if (!title.trim()) nextErrors.title = "Укажите название записи";
     if (!options.some((option) => option.id === groupId)) nextErrors.form = "Выберите группу вне корзины";
+    const customKeys = customFields.map((field) => field.key.trim()).filter(Boolean);
+    if (new Set(customKeys).size !== customKeys.length)
+      nextErrors.form = "Названия дополнительных полей должны различаться";
+    if (customFields.some((field) => !field.key.trim() && field.value))
+      nextErrors.form = "Укажите название дополнительного поля или удалите поле явно";
+    if (customFields.some(isReservedCustomField))
+      nextErrors.form =
+        "Стандартные имена KeePass и имена источников TOTP зарезервированы. Выберите другое название дополнительного поля.";
 
     if (kind === "server") {
-      if (!url.trim() || /[\s@/?#\\]/.test(url.trim()))
-        nextErrors.host = "Укажите только IP-адрес или имя хоста без логина, пароля и пути";
-      const invalid = device.accounts.find((account) => accountError(account));
+      const invalidHost = hostError(url);
+      if (invalidHost) nextErrors.host = invalidHost;
+      const invalidAddresses = addressesError(url, device.addresses);
+      if (invalidAddresses) nextErrors.addresses = invalidAddresses;
+      const invalid = device.accounts.find((account) => accountError(account, device.addresses));
       if (invalid) {
         setActiveAccount(invalid.id);
-        nextErrors.access = accountError(invalid)!;
+        nextErrors.access = accountError(invalid, device.addresses)!;
       }
-      if (customFields.some((f) => isDeviceField(f.key.trim())))
+      if (customFields.some((f) => accessTotpId(f.key.trim())))
         nextErrors.form =
-          "Имена Passmanager.Access и Passmanager.DeviceType зарезервированы для доступов. Переименуйте дополнительное поле.";
+          "Обнаружено дополнительное поле TOTP доступа. Уточните секрет пользователя и переименуйте или удалите дублирующее поле.";
+      else if (customFields.some((f) => isDeviceField(f.key.trim())))
+        nextErrors.form =
+          "Имена Passmanager.Access, Passmanager.Address и Passmanager.DeviceType зарезервированы для устройства. Переименуйте дополнительное поле.";
+      if (state.mode === "edit" && state.entry.kind === "server") {
+        const previous = readDevice(state.entry.username, state.entry.password, state.entry.customFields);
+        const orphaned = customFields.some((field) => {
+          const key = field.key.trim();
+          const id = /^Passmanager\.Access\.([1-9]\d*)\./i.exec(key)?.[1];
+          if (!id || isDeviceField(key) || isPrimaryCredentialField(key)) return false;
+          if (!state.entry.customFields.some((original) => original.key === key)) return false;
+          const currentOwner = device.accounts.find((_, index) => String(index + 1) === id);
+          const originalOwner = previous.accounts.find((account) => account.id === id);
+          return originalOwner ? currentOwner?.id !== id : Boolean(currentOwner);
+        });
+        if (orphaned)
+          nextErrors.form =
+            "Дополнительное поле привязано к номеру доступа, который изменится. Переименуйте поле, чтобы сохранить его значение, или удалите его явно.";
+      }
+      if (device.accounts[0].id !== "1" && device.accounts[0].protectedFields?.includes("Username"))
+        nextErrors.form = "Защищённый логин нельзя сохранять как основной логин устройства";
     }
     const trimmedTotp = totp.trim();
-    if (trimmedTotp && !trimmedTotp.toLowerCase().startsWith("otpauth://") && !BASE32.test(trimmedTotp)) {
-      nextErrors.totp = "Введите otpauth://-ссылку или секрет в формате Base32 (A–Z, 2–7)";
-    }
+    const invalidTotp = totpError(trimmedTotp);
+    if (invalidTotp) nextErrors.totp = invalidTotp;
 
     // Проверяем поля выбранного типа; поля остальных типов сохраняем как есть.
     const currentKeys = new Set(typedFieldsForKind.map((field) => field.key));
@@ -328,11 +427,14 @@ export function EntryEditor({
       }
       typedFields.push({ key: field.key, value, protected: Boolean(original?.protected || field.protected) });
     }
+    if (typedFields.some((field) => customKeys.includes(field.key)))
+      nextErrors.form =
+        "Название дополнительного поля совпадает с полем типизированной записи. Выберите другое название.";
 
     if (Object.keys(nextErrors).length > 0) {
       setErrors(nextErrors);
       if (nextErrors.title) titleRef.current?.focus();
-      else if (nextErrors.host || nextErrors.access || nextErrors.form) {
+      else if (nextErrors.host || nextErrors.addresses || nextErrors.access || nextErrors.form) {
         const panel = event.currentTarget;
         requestAnimationFrame(() => panel.querySelector('[role="alert"]')?.scrollIntoView?.({ block: "nearest" }));
       }
@@ -356,7 +458,14 @@ export function EntryEditor({
             .split(",")
             .map((tag) => tag.trim())
             .filter(Boolean),
-          customFields: [...customFields, ...typedFields, ...(kind === "server" ? deviceFields(device) : [])],
+          customFields: [
+            ...customFields.map((field) => ({
+              ...field,
+              protected: field.protected || isDeviceSecret(field.key.trim()),
+            })),
+            ...typedFields,
+            ...(kind === "server" ? deviceFields(device) : []),
+          ],
         },
         groupId,
       );
@@ -493,9 +602,18 @@ export function EntryEditor({
                     if (
                       kind === "server" &&
                       (device.accounts.length > 1 ||
+                        device.addresses.length > 0 ||
                         device.accounts[0].privateKey ||
+                        device.accounts[0].passphrase ||
+                        device.accounts[0].address ||
+                        device.accounts[0].role ||
+                        device.accounts[0].environment ||
+                        device.accounts[0].totp ||
+                        device.accounts[0].rotateAt ||
                         device.accounts[0].protocol !== "SSH" ||
                         device.accounts[0].port !== "22" ||
+                        device.protectedType ||
+                        device.accounts[0].protectedFields?.length ||
                         device.type !== "Сервер")
                     ) {
                       setSwitchTo(definition.id);
@@ -515,8 +633,8 @@ export function EntryEditor({
         {switchTo && (
           <div role="alert" className="space-y-2 rounded-md border border-warning bg-warning/10 p-3 text-xs">
             <p>
-              При смене типа останутся только логин и пароль первого пользователя. Остальные доступы, ключи и настройки
-              подключения будут удалены.
+              При смене типа сохранятся логин и пароль первого пользователя. Остальные доступы, дополнительные адреса,
+              ключи, настройки подключения, TOTP пользователей и сроки ротации будут удалены.
             </p>
             <div className="flex gap-2">
               <Button size="sm" onClick={() => setSwitchTo(null)}>
@@ -531,6 +649,7 @@ export function EntryEditor({
         {kind === "server" && (
           <fieldset className="min-w-0" disabled={busy || reading || Boolean(switchTo)}>
             <DeviceEditor
+              key={`${state.vaultId}:${state.mode === "edit" ? state.entry.id : state.groupId}`}
               device={device}
               setDevice={setDevice}
               host={url}
@@ -539,6 +658,7 @@ export function EntryEditor({
               setActive={setActiveAccount}
               validate={Boolean(errors.access)}
               hostError={errors.host}
+              addressesError={errors.addresses}
               onReading={setReading}
             />
           </fieldset>
@@ -708,7 +828,7 @@ export function EntryEditor({
           </div>
         ) : null}
 
-        {kind === "server" && totp && (
+        {kind === "server" && (
           <Field label="TOTP устройства" htmlFor="device-totp" error={errors.totp}>
             <Input
               id="device-totp"
@@ -779,7 +899,7 @@ export function EntryEditor({
                   <Input
                     value={field.value}
                     onChange={(event) => updateField(index, { value: event.target.value })}
-                    type={field.protected ? "password" : "text"}
+                    type={field.protected || isDeviceSecret(field.key.trim()) ? "password" : "text"}
                     aria-label={`Значение поля ${index + 1}`}
                     placeholder="Значение"
                     spellCheck={false}
@@ -787,7 +907,8 @@ export function EntryEditor({
                   <label className="flex items-center justify-center px-1">
                     <input
                       type="checkbox"
-                      checked={field.protected}
+                      checked={field.protected || isDeviceSecret(field.key.trim())}
+                      disabled={isDeviceSecret(field.key.trim())}
                       onChange={(event) => updateField(index, { protected: event.target.checked })}
                       aria-label={`Скрытое поле ${index + 1}`}
                       className="h-4 w-4 rounded-sm accent-primary"

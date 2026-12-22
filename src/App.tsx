@@ -29,6 +29,7 @@ import type {
   EntryDetail as EntryDetailDto,
   EntryInput,
   GroupDto,
+  SearchFilters,
   SearchHit,
   SyncConfigInfo,
   VaultInfo,
@@ -176,13 +177,20 @@ function AppShell({
 
   const [view, setView] = useState<View>({ kind: "welcome" });
   const [groupId, setGroupId] = useState<string | null>(null);
-  const [selection, setSelection] = useState<{ vaultId: string; entryId: string } | null>(null);
+  const [selection, setSelection] = useState<{ vaultId: string; entryId: string; accessId?: string } | null>(null);
   const [detail, setDetail] = useState<EntryDetailDto | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
+  const [detailVersion, setDetailVersion] = useState(0);
   const selectedRef = useRef(selection);
   selectedRef.current = selection;
   const [updatingEntry, setUpdatingEntry] = useState(false);
   const [query, setQuery] = useState("");
+  const [filters, setFilters] = useState<SearchFilters>({});
+  const isSearching = !!query.trim() || Object.values(filters).some(Boolean);
+  const resetSearch = useCallback(() => {
+    setQuery("");
+    setFilters({});
+  }, []);
   const [hits, setHits] = useState<SearchHit[]>([]);
   const [searching, setSearching] = useState(false);
   const [editor, setEditor] = useState<EditorState | null>(null);
@@ -366,21 +374,47 @@ function AppShell({
     clearSelection();
     setView({ kind: "vault", id });
     setGroupId(null);
-    setQuery("");
+    resetSearch();
   }, []);
 
   const selectAll = useCallback(() => {
     clearSelection();
     setView({ kind: "all" });
     setGroupId(null);
-    setQuery("");
+    resetSearch();
   }, []);
 
   // --- Поиск по всем открытым базам -------------------------------------------
 
+  const searchTags = useMemo(() => {
+    const tags = new Map<string, string>();
+    for (const snapshot of Object.values(snapshots)) {
+      const bin = recycleBinIds(snapshot.root);
+      for (const entry of snapshot.entries) {
+        if (bin.has(entry.groupId)) continue;
+        for (const tag of entry.tags) {
+          if (tag.trim()) tags.set(tag.trim().toLowerCase(), tag.trim());
+        }
+      }
+    }
+    return [...tags.values()].sort((a, b) => a.localeCompare(b, "ru"));
+  }, [snapshots]);
+  useEffect(() => {
+    if (
+      (filters.vaultId && !snapshots[filters.vaultId]) ||
+      (filters.tag && !searchTags.includes(filters.tag)) ||
+      !anyUnlocked
+    ) {
+      if (isSearching) {
+        clearSelection();
+        resetSearch();
+      }
+    }
+  }, [snapshots, filters.vaultId, filters.tag, searchTags, isSearching, anyUnlocked, clearSelection, resetSearch]);
+
   useEffect(() => {
     const trimmed = query.trim();
-    if (!trimmed) {
+    if (!isSearching || !anyUnlocked) {
       setHits([]);
       setSearching(false);
       return;
@@ -392,7 +426,7 @@ function AppShell({
     const timer = window.setTimeout(() => {
       void (async () => {
         try {
-          const found = await api.searchEntries(trimmed);
+          const found = await api.searchEntries(trimmed, filters);
           if (!stale) setHits(found);
         } catch (cause) {
           if (!stale) notifyError("Поиск не удался", cause);
@@ -406,18 +440,25 @@ function AppShell({
       stale = true;
       window.clearTimeout(timer);
     };
-  }, [query, notifyError, snapshots]);
+  }, [query, filters, isSearching, anyUnlocked, notifyError, snapshots]);
 
   // --- Список записей ----------------------------------------------------------
 
   const items = useMemo<ListItem[]>(() => {
-    if (query.trim()) {
-      return hits
-        .filter((hit) => {
-          const snapshot = snapshots[hit.vaultId];
-          return snapshot?.entries.some((entry) => entry.id === hit.entry.id);
-        })
-        .map((hit) => ({ vaultId: hit.vaultId, vaultName: hit.vaultName, entry: hit.entry }));
+    if (isSearching) {
+      const visible = new Map<string, Set<string>>();
+      return hits.filter((hit) => {
+        const snapshot = snapshots[hit.vaultId];
+        if (!snapshot) return false;
+        if (!visible.has(hit.vaultId)) {
+          const bin = recycleBinIds(snapshot.root);
+          visible.set(
+            hit.vaultId,
+            new Set(snapshot.entries.filter((entry) => !bin.has(entry.groupId)).map((entry) => entry.id)),
+          );
+        }
+        return visible.get(hit.vaultId)?.has(hit.entry.id);
+      });
     }
     if (view.kind === "vault") {
       const snapshot = snapshots[view.id];
@@ -445,10 +486,10 @@ function AppShell({
         .sort(byTitle);
     }
     return [];
-  }, [query, hits, view, snapshots, groupId]);
+  }, [isSearching, hits, view, snapshots, groupId]);
 
   const scopeTitle = useMemo(() => {
-    if (query.trim()) return hits.length >= 300 ? "Первые 300 совпадений" : "Результаты поиска";
+    if (isSearching) return hits.length >= 300 ? "Первые 300 совпадений" : "Результаты поиска";
     if (view.kind === "all") return "Все базы";
     if (view.kind === "vault") {
       if (!activeSnapshot) return "База";
@@ -456,11 +497,12 @@ function AppShell({
       return findGroup(activeSnapshot.root, groupId)?.name ?? activeSnapshot.vault.name;
     }
     return "";
-  }, [query, hits.length, view, activeSnapshot, groupId]);
+  }, [isSearching, hits.length, view, activeSnapshot, groupId]);
 
   const selectEntry = useCallback((item: ListItem) => {
+    setDetailVersion((v) => v + 1);
     setDetail(null);
-    setSelection({ vaultId: item.vaultId, entryId: item.entry.id });
+    setSelection({ vaultId: item.vaultId, entryId: item.entry.id, accessId: item.access?.id });
   }, []);
 
   useEffect(() => {
@@ -578,7 +620,7 @@ function AppShell({
         setGroupId(null);
         setSelection(null);
         setDetail(null);
-        setQuery("");
+        resetSearch();
         setNewVaultOpen(false);
         toast.push({ variant: "success", title: "База создана", description: snapshot.vault.format ?? undefined });
         return null;
@@ -599,7 +641,7 @@ function AppShell({
         unlockRequest.current = unlock(id, password);
         const serialized = await unlockRequest.current;
         clearSelection();
-        setQuery("");
+        resetSearch();
         if (serialized) {
           const draft: EditorDraft = JSON.parse(serialized);
           setRestored(draft);
@@ -623,7 +665,7 @@ function AppShell({
     async (id: string, discardChanges = false) => {
       try {
         await lock(id, discardChanges);
-        setQuery("");
+        resetSearch();
         clearSelection();
         toast.push({ variant: "info", title: "База заблокирована" });
       } catch (cause) {
@@ -663,7 +705,7 @@ function AppShell({
       try {
         await lockAll(discardChanges);
         setHits([]);
-        setQuery("");
+        resetSearch();
         setSelection(null);
         setDetail(null);
         toast.push({ variant: "info", title: "Все базы заблокированы" });
@@ -788,9 +830,7 @@ function AppShell({
         if (!path) return;
         const info = await api.saveVaultAs(id, path);
         await refresh();
-        setView({ kind: "vault", id: info.id });
-        setGroupId(null);
-        setSelection(null);
+        selectVault(info.id);
         toast.push({
           variant: "success",
           title: "Копия сохранена",
@@ -800,7 +840,7 @@ function AppShell({
         notifyError("Не удалось сохранить копию", cause);
       }
     },
-    [vaults, refresh, toast, notifyError],
+    [vaults, refresh, toast, notifyError, selectVault],
   );
 
   const requestRemoveVault = useCallback(
@@ -821,7 +861,7 @@ function AppShell({
           await removeVault(id);
           if (vaults.length === 1 || (view.kind === "vault" && view.id === id)) {
             clearSelection();
-            setQuery("");
+            resetSearch();
             setView(vaults.length === 1 ? { kind: "welcome" } : { kind: "all" });
             setGroupId(null);
           }
@@ -909,6 +949,7 @@ function AppShell({
   }
   const inTrash = activeSnapshot && groupId && recycleBinIds(activeSnapshot.root).has(groupId);
   const canCreate =
+    !isSearching &&
     !unlocking &&
     !updatingEntry &&
     !restoring &&
@@ -936,18 +977,28 @@ function AppShell({
     setEditor({ mode: "create", vaultId: view.id, groupId: target });
   }, [view, snapshots, groupId]);
 
-  const openEdit = useCallback(() => {
-    if (unlockRequest.current || updatingEntry || !selection || !detail || selection.entryId !== detail.id) return;
-    if (syncingRef.current.has(selection.vaultId) || backgroundRef.current === selection.vaultId || saveQueue.current)
-      return;
-    setEditor({ mode: "edit", vaultId: selection.vaultId, entry: detail });
-  }, [selection, detail, updatingEntry]);
+  const openEdit = useCallback(
+    (accessId?: string) => {
+      if (unlockRequest.current || updatingEntry || !selection || !detail || selection.entryId !== detail.id) return;
+      if (syncingRef.current.has(selection.vaultId) || backgroundRef.current === selection.vaultId || saveQueue.current)
+        return;
+      setEditor({ mode: "edit", vaultId: selection.vaultId, entry: detail, accessId });
+    },
+    [selection, detail, updatingEntry],
+  );
 
   const submitEditor = useCallback(
     (input: EntryInput, groupId: string): Promise<string | null> => {
       if (!editor) return Promise.resolve("Редактор закрыт");
       if (submissionRef.current) return submissionRef.current;
       const { vaultId } = editor;
+      // После удаления доступа номера полей KDBX меняются. Переводим id
+      // активной строки формы в её номер в записываемой версии базы.
+      const draft = draftRef.current;
+      const row =
+        editor.mode === "edit" && input.kind === "server" && draft
+          ? draft.device.accounts.findIndex((user) => user.id === draft.activeAccount)
+          : -1;
       const task = (async () => {
         let changed: EntryDetailDto;
         try {
@@ -969,7 +1020,8 @@ function AppShell({
         setRestored(null);
         selectVault(vaultId);
         setGroupId(changed.groupId === snapshots[vaultId]?.root.id ? null : changed.groupId);
-        setSelection({ vaultId, entryId: changed.id });
+        setSelection({ vaultId, entryId: changed.id, accessId: row < 0 ? undefined : String(row + 1) });
+        setDetailVersion((v) => v + 1);
         setDetail(changed);
         await reload(vaultId);
         await persistChange(vaultId, editor.mode === "create" ? "Запись создана" : "Запись обновлена");
@@ -1024,7 +1076,13 @@ function AppShell({
       setUpdatingEntry(true);
       try {
         const updated = await api.restoreEntry(selection.vaultId, selection.entryId, index);
-        if (selectedRef.current === selection) setDetail(updated);
+        if (selectedRef.current === selection) {
+          // Номера доступов относятся к одной версии. Старый выбор и код TOTP
+          // не должны попасть к другому пользователю после восстановления.
+          setDetailVersion((v) => v + 1);
+          setSelection({ vaultId: selection.vaultId, entryId: selection.entryId });
+          setDetail(updated);
+        }
         await reload(selection.vaultId);
         await persistChange(selection.vaultId, "Версия восстановлена");
       } catch (cause) {
@@ -1251,7 +1309,7 @@ function AppShell({
       } else if (key === "l") {
         event.preventDefault();
         if (event.shiftKey) requestLockAll();
-        else if (activeVault && !activeVault.locked) requestLock(activeVault.id);
+        else if (saveTarget && !saveTarget.locked) requestLock(saveTarget.id);
       } else if (key === "o") {
         event.preventDefault();
         void addVaults();
@@ -1298,8 +1356,8 @@ function AppShell({
 
   // --- Отрисовка ---------------------------------------------------------------
 
-  const showList = view.kind === "all" || (view.kind === "vault" && activeVault !== undefined && !activeVault.locked);
-  const isSearching = query.trim().length > 0;
+  const showList =
+    isSearching || view.kind === "all" || (view.kind === "vault" && activeVault !== undefined && !activeVault.locked);
 
   const emptyTitle = isSearching ? "Ничего не найдено" : "Записей пока нет";
   const emptyDescription = isSearching
@@ -1315,6 +1373,13 @@ function AppShell({
       style={{ "--titlebar-inset": isMac ? "78px" : "0px" } as CSSProperties}
     >
       <Toolbar
+        filters={filters}
+        vaults={vaults}
+        tags={searchTags}
+        onFiltersChange={(next) => {
+          clearSelection();
+          setFilters(next);
+        }}
         query={query}
         onQueryChange={(value) => {
           clearSelection();
@@ -1344,7 +1409,7 @@ function AppShell({
           onSelectVault={selectVault}
           onSelectGroup={(id) => {
             clearSelection();
-            setQuery("");
+            resetSearch();
             setGroupId(id);
           }}
           onRemoveVault={(id) => {
@@ -1395,7 +1460,7 @@ function AppShell({
             </div>
           )}
           {vaults
-            .filter((v) => v.dirty && v.id !== activeVault?.id)
+            .filter((v) => v.dirty && (isSearching || v.id !== activeVault?.id))
             .map((v) => (
               <div
                 key={v.id}
@@ -1413,7 +1478,7 @@ function AppShell({
                 </Button>
               </div>
             ))}
-          {activeVault && !activeVault.locked ? (
+          {!isSearching && activeVault && !activeVault.locked ? (
             <div className="flex h-11 shrink-0 items-center gap-2 border-b border-border bg-background px-3">
               <LockOpen className="h-4 w-4 shrink-0 text-primary" aria-hidden="true" />
               <span className="min-w-0 truncate text-sm font-medium">{activeVault.name}</span>
@@ -1483,7 +1548,7 @@ function AppShell({
                 onAddVaults={() => void addVaults()}
                 onCreateVault={() => setNewVaultOpen(true)}
               />
-            ) : activeVault && activeVault.locked ? (
+            ) : activeVault && activeVault.locked && !(isSearching && anyUnlocked) ? (
               <UnlockPanel
                 key={activeVault.id}
                 vault={activeVault}
@@ -1495,6 +1560,7 @@ function AppShell({
             ) : showList ? (
               <>
                 <EntryList
+                  isSearch={isSearching}
                   title={scopeTitle}
                   items={items}
                   selected={selection}
@@ -1512,6 +1578,8 @@ function AppShell({
                   </div>
                 ) : (
                   <EntryDetail
+                    key={JSON.stringify([selection?.vaultId, selection?.entryId, selection?.accessId, detailVersion])}
+                    accessId={selection?.accessId}
                     detail={detail}
                     loading={detailLoading}
                     vaultId={selection?.vaultId ?? null}

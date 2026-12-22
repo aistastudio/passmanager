@@ -395,32 +395,45 @@ fn server_accounts_survive_save_and_only_non_secrets_are_searchable() {
     .unwrap();
     let id = &snapshot["vault"]["id"];
     let key = "test-key-line-one\ntest-key-line-two\n";
+    let otp_one = "JBSWY3DPEHPK3PXP";
+    let otp_two = "otpauth://totp/backup?secret=MFRGGZDFMZTWQ2LK&digits=8&period=45";
     // Даже при отсутствии флага в запросе секреты должен защитить сам бэкенд.
     let input = json!({
         "kind":"server","title":"Edge","url":"192.0.2.7","username":"primary","password":"one-secret",
+        "tags":["network"],"totp":"ONSWG4TFOQ",
         "customFields":[
             {"key":"Passmanager.DeviceType","value":"Маршрутизатор"},
             {"key":"Passmanager.Access.1.Protocol","value":"HTTPS"},
             {"key":"Passmanager.Access.1.Port","value":"443"},
+            {"key":"Passmanager.Access.1.Totp","value":otp_one},
             {"key":"Passmanager.Access.2.Username","value":"backup-user"},
             {"key":"Passmanager.Access.2.Password","value":"second-secret"},
             {"key":"Passmanager.Access.2.Protocol","value":"SSH"},
             {"key":"Passmanager.Access.2.Port","value":"2222"},
             {"key":"Passmanager.Access.2.PrivateKey","value":key},
-            {"key":"Passmanager.Access.2.Passphrase","value":"phrase-secret"}
+            {"key":"Passmanager.Access.2.Passphrase","value":"phrase-secret"},
+            {"key":"Passmanager.Address.1","value":"vlan.example"},
+            {"key":"Passmanager.Access.2.Address","value":"vlan.example"},
+            {"key":"Passmanager.Access.2.Role","value":"maintenance"},
+            {"key":"Passmanager.Access.2.Environment","value":"staging"},
+            {"key":"Passmanager.Access.2.RotateAt","value":"2027-01-19"},
+            {"key":"Passmanager.Access.2.Totp","value":otp_two},
+            {"key":"Passmanager.Access.4.Username","value":"third-user"},
+            {"key":"Passmanager.Access.4.TOTP","value":otp_one}
         ]
     });
     let record = call(
         &ui,
         "create_entry",
-        json!({"vaultId":id,"groupId":snapshot["root"]["id"],"input":input}),
+        json!({"vaultId":id,"groupId":snapshot["root"]["id"],"input":input.clone()}),
     )
     .unwrap();
     call(&ui, "save_vault", json!({"id":id,"allowUpgrade":false})).unwrap();
     call(&ui, "lock_vault", json!({"id":id})).unwrap();
     let after = call(&ui, "unlock_vault", json!({"id":id,"password":"test password"})).unwrap();
     assert_eq!(after["entries"][0]["kind"], "server");
-    assert_eq!(after["entries"][0]["accessCount"], 2);
+    assert_eq!(after["entries"][0]["accessCount"], 3);
+    assert_eq!(after["entries"][0]["hasTotp"], true);
     let detail = call(&ui, "entry_detail", json!({"vaultId":id,"entryId":record["id"]})).unwrap();
     assert_eq!(detail["customFields"], record["customFields"]);
     assert_eq!(detail["password"], "one-secret");
@@ -435,13 +448,106 @@ fn server_accounts_survive_save_and_only_non_secrets_are_searchable() {
         assert!(field.is_protected());
         assert_eq!(field.get(), value);
     }
-    for query in ["192.0.2.7", "backup-user", "primary", "2222", "Маршрутизатор"] {
+    for (number, name, value) in [("1", "Totp", otp_one), ("2", "Totp", otp_two), ("4", "TOTP", otp_one)] {
+        let field = &entry.fields[&format!("Passmanager.Access.{number}.{name}")];
+        assert!(field.is_protected());
+        assert_eq!(field.get(), value);
+    }
+    for query in [
+        "192.0.2.7",
+        "backup-user",
+        "primary",
+        "2222",
+        "Маршрутизатор",
+        "vlan.example",
+        "maintenance",
+        "staging",
+    ] {
         let hits = call(&ui, "search_entries", json!({"query":query})).unwrap();
         assert_eq!(hits.as_array().unwrap().len(), 1);
         assert!(!hits.to_string().contains("secret"));
     }
-    for query in ["one-secret", "test-key-line", "phrase-secret", "second-secret"] {
+    for query in [
+        "one-secret",
+        "test-key-line",
+        "phrase-secret",
+        "second-secret",
+        otp_one,
+        "MFRGGZDFMZTWQ2LK",
+        "2027-01-19",
+    ] {
         assert!(!after.to_string().contains(query));
         assert_eq!(call(&ui, "search_entries", json!({"query":query})).unwrap(), json!([]));
     }
+    let hits = call(&ui, "search_entries", json!({"query":"backup"})).unwrap();
+    assert_eq!(
+        hits[0]["access"],
+        json!({
+            "id":"2","username":"backup-user","protocol":"SSH","port":"2222",
+            "address":"vlan.example","role":"maintenance","environment":"staging"
+        })
+    );
+    let hits = call(&ui, "search_entries", json!({"query":"Edge"})).unwrap();
+    assert!(hits[0]["access"].is_null());
+    let filters = json!({"vaultId":id,"kind":"server","tag":"network","protocol":"SSH","expiry":"none"});
+    let hits = call(&ui, "search_entries", json!({"query":"","filters":filters})).unwrap();
+    assert_eq!(hits.as_array().unwrap().len(), 2);
+    assert_eq!(hits[0]["access"]["id"], "2");
+    assert_eq!(hits[1]["access"]["id"], "4");
+    assert_eq!(hits[1]["access"]["port"], "22");
+    assert_eq!(
+        call(&ui, "search_entries", json!({"query":"primary","filters":filters})).unwrap(),
+        json!([])
+    );
+
+    let otp = |access_id: &str| {
+        call(
+            &ui,
+            "totp_code",
+            json!({
+                "vaultId":id,"entryId":record["id"],"accessId":access_id
+            }),
+        )
+        .unwrap()
+    };
+    assert_eq!(otp("1")["period"], 30);
+    assert_eq!(otp("1")["code"].as_str().unwrap().len(), 6);
+    assert_eq!(otp("2")["period"], 45);
+    assert_eq!(otp("2")["code"].as_str().unwrap().len(), 8);
+    assert_eq!(otp("4")["period"], 30);
+    let standard = call(&ui, "totp_code", json!({"vaultId":id,"entryId":record["id"]})).unwrap();
+    assert_eq!(standard["period"], 30);
+
+    for key in ["otp", "Password", "TOTP", "OTP", " Passmanager.Access.2.Totp "] {
+        let mut duplicate = input.clone();
+        duplicate["customFields"].as_array_mut().unwrap().push(json!({
+            "key":key, "value":otp_one, "protected":true
+        }));
+        let error = call(
+            &ui,
+            "update_entry",
+            json!({"vaultId":id,"entryId":record["id"],"input":duplicate}),
+        )
+        .unwrap_err();
+        assert_eq!(error["code"], "invalid_input");
+        assert!(!error.to_string().contains(otp_one));
+    }
+    let mut invalid = input;
+    invalid["customFields"].as_array_mut().unwrap().push(json!({
+        "key":"Passmanager.Access.5.Totp",
+        "value":"otpauth://totp/backup?secret=MFRGGZDFMZTWQ2LK&algorithm=private-error-secret"
+    }));
+    let error = call(
+        &ui,
+        "update_entry",
+        json!({"vaultId":id,"entryId":record["id"],"input":invalid}),
+    )
+    .unwrap_err();
+    assert_eq!(error["code"], "invalid_input");
+    assert!(!error.to_string().contains("private-error-secret"));
+    assert_eq!(call(&ui, "vault_snapshot", json!({"id":id})).unwrap(), after);
+    assert_eq!(
+        call(&ui, "entry_detail", json!({"vaultId":id,"entryId":record["id"]})).unwrap(),
+        detail
+    );
 }

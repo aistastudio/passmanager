@@ -15,23 +15,22 @@ import {
 
 import { cn } from "../lib/cn";
 import { groupPathLabel, pluralize } from "../lib/format";
-import type { EntrySummary } from "../lib/types";
+import type { SearchHit } from "../lib/types";
 import { Button } from "./ui/Button";
 import { Skeleton } from "./ui/Skeleton";
 
-export interface ListItem {
-  vaultId: string;
-  vaultName: string;
-  entry: EntrySummary;
-}
+export type ListItem = SearchHit;
+
+type Selection = { vaultId: string; entryId: string; accessId?: string };
 
 interface EntryListProps {
   title: string;
   items: ListItem[];
-  selected: { vaultId: string; entryId: string } | null;
+  selected: Selection | null;
   onSelect: (item: ListItem) => void;
   loading: boolean;
   showVault: boolean;
+  isSearch?: boolean;
   canCreate: boolean;
   onCreate: () => void;
   emptyTitle: string;
@@ -57,6 +56,14 @@ const kindLabel: Record<string, string> = {
   note: "Заметка",
 };
 
+function isSelectedItem(item: ListItem, selected: Selection | null) {
+  return (
+    selected?.vaultId === item.vaultId &&
+    selected.entryId === item.entry.id &&
+    (!item.access || selected.accessId === item.access.id)
+  );
+}
+
 export function EntryList({
   title,
   items,
@@ -64,6 +71,7 @@ export function EntryList({
   onSelect,
   loading,
   showVault,
+  isSearch,
   canCreate,
   onCreate,
   emptyTitle,
@@ -74,9 +82,7 @@ export function EntryList({
   const onKeyDown = (event: KeyboardEvent<HTMLUListElement>) => {
     if (items.length === 0) return;
 
-    const current = selected
-      ? items.findIndex((item) => item.vaultId === selected.vaultId && item.entry.id === selected.entryId)
-      : -1;
+    const current = selected ? items.findIndex((item) => isSelectedItem(item, selected)) : -1;
 
     let next = current;
     if (event.key === "ArrowDown") next = Math.min(items.length - 1, current + 1);
@@ -96,7 +102,11 @@ export function EntryList({
         <div className="min-w-0">
           <h1 className="truncate text-sm font-semibold">{title}</h1>
           <p className="text-[11px] text-muted-foreground">
-            {loading ? "\u00A0" : `${items.length} ${pluralize(items.length, ["запись", "записи", "записей"])}`}
+            {loading
+              ? "\u00A0"
+              : isSearch && items.length >= 300
+                ? "300 результатов · лимит поиска"
+                : `${items.length} ${pluralize(items.length, ["запись", "записи", "записей"])}`}
           </p>
         </div>
         {canCreate ? (
@@ -137,11 +147,11 @@ export function EntryList({
       ) : (
         <ul ref={listRef} onKeyDown={onKeyDown} className="flex-1 overflow-y-auto p-1.5">
           {items.map((item) => {
-            const { entry } = item;
-            const isSelected = selected?.vaultId === item.vaultId && selected.entryId === entry.id;
+            const { entry, access } = item;
+            const isSelected = isSelectedItem(item, selected);
             const KindIcon = kindIcon[entry.kind ?? "login"] ?? KeyRound;
             return (
-              <li key={`${item.vaultId}:${entry.id}`}>
+              <li key={`${item.vaultId}:${entry.id}:${access?.id ?? ""}`}>
                 <button
                   type="button"
                   onClick={() => onSelect(item)}
@@ -181,24 +191,54 @@ export function EntryList({
                       />
                     ) : null}
                   </div>
-                  <div className="mt-0.5 flex items-center gap-1.5 text-xs text-muted-foreground">
-                    {entry.kind === "server" ? (
-                      <span className="max-w-3/5 truncate font-mono" title={entry.url}>
-                        {entry.url || entry.username}
+                  {access ? (
+                    <>
+                      <div className="mt-0.5 flex items-center gap-1.5 text-xs">
+                        <span
+                          className="min-w-0 flex-1 truncate font-medium"
+                          title={[access.username, access.role, access.environment].filter(Boolean).join(" · ")}
+                        >
+                          {access.username || "без логина"}
+                        </span>
+                        <span
+                          className="max-w-1/2 shrink-0 truncate rounded-sm bg-background/80 px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground"
+                          title={`${access.protocol} ${access.port}`}
+                        >
+                          {access.protocol}
+                          {access.port && ` · ${access.port}`}
+                        </span>
+                      </div>
+                      <div className="mt-0.5 flex items-center gap-1.5 text-xs text-muted-foreground">
+                        <span className="max-w-3/5 truncate font-mono" title={access.address ?? entry.url}>
+                          {(access.address ?? entry.url) || "адрес скрыт"}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span className="flex-1 truncate" title={item.vaultName}>
+                          {item.vaultName}
+                        </span>
+                      </div>
+                    </>
+                  ) : (
+                    <div className="mt-0.5 flex items-center gap-1.5 text-xs text-muted-foreground">
+                      {entry.kind === "server" ? (
+                        <span className="max-w-3/5 truncate font-mono" title={entry.url}>
+                          {entry.url || "без адреса"}
+                        </span>
+                      ) : (
+                        <span className="max-w-1/2 truncate">{entry.username || "без логина"}</span>
+                      )}
+                      {entry.kind === "server" && (
+                        <span className="shrink-0">
+                          {entry.accessCount ?? 1}{" "}
+                          {pluralize(entry.accessCount ?? 1, ["доступ", "доступа", "доступов"])}
+                        </span>
+                      )}
+                      <span aria-hidden="true">·</span>
+                      <span className="flex-1 truncate">
+                        {showVault ? item.vaultName : groupPathLabel(entry.groupPath, item.vaultName)}
                       </span>
-                    ) : (
-                      <span className="max-w-1/2 truncate">{entry.username || "без логина"}</span>
-                    )}
-                    {entry.kind === "server" && (
-                      <span className="shrink-0">
-                        {entry.accessCount ?? 1} {pluralize(entry.accessCount ?? 1, ["доступ", "доступа", "доступов"])}
-                      </span>
-                    )}
-                    <span aria-hidden="true">·</span>
-                    <span className="flex-1 truncate">
-                      {showVault ? item.vaultName : groupPathLabel(entry.groupPath, item.vaultName)}
-                    </span>
-                  </div>
+                    </div>
+                  )}
                 </button>
               </li>
             );

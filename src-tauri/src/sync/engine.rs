@@ -266,35 +266,239 @@ pub async fn resolve_choice(
     key: Option<DatabaseKey>,
     use_remote: bool,
 ) -> AppResult<SyncOutcome> {
+    let local = fs::read(path)?;
+    let hash = sha256_hex(&local);
+    resolve_choice_checked(client, path, link, key, use_remote, local, || {
+        crate::fsutil::check_file(path, &hash)
+    })
+    .await
+}
+
+/// `local` — именно те байты, которые видел пользователь. Проверка повторяется
+/// после сетевых запросов, перед публикацией либо подготовкой замены файла.
+pub(crate) async fn resolve_choice_checked(
+    client: &SyncClient,
+    path: &Path,
+    link: &VaultSync,
+    key: Option<DatabaseKey>,
+    use_remote: bool,
+    local: Vec<u8>,
+    validate: impl Fn() -> AppResult<()>,
+) -> AppResult<SyncOutcome> {
     if link.conflict_copy.is_none() {
         return Err(AppError::invalid("Нет конфликта"));
     }
-    if use_remote {
-        let outcome = adopt(client, path, &link.vault_id, key).await?;
-        if outcome.base_revision == link.base_revision && outcome.synced_sha256 == link.synced_sha256 {
-            return Ok(outcome);
+    let local_sha = sha256_hex(&local);
+    let remote = client.get_vault(&link.vault_id).await?;
+    if remote.id != link.vault_id {
+        return Err(AppError::new("sync_integrity", "Сервер вернул другую базу"));
+    }
+    validate_revision(link, remote.revision, &remote.sha256)?;
+    validate()?;
+    if remote.revision == link.base_revision && !use_remote {
+        check_kdbx(&local)?;
+        if let Some(key) = &key
+            && open_db(&local, key).is_err()
+        {
+            return Err(AppError::new(
+                "sync_integrity",
+                "Не удалось открыть локальную версию текущим ключом",
+            ));
         }
-    } else {
-        let data = fs::read(path)?;
-        let hash = sha256_hex(&data);
+        validate()?;
         if let PushOutcome::Created(vault) = client
-            .upload(&link.vault_id, data, IfMatch::Revision(link.base_revision))
+            .upload(&link.vault_id, local, IfMatch::Revision(link.base_revision))
             .await?
         {
+            if vault.id != link.vault_id || vault.revision <= link.base_revision || vault.sha256 != local_sha {
+                return Err(AppError::new(
+                    "sync_integrity",
+                    "Сервер подтвердил другую ревизию или содержимое",
+                ));
+            }
             return Ok(SyncOutcome {
                 base_revision: vault.revision,
-                synced_sha256: hash,
+                synced_sha256: local_sha,
                 ..SyncOutcome::unchanged(SyncAction::Pushed, link)
             });
         }
     }
+
     let (revision, bytes) = client.download(&link.vault_id, None).await?;
+    let hash = sha256_hex(&bytes);
+    validate_revision(link, revision, &hash)?;
+    if revision < remote.revision || (revision == remote.revision && hash != remote.sha256) {
+        return Err(AppError::new(
+            "sync_integrity",
+            "Скачанная ревизия не совпала с метаданными сервера",
+        ));
+    }
+    validate()?;
+    if revision == link.base_revision {
+        if !use_remote {
+            return Err(AppError::new(
+                "sync_integrity",
+                "Сервер отклонил публикацию текущей ревизии",
+            ));
+        }
+        check_kdbx(&bytes)?;
+        let (reopened, reload_failed) = reopen_conflict(&bytes, key)?;
+        return Ok(SyncOutcome {
+            replacement: Some((local_sha, bytes)),
+            reopened,
+            reload_failed,
+            ..SyncOutcome::unchanged(SyncAction::Pulled, link)
+        });
+    }
     keep_both(
         path,
         &bytes,
         revision,
         "Облачная версия изменилась. Сравните новую копию и выберите версию ещё раз.",
     )
+}
+
+/// При наличии ключа отличаем явно повреждённое зашифрованное содержимое
+/// от версии с другим мастер-паролем. В KDBX3 ошибка дешифровки неоднозначна.
+pub(crate) fn reopen_conflict(data: &[u8], key: Option<DatabaseKey>) -> AppResult<(Option<OpenVault>, bool)> {
+    use keepass::{db::DatabaseOpenError, error::DatabaseKeyError};
+    let Some(key) = key else {
+        return Ok((None, false));
+    };
+    match Database::parse(data, key.clone()) {
+        Ok(db) => Ok((
+            Some(OpenVault {
+                db,
+                key,
+                source_hash: sha256_hex(data),
+            }),
+            false,
+        )),
+        Err(DatabaseOpenError::Key(DatabaseKeyError::IncorrectKey)) => Ok((None, true)),
+        Err(DatabaseOpenError::Cryptography(_))
+            if matches!(Database::get_version(&mut &data[..]), Ok(DatabaseVersion::KDB3(_))) =>
+        {
+            Ok((None, true))
+        }
+        Err(_) => Err(AppError::new(
+            "sync_integrity",
+            "Не удалось прочитать содержимое облачной базы",
+        )),
+    }
+}
+
+fn validate_revision(link: &VaultSync, revision: i64, hash: &str) -> AppResult<()> {
+    if revision < link.base_revision || (revision == link.base_revision && hash != link.synced_sha256) {
+        return Err(AppError::new(
+            "sync_integrity",
+            "Облачная ревизия не совпала с сохранённой версией",
+        ));
+    }
+    Ok(())
+}
+
+/// Проверка доступной без ключа структуры: заголовок, контрольная сумма KDBX4
+/// и полнота блоков. Подлинность зашифрованного содержимого проверяется при открытии.
+pub(crate) fn check_kdbx(data: &[u8]) -> AppResult<()> {
+    use keepass::{db::DatabaseOpenError, error::DatabaseKeyError};
+    let mut reader = data;
+    let version = Database::get_version(&mut reader).ok();
+    if matches!(version, Some(DatabaseVersion::KDB3(_) | DatabaseVersion::KDB4(_)))
+        && complete_kdbx_structure(reader, matches!(version, Some(DatabaseVersion::KDB4(_)))).is_some()
+        // Пустой ключ позволяет штатному парсеру проверить внешний заголовок
+        // (в KDBX4 также его SHA-256), не запуская KDF и не расшифровывая записи.
+        && matches!(Database::parse(data, DatabaseKey::new()), Err(DatabaseOpenError::Key(DatabaseKeyError::EmptyKey)))
+    {
+        return Ok(());
+    }
+    Err(AppError::new(
+        "sync_integrity",
+        "Копия не является полным поддерживаемым файлом KDBX",
+    ))
+}
+
+// keepass не предоставляет публичного API для проверки границ блоков без
+// ключа. Проверяем длины перед вызовом парсера заголовка, чтобы обрезанное
+// поле длиной меньше числа байт для u32/u64 не вызвало панику в нём.
+fn complete_kdbx_structure(mut rest: &[u8], kdbx4: bool) -> Option<()> {
+    use keepass::config::OuterCipherConfig;
+    let mut outer_cipher = None;
+    loop {
+        let (&kind, tail) = rest.split_first()?;
+        let (size, tail) = if kdbx4 {
+            length_u32(tail)?
+        } else {
+            (
+                u16::from_le_bytes(tail.get(..2)?.try_into().ok()?) as usize,
+                tail.get(2..)?,
+            )
+        };
+        let value = tail.get(..size)?;
+        rest = tail.get(size..)?;
+        match (kdbx4, kind) {
+            (_, 0) => break,
+            (false, 2) => outer_cipher = Some(OuterCipherConfig::try_from(value).ok()?),
+            (_, 3) | (false, 10) if size != 4 => return None,
+            (false, 6) if size != 8 => return None,
+            (true, 11 | 12) => check_variant_lengths(value)?,
+            _ => (),
+        }
+    }
+    if !kdbx4 {
+        // KDBX3: зашифрованы стартовые 32 байта и как минимум один заголовок блока.
+        let complete_block = match outer_cipher? {
+            OuterCipherConfig::AES256 | OuterCipherConfig::Twofish => rest.len() % 16 == 0,
+            OuterCipherConfig::ChaCha20 => true,
+            _ => false,
+        };
+        return (rest.len() > 72 && complete_block).then_some(());
+    }
+    rest = rest.get(64..)?; // SHA-256 и HMAC внешнего заголовка
+    let mut has_payload = false;
+    loop {
+        let (size, tail) = length_u32(rest.get(32..)?)?; // HMAC блока, затем его длина
+        rest = tail.get(size..)?;
+        if size == 0 {
+            return (has_payload && rest.is_empty()).then_some(());
+        }
+        has_payload = true;
+    }
+}
+
+fn length_u32(bytes: &[u8]) -> Option<(usize, &[u8])> {
+    let size = u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?) as usize;
+    Some((size, bytes.get(4..)?))
+}
+
+fn check_variant_lengths(mut bytes: &[u8]) -> Option<()> {
+    bytes = bytes.get(2..)?; // версия VariantDictionary
+    loop {
+        let (&kind, tail) = bytes.split_first()?;
+        if kind == 0 {
+            return tail.is_empty().then_some(());
+        }
+        let (key_size, tail) = length_u32(tail)?;
+        let (value_size, tail) = length_u32(tail.get(key_size..)?)?;
+        if matches!(kind, 0x04 | 0x0c) && value_size != 4 || matches!(kind, 0x05 | 0x0d) && value_size != 8 {
+            return None;
+        }
+        bytes = tail.get(value_size..)?;
+    }
+}
+
+/// Восстанавливаем конкретную сохранённую ревизию, создавая отдельный файл.
+/// Даже повреждённую копию не перезаписываем: в ней могли быть правки пользователя.
+pub(crate) async fn recover_conflict(client: &SyncClient, path: &Path, link: &VaultSync) -> AppResult<PathBuf> {
+    let (revision, data) = client.download(&link.vault_id, Some(link.base_revision)).await?;
+    if revision != link.base_revision || sha256_hex(&data) != link.synced_sha256 {
+        return Err(AppError::new(
+            "sync_integrity",
+            "Не удалось восстановить сохранённую облачную ревизию",
+        ));
+    }
+    let copy = conflict_copy_path(path)?;
+    write_new(&copy, &data)?;
+    Ok(copy)
 }
 
 async fn push(
@@ -463,8 +667,7 @@ struct Merged {
 /// Сливает локальную и удалённую версии одним ключом. Ошибка возвращается
 /// текстом: он показывается пользователю как причина перехода к «сохранить обе».
 fn merge(local: &[u8], remote: &[u8], key: &DatabaseKey) -> Result<Merged, String> {
-    let mut base =
-        open_db(local, key).map_err(|error| format!("Не удалось расшифровать локальную версию: {}", error.message))?;
+    let mut base = open_db(local, key).map_err(|_| "Не удалось расшифровать локальную версию".to_string())?;
     let other = open_db(remote, key)
         .map_err(|_| "У версий разные мастер-пароли: автоматическое слияние невозможно".to_string())?;
 
@@ -479,12 +682,12 @@ fn merge(local: &[u8], remote: &[u8], key: &DatabaseKey) -> Result<Merged, Strin
 
     let log = base
         .merge(&other)
-        .map_err(|error| format!("Не удалось выполнить слияние: {error}"))?;
+        .map_err(|_| "Не удалось выполнить слияние".to_string())?;
 
-    prepare_for_save(&mut base).map_err(|error| error.message)?;
+    prepare_for_save(&mut base).map_err(|_| "Не удалось подготовить результат слияния к сохранению".to_string())?;
     let mut data = Vec::new();
     base.save(&mut data, key.clone())
-        .map_err(|error| format!("Не удалось сохранить результат слияния: {error}"))?;
+        .map_err(|_| "Не удалось сохранить результат слияния".to_string())?;
 
     Ok(Merged {
         sha: sha256_hex(&data),
@@ -595,6 +798,31 @@ mod tests {
     fn fixture() -> Vec<u8> {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/keepassxc31.kdbx");
         fs::read(path).expect("эталонная база KeePassXC 3.1")
+    }
+
+    #[test]
+    fn conflict_format_check_rejects_truncated_headers_and_payloads() {
+        let (_, modern) = crate::vault::create_database("Тест", "fixture").unwrap();
+        for bytes in [fixture(), modern.clone()] {
+            check_kdbx(&bytes).unwrap();
+            assert!(check_kdbx(&bytes[..12]).is_err());
+            assert!(check_kdbx(&bytes[..bytes.len() - 1]).is_err());
+        }
+    }
+
+    #[test]
+    fn conflict_open_distinguishes_new_key_from_authenticated_corruption() {
+        let (_, modern) = crate::vault::create_database("Тест", "fixture").unwrap();
+        assert!(
+            reopen_conflict(&modern, Some(DatabaseKey::new().with_password("wrong")))
+                .unwrap()
+                .1
+        );
+        let mut tampered = modern;
+        let last_hmac = tampered.len() - 36;
+        tampered[last_hmac] ^= 1;
+        check_kdbx(&tampered).unwrap();
+        assert!(reopen_conflict(&tampered, Some(DatabaseKey::new().with_password("fixture"))).is_err());
     }
 
     /// Локальная версия в формате KDBX 3.1, удалённая — та же база в 4.1:

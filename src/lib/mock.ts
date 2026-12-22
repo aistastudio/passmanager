@@ -2,9 +2,10 @@
  * Мок-бэкенд для разработки интерфейса в браузере (vite dev без Tauri).
  * Данные хранятся в памяти и повторяют поведение настоящих команд.
  */
-import { isDeviceSecret, readDevice } from "./device";
+import { accessTotpId, isDeviceField, isDeviceSecret, readDevice } from "./device";
 import type { Api } from "./api";
 import type {
+  AccessMatch,
   CustomField,
   EntryDetail,
   EntryInput,
@@ -41,6 +42,7 @@ interface MockEntry {
   modified: number;
   history: HistoryItem[];
   kind?: string | null;
+  expiresAt?: number;
 }
 
 interface MockVault {
@@ -140,6 +142,7 @@ function initialVaults(): MockVault[] {
       },
       {
         id: "e-bank",
+        expiresAt: NOW + 14 * DAY,
         groupId: "g-finance",
         title: "Т-Банк",
         username: "client",
@@ -156,6 +159,7 @@ function initialVaults(): MockVault[] {
       },
       {
         id: "e-gosuslugi",
+        expiresAt: NOW - 10 * DAY,
         groupId: "g-finance",
         title: "Госуслуги",
         username: "snils",
@@ -329,12 +333,14 @@ export function createMockApi(): Api {
     username: entry.username,
     url: entry.url,
     tags: entry.tags,
-    hasTotp: entry.totp !== null,
+    hasTotp:
+      entry.totp !== null ||
+      (entry.kind === "server" && entry.custom.some((f) => accessTotpId(f.key) && f.value.trim())),
     accessCount:
       entry.kind === "server" ? readDevice(entry.username, entry.password, entry.custom).accounts.length : undefined,
     attachmentCount: entry.attachments.length,
     modified: entry.modified,
-    expired: entry.id === "e-gosuslugi",
+    expired: entry.expiresAt !== undefined && entry.expiresAt < Date.now() / 1000,
   });
 
   const detail = (vault: MockVault, entry: MockEntry): EntryDetail => ({
@@ -357,8 +363,8 @@ export function createMockApi(): Api {
     })),
     created: entry.created,
     modified: entry.modified,
-    expiresAt: null,
-    expired: entry.id === "e-gosuslugi",
+    expiresAt: entry.expiresAt ?? null,
+    expired: entry.expiresAt !== undefined && entry.expiresAt < Date.now() / 1000,
     history: entry.history,
   });
 
@@ -638,47 +644,108 @@ export function createMockApi(): Api {
       return copy(copyVault.info);
     },
 
-    searchEntries: async (query) => {
+    searchEntries: async (query, filters = {}) => {
       const needle = query.trim().toLowerCase();
-      if (needle === "") return [];
+      if (!needle && !Object.values(filters).some(Boolean)) return [];
       const hits: SearchHit[] = [];
+      const now = Math.floor(Date.now() / 1000);
+      const includes = (value: string) => value.toLowerCase().includes(needle);
       for (const vault of vaults) {
-        if (vault.info.locked) continue;
+        if (vault.info.locked || (filters.vaultId && vault.info.id !== filters.vaultId)) continue;
         for (const entry of vault.entries) {
           if (inBin(vault, entry.groupId)) continue;
-          const haystack = [
-            entry.title,
-            entry.username,
-            entry.url,
-            entry.notes,
-            ...entry.tags,
-            ...entry.custom
-              .filter(
-                (field) =>
-                  !field.protected &&
-                  !isDeviceSecret(field.key) &&
-                  !["PIN", "CVV", "Card number", "Seed phrase"].includes(field.key),
+          if (filters.kind && filters.kind !== (entry.kind ?? "login")) continue;
+          if (filters.tag && !entry.tags.some((tag) => tag.toLowerCase() === filters.tag?.toLowerCase())) continue;
+          const expiry = entry.expiresAt;
+          if (filters.expiry === "expired" && (expiry === undefined || expiry >= now)) continue;
+          if (filters.expiry === "valid" && (expiry === undefined || expiry < now)) continue;
+          if (filters.expiry === "soon" && (expiry === undefined || expiry < now || expiry > now + 30 * DAY)) continue;
+          if (filters.expiry === "none" && expiry !== undefined) continue;
+          const device = entry.kind === "server" ? readDevice(entry.username, "", entry.custom) : null;
+          if (filters.protocol && !device) continue;
+          const common = [entry.title, entry.url, entry.notes, ...entry.tags];
+          if (!device) common.push(entry.username);
+          for (const field of entry.custom) {
+            const name =
+              field.key
+                .split(".")
+                .pop()
+                ?.replace(/[^a-z0-9]/gi, "") ?? "";
+            if (
+              field.protected ||
+              isDeviceSecret(field.key) ||
+              (device && isDeviceField(field.key)) ||
+              /^Passmanager\.(Access|Address)\./i.test(field.key) ||
+              /^(password|passphrase|privatekey|sshprivatekey|secretkey|apikey|secret|clientsecret|token|authtoken|accesstoken|refreshtoken|bearertoken|seedphrase|mnemonic|pin|cvv|cvc|cardnumber|otp|totp|otpsecret|totpseed|totpsettings|totpsecret|recoverycodes?|recoverykey|securitycode)$/i.test(
+                name,
+              ) ||
+              /^(otpauth:\/\/|-----BEGIN .*PRIVATE KEY-----|PuTTY-User-Key-File-)/i.test(field.value.trim())
+            )
+              continue;
+            common.push(field.key, field.value);
+          }
+          const matches: AccessMatch[] = [];
+          if (device) {
+            if (!device.protectedType) common.push(device.type);
+            const protectedAddresses = new Set(device.protectedAddresses?.map((i) => device.addresses[i]));
+            for (const address of device.addresses) {
+              if (!protectedAddresses.has(address) && !device.accounts.some((user) => user.address === address))
+                common.push(address);
+            }
+            const sharedMatch = common.some(includes);
+            for (const user of device.accounts) {
+              const safe = (key: string, value: string) => (user.protectedFields?.includes(key) ? "" : value);
+              const access = {
+                id: user.id,
+                username: safe("Username", user.username),
+                protocol: safe("Protocol", user.protocol),
+                port: safe("Port", user.port),
+                role: safe("Role", user.role),
+                environment: safe("Environment", user.environment),
+                address: protectedAddresses.has(user.address) ? "" : safe("Address", user.address || entry.url),
+              };
+              if (filters.protocol && access.protocol.toLowerCase() !== filters.protocol.toLowerCase()) continue;
+              if (
+                (filters.protocol && sharedMatch) ||
+                (needle &&
+                  [
+                    access.username,
+                    access.protocol,
+                    access.port,
+                    access.role,
+                    access.environment,
+                    user.address ? access.address : "",
+                  ].some(includes))
               )
-              .map((field) => `${field.key} ${field.value}`),
-          ]
-            .join(" ")
-            .toLowerCase();
-          if (haystack.includes(needle)) {
-            hits.push({ vaultId: vault.info.id, vaultName: vault.info.name, entry: summary(vault, entry) });
+                matches.push(access);
+            }
+          }
+          if (!matches.length && (filters.protocol || !common.some(includes))) continue;
+          const result = { vaultId: vault.info.id, vaultName: vault.info.name, entry: summary(vault, entry) };
+          for (const access of matches.length ? matches : [null]) {
+            hits.push({ ...result, access });
+            if (hits.length >= 300) return hits;
           }
         }
       }
-      return hits.slice(0, 300);
+      return hits;
     },
 
-    totpCode: async (vaultId, entryId) => {
+    totpCode: async (vaultId, entryId, accessId) => {
       const vault = unlocked(vaultId);
       const entry = entryOf(vault, entryId);
-      if (!entry.totp) fail("no_totp", "У записи нет TOTP");
+      const key = `Passmanager.Access.${accessId}.Totp`;
+      const secret = accessId
+        ? (
+            entry.custom.find((field) => field.key === key) ??
+            entry.custom.find((field) => field.key.toLowerCase() === key.toLowerCase())
+          )?.value
+        : entry.totp;
+      if (!secret) fail("no_totp", "У записи нет TOTP");
       const period = 30;
       const now = Math.floor(Date.now() / 1000);
       const counter = Math.floor(now / period);
-      const seed = entry.id.split("").reduce((sum, char) => sum + char.charCodeAt(0), 0);
+      const seed = secret.split("").reduce((sum, char) => sum + char.charCodeAt(0), 0);
       const code = String((counter * 7919 + seed * 104_729) % 1_000_000).padStart(6, "0");
       return { code, remaining: period - (now % period), period } satisfies TotpCode;
     },
@@ -780,6 +847,8 @@ export function createMockApi(): Api {
       // Устройств нет.
     },
     syncLink: async () => fail("sync_not_configured", "Облачная синхронизация доступна только в приложении"),
+    syncConflictPreview: async () => fail("sync_network", "Только в приложении"),
+    syncKeepBoth: async () => fail("sync_network", "Только в приложении"),
     syncResolve: async () => fail("sync_network", "Только в приложении"),
     syncDownload: async () => fail("sync_network", "Только в приложении"),
     syncAttach: async () => fail("sync_not_configured", "Облачная синхронизация доступна только в приложении"),

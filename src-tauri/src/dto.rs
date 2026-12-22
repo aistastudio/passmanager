@@ -160,6 +160,39 @@ pub struct SearchHit {
     pub vault_id: String,
     pub vault_name: String,
     pub entry: EntrySummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub access: Option<SearchAccess>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchAccess {
+    pub id: String,
+    pub username: String,
+    pub protocol: String,
+    pub port: String,
+    pub address: String,
+    pub role: String,
+    pub environment: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchFilters {
+    pub vault_id: Option<String>,
+    pub kind: Option<String>,
+    pub tag: Option<String>,
+    pub protocol: Option<String>,
+    pub expiry: Option<ExpiryFilter>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ExpiryFilter {
+    Expired,
+    Soon,
+    Valid,
+    None,
 }
 
 fn default_true() -> bool {

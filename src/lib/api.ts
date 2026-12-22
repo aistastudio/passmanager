@@ -5,12 +5,14 @@ import { createMockApi } from "./mock";
 import type {
   AccountInfo,
   AuthStatus,
+  ConflictPreview,
   DeviceInfo,
   EntryDetail,
   EntryInput,
   PasswordOptions,
   RemoteRevision,
   RemoteVault,
+  SearchFilters,
   SearchHit,
   SyncConfigInfo,
   SyncServerConfig,
@@ -42,8 +44,8 @@ export interface Api {
   deleteGroup(vaultId: string, groupId: string): Promise<VaultSnapshot>;
   saveVault(id: string, allowUpgrade: boolean): Promise<VaultInfo>;
   saveVaultAs(id: string, path: string): Promise<VaultInfo>;
-  searchEntries(query: string): Promise<SearchHit[]>;
-  totpCode(vaultId: string, entryId: string): Promise<TotpCode>;
+  searchEntries(query: string, filters?: SearchFilters): Promise<SearchHit[]>;
+  totpCode(vaultId: string, entryId: string, accessId?: string): Promise<TotpCode>;
   totpFromSecret(secret: string): Promise<TotpCode>;
   generateTotpSecret(): Promise<string>;
   addAttachment(vaultId: string, entryId: string, path: string): Promise<EntryDetail>;
@@ -69,7 +71,9 @@ export interface Api {
   syncRevokeOthers(): Promise<void>;
   syncLink(vaultId: string): Promise<VaultSyncStatus>;
   syncDownload(remoteId: string, path: string): Promise<VaultSyncStatus>;
-  syncResolve(vaultId: string, useRemote: boolean): Promise<VaultSyncStatus>;
+  syncConflictPreview(vaultId: string, remoteId: string, revision: number): Promise<ConflictPreview>;
+  syncResolve(vaultId: string, useRemote: boolean, token: string): Promise<VaultSyncStatus>;
+  syncKeepBoth(vaultId: string, token: string): Promise<VaultSyncStatus>;
   syncAttach(vaultId: string, remoteId: string): Promise<VaultSyncStatus>;
   syncRemoteVaults(): Promise<RemoteVault[]>;
   syncUnlink(vaultId: string, deleteRemote: boolean): Promise<void>;
@@ -110,8 +114,8 @@ const tauriApi: Api = {
   deleteGroup: (vaultId, groupId) => invoke<VaultSnapshot>("delete_group", { vaultId, groupId }),
   saveVault: (id, allowUpgrade) => invoke<VaultInfo>("save_vault", { id, allowUpgrade }),
   saveVaultAs: (id, path) => invoke<VaultInfo>("save_vault_as", { id, path }),
-  searchEntries: (query) => invoke<SearchHit[]>("search_entries", { query }),
-  totpCode: (vaultId, entryId) => invoke<TotpCode>("totp_code", { vaultId, entryId }),
+  searchEntries: (query, filters) => invoke<SearchHit[]>("search_entries", { query, filters }),
+  totpCode: (vaultId, entryId, accessId) => invoke<TotpCode>("totp_code", { vaultId, entryId, accessId }),
   totpFromSecret: (secret) => invoke<TotpCode>("totp_from_secret", { secret }),
   generateTotpSecret: () => invoke<string>("generate_totp_secret"),
   addAttachment: (vaultId, entryId, path) => invoke<EntryDetail>("add_attachment", { vaultId, entryId, path }),
@@ -138,7 +142,10 @@ const tauriApi: Api = {
   syncRevokeOthers: () => invoke<void>("sync_revoke_others"),
   syncLink: (vaultId) => invoke<VaultSyncStatus>("sync_link", { vaultId }),
   syncDownload: (remoteId, path) => invoke<VaultSyncStatus>("sync_download", { remoteId, path }),
-  syncResolve: (vaultId, useRemote) => invoke<VaultSyncStatus>("sync_resolve", { vaultId, useRemote }),
+  syncConflictPreview: (vaultId, remoteId, revision) =>
+    invoke<ConflictPreview>("sync_conflict_preview", { vaultId, remoteId, revision }),
+  syncResolve: (vaultId, useRemote, token) => invoke<VaultSyncStatus>("sync_resolve", { vaultId, useRemote, token }),
+  syncKeepBoth: (vaultId, token) => invoke<VaultSyncStatus>("sync_keep_both", { vaultId, token }),
   syncAttach: (vaultId, remoteId) => invoke<VaultSyncStatus>("sync_attach", { vaultId, remoteId }),
   syncRemoteVaults: () => invoke<RemoteVault[]>("sync_remote_vaults"),
   syncUnlink: (vaultId, deleteRemote) => invoke<void>("sync_unlink", { vaultId, deleteRemote }),

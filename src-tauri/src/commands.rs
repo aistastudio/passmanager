@@ -8,7 +8,9 @@ use tauri_plugin_opener::OpenerExt;
 use zeroize::Zeroize;
 
 use crate::AppState;
-use crate::dto::{EntryDetail, EntryInput, PasswordOptions, SearchHit, TotpCode, VaultInfo, VaultSnapshot};
+use crate::dto::{
+    EntryDetail, EntryInput, PasswordOptions, SearchFilters, SearchHit, TotpCode, VaultInfo, VaultSnapshot,
+};
 use crate::error::{AppError, AppResult};
 use crate::password;
 use crate::vault;
@@ -205,13 +207,22 @@ pub fn save_vault_as(state: State<'_, AppState>, id: String, path: String) -> Ap
 }
 
 #[tauri::command(async)]
-pub fn search_entries(state: State<'_, AppState>, query: String) -> Vec<SearchHit> {
-    state.registry().search(&query, 300)
+pub fn search_entries(state: State<'_, AppState>, query: String, filters: Option<SearchFilters>) -> Vec<SearchHit> {
+    state
+        .registry()
+        .search_with_filters(&query, &filters.unwrap_or_default(), 300)
 }
 
 #[tauri::command(async)]
-pub fn totp_code(state: State<'_, AppState>, vault_id: String, entry_id: String) -> AppResult<TotpCode> {
-    state.registry().totp(&vault_id, &entry_id)
+pub fn totp_code(
+    state: State<'_, AppState>,
+    vault_id: String,
+    entry_id: String,
+    access_id: Option<String>,
+) -> AppResult<TotpCode> {
+    state
+        .registry()
+        .totp_for_access(&vault_id, &entry_id, access_id.as_deref())
 }
 
 /// Код TOTP по секрету или ссылке, введённым вручную. Ничего не сохраняет.

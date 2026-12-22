@@ -291,6 +291,9 @@ test("a router supports password, key-only and combined access without mixing cr
   await flush();
   expect(screen.getByText("Пароль и ключ")).toBeTruthy();
   click("Изменить");
+  // Редактор открывает тот же доступ, который выбран в карточке.
+  expect(screen.getByDisplayValue("deploy")).toBeTruthy();
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: /netadmin/ }));
   click("Удалить пользователя");
   click("Удалить доступ");
   expect(screen.getByDisplayValue("deploy")).toBeTruthy();

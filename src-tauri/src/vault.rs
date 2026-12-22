@@ -1,9 +1,9 @@
 use crate::sync::sha256_hex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 
-use chrono::NaiveDateTime;
+use chrono::{Duration, NaiveDateTime};
 use keepass::config::{CompressionConfig, DatabaseConfig, InnerCipherConfig, KdfConfig, OuterCipherConfig};
 use keepass::db::{
     CustomDataItem, CustomDataValue, Database, Entry, EntryId, EntryMut, EntryRef, GroupId, GroupRef, TOTP, Times,
@@ -13,8 +13,8 @@ use keepass::{CURRENT_TARGET_DATABASE_VERSION, DatabaseKey, DatabaseVersion};
 use uuid::Uuid;
 
 use crate::dto::{
-    AttachmentInfo, CustomField, EntryDetail, EntryInput, EntrySummary, GroupDto, HistoryItem, SearchHit, TotpCode,
-    VaultInfo, VaultSnapshot,
+    AttachmentInfo, CustomField, EntryDetail, EntryInput, EntrySummary, ExpiryFilter, GroupDto, HistoryItem,
+    SearchAccess, SearchFilters, SearchHit, TotpCode, VaultInfo, VaultSnapshot,
 };
 use crate::error::{AppError, AppResult};
 
@@ -33,9 +33,17 @@ const PROTECTED_CUSTOM_FIELDS: [&str; 4] = [SEED_PHRASE_FIELD, "Card number", "C
 fn is_protected_custom_field(key: &str) -> bool {
     PROTECTED_CUSTOM_FIELDS.contains(&key)
         || key
-            .strip_prefix("Passmanager.Access.")
+            .to_ascii_lowercase()
+            .strip_prefix("passmanager.access.")
             .and_then(|field| field.split_once('.'))
-            .is_some_and(|(_, name)| matches!(name, "Password" | "PrivateKey" | "Passphrase"))
+            .is_some_and(|(_, name)| matches!(name, "password" | "privatekey" | "passphrase" | "totp"))
+}
+
+fn is_access_totp_key(key: &str) -> bool {
+    key.to_ascii_lowercase()
+        .strip_prefix("passmanager.access.")
+        .and_then(|field| field.split_once('.'))
+        .is_some_and(|(_, name)| name == "totp")
 }
 
 /// Тип записи из её пользовательских данных.
@@ -69,7 +77,12 @@ fn infer_kind(entry: &Entry) -> &'static str {
     let has = |keys: &[&str]| keys.iter().any(|key| entry.fields.contains_key(*key));
     let filled = |key: &str| entry.get(key).is_some_and(|value| !value.is_empty());
 
-    if entry.fields.contains_key("Passmanager.DeviceType") {
+    if entry.fields.contains_key("Passmanager.DeviceType")
+        || entry
+            .fields
+            .keys()
+            .any(|key| access_field_id(key).is_some() || is_extra_address(key))
+    {
         "server"
     } else if has(&CARD_FIELDS) {
         "card"
@@ -464,7 +477,7 @@ impl Registry {
         let open = vault.open.as_mut().ok_or_else(AppError::locked)?;
         let group = parse_group_id(group_id)?;
         check_destination(&open.db, group)?;
-        let otp = checked_totp(input)?;
+        let otp = validate_entry_input(input)?;
 
         let id = {
             let mut group = open.db.group_mut(group).ok_or_else(|| AppError::not_found("группа"))?;
@@ -493,7 +506,7 @@ impl Registry {
         let vault = self.get_mut(vault_id)?;
         let open = vault.open.as_mut().ok_or_else(AppError::locked)?;
         let id = parse_entry_id(entry_id)?;
-        let otp = checked_totp(input)?;
+        let otp = validate_entry_input(input)?;
         let target = group_id.map(parse_group_id).transpose()?;
         if let Some(group) = target {
             check_destination(&open.db, group)?;
@@ -849,26 +862,56 @@ impl Registry {
         ))
     }
 
-    /// Поиск по всем разблокированным базам: название, логин, URL, заметки, теги
-    /// и дополнительные поля. Пароли и TOTP-секреты не ищутся.
+    /// Поиск по всем разблокированным базам.
     pub fn search(&self, query: &str, limit: usize) -> Vec<SearchHit> {
+        self.search_with_filters(query, &SearchFilters::default(), limit)
+    }
+
+    /// Поиск по записям и отдельным доступам к серверам, без защищённых полей.
+    pub fn search_with_filters(&self, query: &str, filters: &SearchFilters, limit: usize) -> Vec<SearchHit> {
         let needle = query.trim().to_lowercase();
-        if needle.is_empty() {
+        if limit == 0
+            || (needle.is_empty()
+                && filters.vault_id.is_none()
+                && filters.kind.is_none()
+                && filters.tag.is_none()
+                && filters.protocol.is_none()
+                && filters.expiry.is_none())
+        {
             return Vec::new();
         }
 
+        let now = Times::now();
         let mut hits = Vec::new();
         for vault in &self.vaults {
             let Some(open) = &vault.open else { continue };
+            if filters.vault_id.as_ref().is_some_and(|id| id != &vault.id) {
+                continue;
+            }
             let mut paths: HashMap<GroupId, Vec<String>> = HashMap::new();
 
             let bin = recycle_bin_id(&open.db);
             for entry in open.db.iter_all_entries() {
-                if !entry_matches(&entry, &needle) {
+                let kind = resolved_kind(&entry);
+                if filters.kind.as_ref().is_some_and(|filter| filter != &kind)
+                    || filters.tag.as_ref().is_some_and(|tag| {
+                        !entry
+                            .tags
+                            .iter()
+                            .any(|value| value.to_lowercase() == tag.to_lowercase())
+                    })
+                    || filters
+                        .expiry
+                        .is_some_and(|filter| !expiry_matches(&entry.times, filter, now))
+                {
                     continue;
                 }
                 let parent = entry.parent();
                 if in_recycle_bin(&open.db, parent.id(), bin) {
+                    continue;
+                }
+                let matches = search_access_matches(&entry, &kind, &needle, filters.protocol.as_deref());
+                if matches.is_empty() {
                     continue;
                 }
                 let path = paths
@@ -876,13 +919,20 @@ impl Registry {
                     .or_insert_with(|| group_path(&open.db, parent.id()))
                     .clone();
 
-                hits.push(SearchHit {
-                    vault_id: vault.id.clone(),
-                    vault_name: vault.name.clone(),
-                    entry: entry_summary(&entry, path),
-                });
-                if hits.len() >= limit {
-                    return hits;
+                let mut summary = entry_summary(&entry, path);
+                summary.title = text(searchable_text(&entry, fields::TITLE));
+                summary.username = text(searchable_text(&entry, fields::USERNAME));
+                summary.url = text(searchable_text(&entry, fields::URL));
+                for access in matches {
+                    hits.push(SearchHit {
+                        vault_id: vault.id.clone(),
+                        vault_name: vault.name.clone(),
+                        entry: summary.clone(),
+                        access,
+                    });
+                    if hits.len() >= limit {
+                        return hits;
+                    }
                 }
             }
         }
@@ -890,6 +940,10 @@ impl Registry {
     }
 
     pub fn totp(&self, vault_id: &str, entry_id: &str) -> AppResult<TotpCode> {
+        self.totp_for_access(vault_id, entry_id, None)
+    }
+
+    pub fn totp_for_access(&self, vault_id: &str, entry_id: &str, access_id: Option<&str>) -> AppResult<TotpCode> {
         let vault = self.get(vault_id)?;
         let open = vault.open.as_ref().ok_or_else(AppError::locked)?;
         let entry = open
@@ -897,7 +951,27 @@ impl Registry {
             .entry(parse_entry_id(entry_id)?)
             .ok_or_else(|| AppError::not_found("запись"))?;
 
-        let uri = totp_uri(&entry).ok_or_else(|| AppError::new("no_totp", "У записи нет TOTP"))?;
+        let uri = if let Some(id) = access_id {
+            if !is_field_number(id) {
+                return Err(AppError::invalid("Некорректный идентификатор доступа"));
+            }
+            let key = format!("Passmanager.Access.{id}.Totp");
+            let raw = entry
+                .get(&key)
+                .or_else(|| {
+                    entry
+                        .fields
+                        .iter()
+                        .find(|(name, _)| name.eq_ignore_ascii_case(&key))
+                        .map(|(_, value)| value.get().as_str())
+                })
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| AppError::new("no_totp", "У доступа нет TOTP"))?;
+            normalize_totp(raw, entry.get_title().unwrap_or("TOTP"))?
+        } else {
+            totp_uri(&entry).ok_or_else(|| AppError::new("no_totp", "У записи нет TOTP"))?
+        };
         totp_code_from_uri(&uri)
     }
 
@@ -1011,9 +1085,7 @@ pub fn totp_code_from_secret(secret: &str) -> AppResult<TotpCode> {
 }
 
 fn totp_code_from_uri(uri: &str) -> AppResult<TotpCode> {
-    let totp: TOTP = uri
-        .parse()
-        .map_err(|e| AppError::new("totp_invalid", format!("Некорректные данные TOTP: {e}")))?;
+    let totp = parse_totp(uri).ok_or_else(|| AppError::new("totp_invalid", "Некорректные данные TOTP"))?;
     let code = totp
         .value_now()
         .map_err(|e| AppError::internal(format!("Ошибка системного времени: {e}")))?;
@@ -1073,6 +1145,16 @@ fn ts(value: Option<NaiveDateTime>) -> Option<i64> {
 
 fn is_expired(times: &Times) -> bool {
     times.expires == Some(true) && times.expiry < Times::now()
+}
+
+fn expiry_matches(times: &Times, filter: ExpiryFilter, now: NaiveDateTime) -> bool {
+    let expires = times.expires == Some(true);
+    match filter {
+        ExpiryFilter::Expired => expires && times.expiry < now,
+        ExpiryFilter::Soon => expires && times.expiry >= now && times.expiry <= now + Duration::days(30),
+        ExpiryFilter::Valid => expires && times.expiry >= now,
+        ExpiryFilter::None => !expires,
+    }
 }
 
 fn is_reserved_field(key: &str) -> bool {
@@ -1206,17 +1288,7 @@ fn walk_group(group: GroupRef<'_>, path: Vec<String>, bin: Option<GroupId>, out:
 
 fn entry_summary(entry: &EntryRef<'_>, path: Vec<String>) -> EntrySummary {
     let kind = resolved_kind(entry);
-    let access_count = (kind == "server").then(|| {
-        1 + entry
-            .fields
-            .keys()
-            .filter(|key| {
-                key.strip_prefix("Passmanager.Access.")
-                    .and_then(|s| s.strip_suffix(".Username"))
-                    .is_some_and(|s| s.parse::<usize>().is_ok_and(|n| n > 1))
-            })
-            .count()
-    });
+    let access_count = (kind == "server").then(|| access_ids(entry).len());
     EntrySummary {
         id: entry.id().uuid().to_string(),
         kind: Some(kind),
@@ -1227,7 +1299,12 @@ fn entry_summary(entry: &EntryRef<'_>, path: Vec<String>) -> EntrySummary {
         username: text(entry.get_username()),
         url: text(entry.get_url()),
         tags: entry.tags.clone(),
-        has_totp: totp_uri(entry).is_some(),
+        has_totp: totp_uri(entry).is_some()
+            || (access_count.is_some()
+                && entry
+                    .fields
+                    .iter()
+                    .any(|(key, value)| is_access_totp_key(key) && !value.get().trim().is_empty())),
         attachment_count: entry.attachments_named().count(),
         modified: ts(entry.times.last_modification),
         expired: is_expired(&entry.times),
@@ -1348,29 +1425,243 @@ fn totp_uri(entry: &Entry) -> Option<String> {
     ))
 }
 
-fn entry_matches(entry: &Entry, needle: &str) -> bool {
-    let mut haystack: Vec<&str> = [fields::TITLE, fields::USERNAME, fields::URL, fields::NOTES]
-        .into_iter()
-        .filter_map(|key| entry.fields.get(key))
-        .filter(|value| !value.is_protected())
-        .map(|value| value.get().as_str())
+fn is_field_number(number: &str) -> bool {
+    !number.is_empty() && !number.starts_with('0') && number.bytes().all(|digit| digit.is_ascii_digit())
+}
+
+/// Номера полей совпадают с readDevice, включая разрывы в нумерации.
+fn access_field_id(key: &str) -> Option<&str> {
+    if is_access_totp_key(key) {
+        let number = key.split('.').nth(2)?;
+        return is_field_number(number).then_some(number);
+    }
+    let (number, name) = key.strip_prefix("Passmanager.Access.")?.split_once('.')?;
+    (is_field_number(number)
+        && matches!(
+            name,
+            "Username"
+                | "Password"
+                | "Protocol"
+                | "Port"
+                | "PrivateKey"
+                | "Passphrase"
+                | "Address"
+                | "Role"
+                | "Environment"
+                | "RotateAt"
+        ))
+    .then_some(number)
+}
+
+fn access_ids(entry: &Entry) -> Vec<&str> {
+    let mut ids: Vec<_> = entry.fields.keys().filter_map(|key| access_field_id(key)).collect();
+    ids.push("1");
+    // Сортируем как десятичные числа без потери точности или ограничения разрядности.
+    ids.sort_unstable_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+    ids.dedup();
+    ids
+}
+
+fn is_extra_address(key: &str) -> bool {
+    key.strip_prefix("Passmanager.Address.").is_some_and(is_field_number)
+}
+
+fn searchable_field(key: &str, value: &Value<String>) -> bool {
+    if value.is_protected() || is_protected_custom_field(key) || is_totp_source_field(key, value.get()) {
+        return false;
+    }
+    // Названия распространённых секретных полей в импортированных KDBX.
+    let name: String = key
+        .rsplit('.')
+        .next()
+        .unwrap_or(key)
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .map(|ch| ch.to_ascii_lowercase())
         .collect();
-    for tag in &entry.tags {
-        haystack.push(tag);
+    if matches!(
+        name.as_str(),
+        "password"
+            | "passphrase"
+            | "privatekey"
+            | "sshprivatekey"
+            | "secretkey"
+            | "apikey"
+            | "secret"
+            | "clientsecret"
+            | "token"
+            | "authtoken"
+            | "accesstoken"
+            | "refreshtoken"
+            | "bearertoken"
+            | "seedphrase"
+            | "mnemonic"
+            | "pin"
+            | "cvv"
+            | "cvc"
+            | "cardnumber"
+            | "otp"
+            | "totp"
+            | "otpsecret"
+            | "totpseed"
+            | "totpsettings"
+            | "totpsecret"
+            | "recoverycode"
+            | "recoverycodes"
+            | "recoverykey"
+            | "securitycode"
+    ) {
+        return false;
     }
-    for (key, value) in &entry.fields {
-        // Защищённые поля (пароли, PIN, seed-фразы) в поиске не участвуют.
-        if is_reserved_field(key)
-            || is_totp_source_field(key, value.get())
-            || value.is_protected()
-            || is_protected_custom_field(key)
-        {
-            continue;
+
+    let raw = value.get().trim();
+    !raw.to_ascii_lowercase().starts_with("otpauth://")
+        && !(raw.starts_with("-----BEGIN ") && raw.contains("PRIVATE KEY-----"))
+        && !raw.starts_with("PuTTY-User-Key-File-")
+}
+
+fn searchable_text<'a>(entry: &'a Entry, key: &str) -> Option<&'a str> {
+    entry
+        .fields
+        .get(key)
+        .filter(|value| searchable_field(key, value))
+        .map(|value| value.get().as_str())
+}
+
+fn access_summary(entry: &Entry, id: &str, protected_addresses: &[&str]) -> SearchAccess {
+    let key = |name| format!("Passmanager.Access.{id}.{name}");
+    let get = |name| searchable_text(entry, &key(name)).unwrap_or_default();
+    let protocol_key = key("Protocol");
+    let protocol = match entry.fields.get(&protocol_key) {
+        None => "SSH",
+        Some(value) if !searchable_field(&protocol_key, value) => "",
+        Some(value) if value.get().is_empty() => "SSH",
+        Some(value) => value.get().as_str(),
+    };
+    let port_key = key("Port");
+    let port = if entry.fields.contains_key(&port_key) {
+        get("Port")
+    } else {
+        match protocol {
+            "SSH" => "22",
+            "HTTPS" => "443",
+            "RDP" => "3389",
+            "WinBox" => "8291",
+            "HTTP" => "80",
+            "VNC" => "5900",
+            _ => "",
         }
-        haystack.push(key);
-        haystack.push(value.get());
+    };
+    let username = if id == "1" {
+        searchable_text(entry, fields::USERNAME).unwrap_or_default()
+    } else {
+        get("Username")
+    };
+    let address_key = key("Address");
+    let primary_address = searchable_text(entry, fields::URL).unwrap_or_default();
+    let address = match entry.fields.get(&address_key) {
+        None => primary_address,
+        Some(value) if !searchable_field(&address_key, value) => "",
+        Some(value) if value.get().is_empty() => primary_address,
+        Some(value) => value.get().as_str(),
+    };
+    SearchAccess {
+        id: id.into(),
+        username: username.into(),
+        protocol: protocol.into(),
+        port: port.into(),
+        address: if protected_addresses.contains(&address) {
+            String::new()
+        } else {
+            address.into()
+        },
+        role: get("Role").into(),
+        environment: get("Environment").into(),
     }
-    haystack.iter().any(|value| value.to_lowercase().contains(needle))
+}
+
+fn contains_query(value: &str, needle: &str) -> bool {
+    value.to_lowercase().contains(needle)
+}
+
+fn entry_matches(entry: &Entry, needle: &str) -> bool {
+    let server = resolved_kind(entry) == "server";
+    [fields::TITLE, fields::USERNAME, fields::URL, fields::NOTES]
+        .into_iter()
+        .filter(|key| !server || *key != fields::USERNAME)
+        .filter_map(|key| searchable_text(entry, key))
+        .chain(entry.tags.iter().map(String::as_str))
+        .any(|value| contains_query(value, needle))
+        || entry.fields.iter().any(|(key, value)| {
+            !is_reserved_field(key)
+                && !key.to_ascii_lowercase().starts_with("passmanager.access.")
+                && !key.to_ascii_lowercase().starts_with("passmanager.address.")
+                && searchable_field(key, value)
+                && (contains_query(key, needle) || contains_query(value.get(), needle))
+        })
+}
+
+fn search_access_matches(entry: &Entry, kind: &str, needle: &str, protocol: Option<&str>) -> Vec<Option<SearchAccess>> {
+    let mut general_match = needle.is_empty() || entry_matches(entry, needle);
+    if kind != "server" {
+        return if protocol.is_none() && general_match {
+            vec![None]
+        } else {
+            vec![]
+        };
+    }
+
+    let protected_addresses: Vec<_> = entry
+        .fields
+        .iter()
+        .filter(|(key, value)| (is_extra_address(key) || key.as_str() == fields::URL) && !searchable_field(key, value))
+        .map(|(_, value)| value.get().as_str())
+        .collect();
+    let accesses: Vec<_> = access_ids(entry)
+        .into_iter()
+        .map(|id| access_summary(entry, id, &protected_addresses))
+        .collect();
+
+    general_match |= entry.fields.iter().any(|(key, value)| {
+        is_extra_address(key)
+            && searchable_field(key, value)
+            && !protected_addresses.contains(&value.get().as_str())
+            && !accesses.iter().any(|access| access.address == *value.get())
+            && contains_query(value.get(), needle)
+    });
+
+    let matched: Vec<_> = accesses
+        .into_iter()
+        .filter(|access| {
+            let account_match = !needle.is_empty()
+                && ([
+                    &access.username,
+                    &access.protocol,
+                    &access.port,
+                    &access.role,
+                    &access.environment,
+                ]
+                .into_iter()
+                .any(|value| contains_query(value, needle))
+                    || searchable_text(entry, &format!("Passmanager.Access.{}.Address", access.id))
+                        .is_some_and(|address| !address.is_empty() && contains_query(&access.address, needle)));
+            match protocol {
+                Some(protocol) => {
+                    !access.protocol.is_empty()
+                        && access.protocol.to_lowercase() == protocol.to_lowercase()
+                        && (general_match || account_match)
+                }
+                None => account_match,
+            }
+        })
+        .map(Some)
+        .collect();
+
+    if matched.is_empty() && protocol.is_none() && general_match {
+        vec![None]
+    } else {
+        matched
+    }
 }
 
 /// Приводит ввод пользователя к otpauth://-ссылке и проверяет её.
@@ -1403,9 +1694,21 @@ fn normalize_totp(input: &str, title: &str) -> AppResult<String> {
         )
     };
 
-    uri.parse::<TOTP>()
-        .map_err(|e| AppError::invalid(format!("Некорректные данные TOTP: {e}")))?;
+    parse_totp(&uri).ok_or_else(|| AppError::invalid("Некорректные данные TOTP"))?;
     Ok(uri)
+}
+
+fn parse_totp(uri: &str) -> Option<TOTP> {
+    let totp: TOTP = uri.parse().ok()?;
+    if totp.period == 0 || !(1..=19).contains(&totp.digits) {
+        return None;
+    }
+    let url = reqwest::Url::parse(uri).ok()?;
+    let seed = url.query_pairs().filter(|(name, _)| name == "secret").last()?.1;
+    if seed.trim_end_matches('=').is_empty() {
+        return None;
+    }
+    Some(totp)
 }
 
 fn percent_encode(input: &str) -> String {
@@ -1434,11 +1737,25 @@ fn set_text(entry: &mut EntryMut<'_>, key: &str, value: &str) {
 /// edit_tracking, поэтому предыдущая версия попадает в историю.
 #[cfg(test)]
 fn apply_entry(entry: &mut EntryMut<'_>, input: &EntryInput) -> AppResult<()> {
-    apply_validated(entry, input, checked_totp(input)?);
+    apply_validated(entry, input, validate_entry_input(input)?);
     Ok(())
 }
 
-fn checked_totp(input: &EntryInput) -> AppResult<Option<String>> {
+fn validate_entry_input(input: &EntryInput) -> AppResult<Option<String>> {
+    // Проверяем до edit_tracking, чтобы не потерять значение при записи в один ключ.
+    let mut keys = HashSet::new();
+    for field in &input.custom_fields {
+        let key = field.key.trim();
+        if key.is_empty() || is_reserved_field(key) || is_totp_source_field(key, &field.value) {
+            return Err(AppError::invalid("Укажите другое имя дополнительного поля"));
+        }
+        if !keys.insert(key) {
+            return Err(AppError::invalid("Имена дополнительных полей должны быть уникальными"));
+        }
+        if is_access_totp_key(key) && !field.value.trim().is_empty() {
+            normalize_totp(&field.value, &input.title)?;
+        }
+    }
     input
         .totp
         .as_deref()
@@ -1485,9 +1802,6 @@ fn apply_validated(entry: &mut EntryMut<'_>, input: &EntryInput, otp: Option<Str
     }
     for field in &input.custom_fields {
         let key = field.key.trim();
-        if key.is_empty() || is_reserved_field(key) {
-            continue;
-        }
         if field.protected || is_protected_custom_field(key) {
             entry.set_protected(key, field.value.as_str());
         } else {
