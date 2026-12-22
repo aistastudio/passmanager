@@ -1,6 +1,6 @@
 //! Интеграционные тесты синхронизации: два устройства одного аккаунта и настоящий сервер.
 //!
-//! Нужен Postgres: `docker compose up -d postgres`. База задаётся переменной
+//! Нужна отдельная тестовая PostgreSQL, см. server/README.md. База задаётся переменной
 //! DATABASE_URL. Каждый тест поднимает свой сервер на свободном порту
 //! с хранилищем во временной папке.
 
@@ -27,7 +27,7 @@ async fn start_server() -> (String, TempDir) {
     let url = std::env::var("DATABASE_URL").unwrap_or_else(|_| DEFAULT_DATABASE_URL.to_string());
     let pool = db::connect(&url)
         .await
-        .expect("Postgres недоступен: запустите docker compose up -d postgres");
+        .expect("Тестовая PostgreSQL недоступна, проверьте DATABASE_URL");
     db::migrate(&pool).await.expect("миграции");
 
     let dir = tempfile::tempdir().expect("временная папка");
@@ -43,6 +43,7 @@ async fn start_server() -> (String, TempDir) {
         admin_session_ttl: Duration::from_secs(1800),
         admin_rp_id: "localhost".to_string(),
         admin_rp_origin: "http://localhost:8787".to_string(),
+        web_static_dir: dir.path().join("web"),
         admin_static_dir: dir.path().join("admin"),
         public_url: None,
     };
@@ -697,4 +698,43 @@ async fn revoked_device_loses_access() {
         panic!("отозванное устройство не может синхронизироваться");
     };
     assert_eq!(error.code, "sync_unauthorized", "{}", error.message);
+}
+
+/// Явно запускается только для отдельного локального стека с открытой регистрацией.
+#[tokio::test]
+#[ignore = "set PASSMANAGER_TEST_PORT to the disposable Compose server's port"]
+async fn compose_site_and_vault_roundtrip() {
+    let port: u16 = std::env::var("PASSMANAGER_TEST_PORT")
+        .expect("укажите порт тестового Compose")
+        .parse()
+        .unwrap();
+    let base = format!("http://127.0.0.1:{port}");
+    for (path, title) in [
+        ("/", "менеджер паролей"),
+        ("/account/", "Личный кабинет"),
+        ("/admin/", "админ-панель"),
+    ] {
+        let response = reqwest::get(format!("{base}{path}")).await.unwrap();
+        assert_eq!(response.status(), 200, "{path}");
+        let html = response.text().await.unwrap();
+        assert!(html.contains(title), "{path}");
+        let script = html.split('"').find(|s| s.ends_with(".js")).expect("скрипт страницы");
+        assert!(script.starts_with('/'));
+        let asset = reqwest::get(format!("{base}{script}")).await.unwrap();
+        assert_eq!(asset.status(), 200, "{script}");
+        assert!(asset.headers()["content-type"].to_str().unwrap().contains("javascript"));
+    }
+
+    let email = account_email();
+    let mut sender = Device::new(&base, "Временная").await;
+    sender.add_entry("Проверка Compose", "test-only");
+    sender.save();
+    sender.register(&email).await;
+    sender.link_new().await;
+    let mut receiver = Device::new(&base, "Копия").await;
+    receiver.login(&email).await;
+    receiver.attach(&sender.remote_id()).await;
+    sender.client.delete_account().await.expect("удаление тестового аккаунта");
+    assert_eq!(receiver.titles(), vec!["Проверка Compose"]);
+    assert!(receiver.file() == sender.file(), "KDBX должен совпадать побайтно");
 }

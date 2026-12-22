@@ -80,7 +80,7 @@ struct LoginStartResponse {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct LoginFinish {
+pub(crate) struct LoginFinish {
     session_id: Uuid,
     finalization: String,
     #[serde(default)]
@@ -175,7 +175,7 @@ fn device_fields(name: &str, platform: &str) -> ApiResult<(String, String)> {
 }
 
 /// Ограничение частоты запросов к маршрутам входа по адресу клиента.
-fn rate_limit(state: &AppState, settings: &Settings, client: Option<Extension<ClientIp>>) -> ApiResult<()> {
+pub(crate) fn rate_limit(state: &AppState, settings: &Settings, client: Option<Extension<ClientIp>>) -> ApiResult<()> {
     let key = client
         .map(|Extension(ip)| ip.0.to_string())
         .unwrap_or_else(|| "local".to_string());
@@ -383,6 +383,18 @@ async fn login_finish(
     let settings = Settings::load(&state.pool).await?;
     rate_limit(&state, &settings, client)?;
 
+    let user = authenticate(&state, &body).await?;
+    if settings.email_verification && !user.email_verified {
+        return Ok(Json(verification_required(&state)));
+    }
+    let (device_name, platform) = device_fields(&body.device_name, &body.platform)?;
+    record_login(&state, user.id, "auth.login").await?;
+    Ok(Json(
+        tokens_for(&state, &settings, user.id, &user.plan_id, &device_name, &platform).await?,
+    ))
+}
+
+pub(crate) async fn authenticate(state: &AppState, body: &LoginFinish) -> ApiResult<db::User> {
     let (user_id, session_state) = db::take_login_session(&state.pool, body.session_id)
         .await
         .map_err(ApiError::internal)?
@@ -412,21 +424,14 @@ async fn login_finish(
     if user.status != "active" {
         return Err(ApiError::Forbidden("Аккаунт заблокирован".into()));
     }
-    if settings.email_verification && !user.email_verified {
-        return Ok(Json(verification_required(&state)));
-    }
+    Ok(user)
+}
 
-    let (device_name, platform) = device_fields(&body.device_name, &body.platform)?;
-    db::touch_login(&state.pool, user.id)
+pub(crate) async fn record_login(state: &AppState, id: Uuid, event: &str) -> ApiResult<()> {
+    db::touch_login(&state.pool, id).await.map_err(ApiError::internal)?;
+    db::audit(&state.pool, Some(id), None, event, serde_json::json!({}))
         .await
-        .map_err(ApiError::internal)?;
-    db::audit(&state.pool, Some(user.id), None, "auth.login", serde_json::json!({}))
-        .await
-        .map_err(ApiError::internal)?;
-
-    Ok(Json(
-        tokens_for(&state, &settings, user.id, &user.plan_id, &device_name, &platform).await?,
-    ))
+        .map_err(ApiError::internal)
 }
 
 async fn refresh(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Json<RefreshResponse>> {

@@ -40,6 +40,8 @@ pub struct Config {
     pub admin_rp_origin: String,
     /// Папка со статическими файлами админ-панели.
     pub admin_static_dir: PathBuf,
+    /// Публичный сайт и клиент веб-кабинета.
+    pub web_static_dir: PathBuf,
     /// Публичный адрес сервера: попадает в письма.
     pub public_url: Option<String>,
 }
@@ -103,6 +105,7 @@ impl Config {
             admin_rp_id: var("ADMIN_RP_ID").unwrap_or_else(|| "localhost".to_string()),
             admin_rp_origin: var("ADMIN_RP_ORIGIN").unwrap_or_else(|| "http://localhost:8787".to_string()),
             admin_static_dir: PathBuf::from(var("ADMIN_STATIC_DIR").unwrap_or_else(|| "./admin/dist".to_string())),
+            web_static_dir: PathBuf::from(var("WEB_STATIC_DIR").unwrap_or_else(|| "./web/dist".to_string())),
             public_url: var("PUBLIC_URL"),
         })
     }

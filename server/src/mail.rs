@@ -9,7 +9,7 @@ pub enum Mailer {
     Disabled,
     Smtp {
         from: Mailbox,
-        transport: AsyncSmtpTransport<Tokio1Executor>,
+        transport: Box<AsyncSmtpTransport<Tokio1Executor>>,
     },
     // Внедряется тестами без подключения к сети.
     Channel(std::sync::mpsc::Sender<(String, String)>),
@@ -21,13 +21,19 @@ impl Mailer {
         let Ok(host) = var("SMTP_HOST") else {
             return Ok(Self::Disabled);
         };
+        if host.trim().is_empty() {
+            return Ok(Self::Disabled);
+        }
         let from: Mailbox = var("SMTP_FROM")?.parse()?;
         let credentials = Credentials::new(var("SMTP_USERNAME")?, var("SMTP_PASSWORD")?);
         let transport = AsyncSmtpTransport::<Tokio1Executor>::relay(&host)?
             .port(var("SMTP_PORT").unwrap_or_else(|_| "465".into()).parse()?)
             .credentials(credentials)
             .build();
-        Ok(Self::Smtp { from, transport })
+        Ok(Self::Smtp {
+            from,
+            transport: Box::new(transport),
+        })
     }
 
     pub fn ensure_enabled(&self) -> ApiResult<()> {

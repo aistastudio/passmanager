@@ -16,6 +16,7 @@ pub mod ratelimit;
 pub mod secrets;
 pub mod settings;
 pub mod storage;
+mod web;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -88,6 +89,7 @@ pub fn router(state: AppState) -> Router {
         .merge(api_auth::protected_router())
         .route_layer(middleware::from_fn_with_state(state.clone(), auth::require_auth));
     let api = Router::new()
+        .merge(web::router(&state))
         .merge(api::public_router())
         .merge(api_auth::public_router())
         .merge(protected)

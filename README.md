@@ -73,17 +73,30 @@ PATH="/opt/homebrew/opt/llvm/bin:$PATH" pnpm tauri build --runner cargo-xwin --t
 
 Установщик появится в `src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/`. Он не подписан, поэтому Windows SmartScreen покажет предупреждение при первом запуске.
 
+## Сайт и кабинет
+
+Для локального запуска сайта, API, PostgreSQL и MinIO достаточно Docker Compose. Выполните в корне проекта
+
+```bash
+docker compose up -d --build
+docker compose ps -a
+```
+
+Откройте [лендинг](http://localhost:18787/), [личный кабинет](http://localhost:18787/account/) или [панель администратора](http://localhost:18787/admin/). Для проверки API используйте [статус сервера](http://localhost:18787/v1/health). По умолчанию наружу опубликован только порт приложения на loopback. Перед использованием с реальными данными настройте [пароли, HTTPS и резервное копирование](server/README.md#docker-compose).
+
+Команда `pnpm build:server` собирает сервер, лендинг и обе веб-панели в один архив. Инструкции по установке wasm-bindgen, запуску и настройке HTTPS есть в [документации сервера](server/README.md#сайт-и-личный-кабинет). Сайт доступен по пути `/`, кабинет по `/account/`. Регистрация проходит в разделе «Облако» приложения.
+
 ## Тесты
 
 ```bash
 pnpm install --frozen-lockfile
 pnpm --dir admin install --frozen-lockfile
 pnpm test
-# Для полного прогона задайте DATABASE_URL отдельной тестовой БД PostgreSQL
+# Для полного прогона установите инструменты сборки сайта и задайте DATABASE_URL отдельной тестовой БД PostgreSQL
 ./scripts/check.sh
 ```
 
-Скрипт собирает обе веб-части и запускает Vitest и Rust-тесты трёх пакетов. Тесты сервера создают и удаляют схемы. Используйте отдельную БД без рабочих данных.
+Скрипт собирает интерфейс приложения, сайт и админ-панель и запускает Vitest и Rust-тесты трёх пакетов. Тесты сервера создают и удаляют схемы. Используйте отдельную БД без рабочих данных.
 
 Интеграционные тесты читают эталонную базу `src-tauri/tests/fixtures/keepassxc31.kdbx` (собрана KeePassXC 2.8, пароль `test`) и проверяют:
 
@@ -103,5 +116,6 @@ pnpm test
 | `src-tauri/src/commands.rs` | Команды Tauri, атомарная запись файлов, буфер обмена |
 | `src-tauri/src/password.rs` | Генератор паролей |
 | `src/` | Интерфейс на React и Tailwind CSS |
+| `web/` | Лендинг, кабинет и WebAssembly-клиент входа |
 | `src/lib/mock.ts` | Мок-бэкенд для разработки интерфейса в браузере |
 | `scripts/make_fixture.sh` | Сборка эталонной базы для тестов |

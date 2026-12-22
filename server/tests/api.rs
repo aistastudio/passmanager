@@ -1,6 +1,6 @@
 //! Интеграционные тесты API этапа 1: аккаунты OPAQUE, устройства, квоты, админ-панель.
 //!
-//! Нужен Postgres: `docker compose up -d postgres`. База задаётся переменной DATABASE_URL.
+//! Нужна отдельная тестовая PostgreSQL, см. server/README.md. База задаётся переменной DATABASE_URL.
 //! Тесты, которым нужны нестандартные настройки сервера, работают в отдельной схеме.
 
 use std::str::FromStr;
@@ -42,13 +42,13 @@ async fn connect_for(schema: Option<&str>) -> PgPool {
     match schema {
         None => db::connect(&url)
             .await
-            .expect("Postgres недоступен: запустите docker compose up -d postgres"),
+            .expect("Тестовая PostgreSQL недоступна, проверьте DATABASE_URL"),
         Some(schema) => {
             let admin = PgPoolOptions::new()
                 .max_connections(1)
                 .connect(&url)
                 .await
-                .expect("Postgres недоступен: запустите docker compose up -d postgres");
+                .expect("Тестовая PostgreSQL недоступна, проверьте DATABASE_URL");
             // Имя схемы задано в коде теста, не приходит извне.
             sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA IF EXISTS {schema} CASCADE")))
                 .execute(&admin)
@@ -116,6 +116,7 @@ async fn app_in(schema: Option<&str>) -> TestApp {
         admin_session_ttl: Duration::from_secs(1800),
         admin_rp_id: "localhost".to_string(),
         admin_rp_origin: "http://localhost:8787".to_string(),
+        web_static_dir: dir.path().join("web"),
         admin_static_dir: dir.path().join("admin"),
         public_url: None,
     };
@@ -199,6 +200,10 @@ fn unique_email() -> String {
 
 /// Регистрация по OPAQUE: возвращает ответ сервера на завершающем шаге.
 async fn register(app: &TestApp, email: &str, password: &[u8]) -> Reply {
+    register_with_key(app, email, password).await.0
+}
+
+async fn register_with_key(app: &TestApp, email: &str, password: &[u8]) -> (Reply, [u8; 32]) {
     let (request, state) = opaque::client_registration_start(password).expect("старт регистрации");
     let start = post_json(
         &app.router,
@@ -213,16 +218,22 @@ async fn register(app: &TestApp, email: &str, password: &[u8]) -> Reply {
         .expect("base64");
     let result =
         opaque::client_registration_finish(password, &state, &response, email).expect("завершение регистрации");
-    post_json(
+    let key = passmanager_sync_protocol::meta::metadata_key(&result.export_key);
+    let response = post_json(
         &app.router,
         "/v1/auth/register/finish",
         json!({ "email": email, "upload": b64(&result.upload), "deviceName": "", "platform": "test" }),
     )
-    .await
+    .await;
+    (response, key)
 }
 
 /// Вход по OPAQUE: `None` — ответ сервера на первом шаге не получен.
 async fn login(app: &TestApp, email: &str, password: &[u8]) -> Reply {
+    login_for(app, email, password, false).await
+}
+
+async fn login_for(app: &TestApp, email: &str, password: &[u8], web: bool) -> Reply {
     let (request, state) = opaque::client_login_start(password).expect("старт входа");
     let start = post_json(
         &app.router,
@@ -246,6 +257,20 @@ async fn login(app: &TestApp, email: &str, password: &[u8]) -> Reply {
             body: Bytes::from_static(b"{\"error\":{\"code\":\"unauthorized\"}}"),
         };
     };
+    if web {
+        let data = json!({"sessionId":session_id,"finalization":b64(&result.finalization)});
+        return send(
+            &app.router,
+            Method::POST,
+            "/account/api/login",
+            &[
+                ("content-type", "application/json".into()),
+                ("x-passmanager-web", "1".into()),
+            ],
+            data.to_string().into_bytes(),
+        )
+        .await;
+    }
     post_json(
         &app.router,
         "/v1/auth/login/finish",
@@ -787,4 +812,168 @@ async fn production_admin_assets_have_valid_paths_and_types() {
         }
     }
     assert_eq!(found, [true, true]);
+}
+
+#[tokio::test]
+async fn web_login_is_read_only_scoped_and_does_not_consume_a_device() {
+    let app = app_in(Some("pm_web")).await;
+    let email = "viewer@example.com";
+    let (reply, key) = register_with_key(&app, email, PASSWORD).await;
+    let reply = reply.json();
+    let access = reply["accessToken"].as_str().unwrap();
+    let name = passmanager_sync_protocol::meta::encrypt_name(&key, b"vault", "Рабочая база");
+    let vault = create_vault(&app, access, b"private-blob", &name).await;
+    let other = account(&app).await;
+    create_vault(&app, &other.0, b"second-blob", "another-account").await;
+
+    let login = login_for(&app, email, PASSWORD, true).await;
+    assert_eq!(login.status, StatusCode::NO_CONTENT, "{:?}", login.body);
+    let cookie = login.headers["set-cookie"].to_str().unwrap();
+    for flag in [
+        "HttpOnly",
+        "SameSite=Strict",
+        "Secure",
+        "Path=/account/api;",
+        "Max-Age=900",
+    ] {
+        assert!(cookie.contains(flag));
+    }
+    let cookie = cookie.split(';').next().unwrap();
+    let headers = [("cookie", cookie.to_string()), ("x-passmanager-web", "1".to_string())];
+    let path = "/account/api/overview";
+    assert_eq!(
+        send(&app.router, Method::GET, path, &headers[1..], vec![]).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    let view = send(&app.router, Method::GET, path, &headers, vec![]).await;
+    assert_eq!(view.headers["cache-control"], "no-store");
+    let data = view.json();
+    assert_eq!(data["email"], email);
+    assert_eq!(data["devices"].as_array().unwrap().len(), 1);
+    assert_eq!(data["vaults"].as_array().unwrap().len(), 1);
+    assert_eq!(data["vaults"][0]["name"], name);
+    for secret in [
+        "another-account",
+        "private-blob",
+        "deviceToken",
+        "accessToken",
+        "Рабочая база",
+    ] {
+        assert!(!data.to_string().contains(secret));
+    }
+    assert_eq!(
+        send(
+            &app.router,
+            Method::GET,
+            &format!("/v1/vaults/{vault}/blob"),
+            &headers,
+            vec![]
+        )
+        .await
+        .status,
+        StatusCode::UNAUTHORIZED
+    );
+    let logout = "/account/api/logout";
+    assert_eq!(
+        send(&app.router, Method::POST, logout, &headers[..1], vec![])
+            .await
+            .status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        send(&app.router, Method::POST, logout, &headers, vec![]).await.status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        send(&app.router, Method::GET, path, &headers, vec![]).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn expired_web_session_is_rejected_before_background_cleanup() {
+    let app = app_in(Some("pm_web_expired")).await;
+    let email = unique_email();
+    register(&app, &email, PASSWORD).await;
+    let login = login_for(&app, &email, PASSWORD, true).await;
+    let cookie = login.headers["set-cookie"].to_str().unwrap().split(';').next().unwrap();
+    let headers = [("cookie", cookie.to_string()), ("x-passmanager-web", "1".into())];
+    let path = "/account/api/overview";
+    let mut cross_site = headers.to_vec();
+    cross_site.push(("sec-fetch-site", "cross-site".into()));
+    assert_eq!(
+        send(&app.router, Method::GET, path, &cross_site, vec![]).await.status,
+        StatusCode::FORBIDDEN
+    );
+    sqlx::query("UPDATE web_sessions SET expires_at = now() - interval '1 minute'")
+        .execute(&app.state.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        send(&app.router, Method::GET, path, &headers, vec![]).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    db::delete_expired_tokens(&app.state.pool).await.unwrap();
+    let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM web_sessions")
+        .fetch_one(&app.state.pool)
+        .await
+        .unwrap();
+    assert_eq!(remaining, 0);
+}
+
+#[tokio::test]
+async fn web_login_respects_disabled_ui_and_email_verification() {
+    let app = app_in(Some("pm_web_disabled")).await;
+    let email = unique_email();
+    register(&app, &email, PASSWORD).await;
+    let mut settings = Settings::default();
+    settings.features.web_ui = false;
+    settings.save(&app.state.pool).await.unwrap();
+    let reply = login_for(&app, &email, PASSWORD, true).await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN);
+    assert!(!reply.headers.contains_key("set-cookie"));
+    settings.features.web_ui = true;
+    settings.email_verification = true;
+    settings.save(&app.state.pool).await.unwrap();
+    sqlx::query("UPDATE users SET email_verified=false")
+        .execute(&app.state.pool)
+        .await
+        .unwrap();
+    let reply = login_for(&app, &email, PASSWORD, true).await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN);
+    assert!(!reply.headers.contains_key("set-cookie"));
+}
+
+#[tokio::test]
+#[ignore = "requires a Vite build in WEB_TEST_DIST"]
+async fn public_site_serves_only_its_pages_and_assets_even_with_separate_admin() {
+    let mut app = app().await;
+    let config = std::sync::Arc::make_mut(&mut app.state.config);
+    config.web_static_dir = std::env::var("WEB_TEST_DIST").expect("build web first").into();
+    config.admin_bind = Some("127.0.0.1:0".parse().unwrap());
+    let assets = config.web_static_dir.join("assets");
+    let router = router(app.state);
+    for path in ["/", "/account/"] {
+        let page = get(&router, path, None).await;
+        assert_eq!(page.status, StatusCode::OK);
+        let csp = page.headers["content-security-policy"].to_str().unwrap();
+        assert!(csp.contains("frame-ancestors 'none'") && !csp.contains("unsafe-inline"));
+        let html = String::from_utf8(page.body.to_vec()).unwrap();
+        assert!(html.contains("src=\"/assets/"));
+        for url in html.split('"').filter(|s| s.starts_with("/assets/")) {
+            assert_eq!(get(&router, url, None).await.status, StatusCode::OK);
+        }
+    }
+    let wasm = std::fs::read_dir(assets)
+        .unwrap()
+        .flatten()
+        .map(|file| file.file_name().to_string_lossy().into_owned())
+        .find(|s| s.ends_with(".wasm"))
+        .unwrap();
+    let module = get(&router, &format!("/assets/{wasm}"), None).await;
+    assert_eq!(module.headers["content-type"], "application/wasm");
+    assert!(module.body.starts_with(b"\0asm"));
+    for path in ["/v1/unknown", "/admin/", "/account/api/unknown", "/web/auth/Cargo.toml"] {
+        assert_eq!(get(&router, path, None).await.status, StatusCode::NOT_FOUND);
+    }
 }

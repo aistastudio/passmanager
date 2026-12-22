@@ -1,0 +1,19 @@
+[package]
+name = "passmanager-web-auth"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+base64 = "0.22"
+getrandom = { version = "0.4", features = ["wasm_js"] }
+passmanager-sync-protocol = { path = "../../sync-protocol" }
+wasm-bindgen = "=0.2.114"
+zeroize = { version = "1", features = ["derive"] }
+
+[profile.release]
+lto = true
+strip = true

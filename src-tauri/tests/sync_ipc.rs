@@ -1,7 +1,7 @@
 //! Сквозная проверка команд синхронизации через настоящий IPC: аккаунт, привязка,
 //! отправка, устройства, выход. Команды работают против живого сервера.
 //!
-//! Нужен Postgres: `docker compose up -d postgres`.
+//! Нужна отдельная тестовая PostgreSQL, см. server/README.md.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -64,7 +64,7 @@ async fn harness() -> Harness {
     let url = std::env::var("DATABASE_URL").unwrap_or_else(|_| DEFAULT_DATABASE_URL.to_string());
     let pool = db::connect(&url)
         .await
-        .expect("Postgres недоступен: запустите docker compose up -d postgres");
+        .expect("Тестовая PostgreSQL недоступна, проверьте DATABASE_URL");
     db::migrate(&pool).await.expect("миграции");
 
     let server_dir = tempfile::tempdir().expect("папка сервера");
@@ -80,6 +80,7 @@ async fn harness() -> Harness {
         admin_session_ttl: Duration::from_secs(1800),
         admin_rp_id: "localhost".to_string(),
         admin_rp_origin: "http://localhost:8787".to_string(),
+        web_static_dir: server_dir.path().join("web"),
         admin_static_dir: server_dir.path().join("admin"),
         public_url: None,
     };

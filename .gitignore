@@ -1,3 +1,10 @@
+# Local deployment settings and storage
+.env
+.env.*
+!.env.example
+/data/
+/server/data/
+
 # Logs
 logs
 *.log
@@ -25,3 +32,6 @@ target/
 *.njsproj
 *.sln
 *.sw?
+
+# wasm-bindgen output for the public site
+/web/generated/

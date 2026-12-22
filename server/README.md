@@ -1,6 +1,6 @@
 # Сервер синхронизации Passmanager
 
-Этап 1: аккаунты OPAQUE, устройства, квоты тарифов, журнал и админ-панель.
+Сервер обслуживает сайт, личный кабинет, API синхронизации и панель администратора.
 Содержимое баз и названия сервер не расшифровывает: он хранит зашифрованные файлы KDBX
 и шифротексты названий.
 
@@ -10,12 +10,64 @@
 
 Сохраните копии KDBX, резервную копию PostgreSQL и хранилища объектов. Для новой версии используйте отдельную пустую БД и отдельное хранилище объектов. Создайте аккаунт и заново привяжите локальные файлы. Сохраните старый сервер и его резервные копии до проверки переноса.
 
-## Запуск
+## Docker Compose
+
+Команды выполняются в корне репозитория. Достаточно Docker с BuildKit и Compose. Dockerfile собирает Linux-бинарник, клиент OPAQUE для WebAssembly, сайт и панель администратора. В итоговом образе приложение запускается от непривилегированного пользователя.
 
 ```bash
-docker compose up -d postgres minio minio-init
+docker compose up -d --build
+docker compose ps -a
+docker compose logs --tail=80 server
+curl -fsS http://localhost:18787/v1/health
+```
 
-# Статические файлы админ-панели
+Дождитесь `healthy` у `server`, `postgres` и `minio`. Задача `minio-init` создаёт бакет и завершается с кодом 0. Повторный запуск сохраняет его содержимое. Откройте [сайт](http://localhost:18787/) или [кабинет](http://localhost:18787/account/). В настольном приложении укажите адрес `http://localhost:18787` в разделе «Облако».
+
+Для первого администратора замените пример адреса своим и выполните
+
+```bash
+docker compose exec server passmanager-sync-server admin add admin@example.com --role admin
+```
+
+Зарегистрируйте passkey в [панели](http://localhost:18787/admin/) с полученным одноразовым токеном. Не публикуйте его.
+
+### Настройки и данные
+
+- По умолчанию Compose слушает только `127.0.0.1:18787`. PostgreSQL и MinIO доступны внутри сети проекта. Для другого порта задайте `PASSMANAGER_PORT` в `.env`.
+- Стандартные пароли подходят для локальной разработки. Для новой постоянной установки скопируйте `.env.example` в `.env`, замените оба пароля разными случайными значениями до первого запуска. Для существующего тома PostgreSQL изменение переменной не меняет пароль уже созданной роли. Сохраните действующие реквизиты при обновлении.
+- Для внешнего доступа поставьте перед сервером HTTPS-прокси. В `.env` укажите `PUBLIC_URL` и `ADMIN_RP_ORIGIN` с протоколом HTTPS, а в `ADMIN_RP_ID` только домен. Проксируйте пути без изменения префиксов, ограничьте доступ к `/admin/`. При необходимости настройте SMTP до включения подтверждения почты.
+- Метаданные, учётные записи и ключи сервера находятся в `postgres-data`, файлы в `minio-data`. Перед обновлением сделайте согласованную резервную копию обоих томов. Команда `docker compose down` сохраняет данные. Параметр `-v` удаляет тома.
+- Для запуска локального Rust-клиента с отдельной инфраструктурой используйте дополнительный файл `docker-compose.dev.yml`. Он публикует порты PostgreSQL и MinIO только на loopback. Их можно переопределить через `POSTGRES_PORT`, `MINIO_PORT` и `MINIO_CONSOLE_PORT`.
+
+## Сайт и личный кабинет
+
+Сервер отдаёт лендинг по пути `/`, личный кабинет по `/account/` и панель администратора по `/admin/`. Кабинет показывает почту, активные устройства, синхронизируемые базы, размеры, версии и время обновления. Аккаунт создаётся в разделе «Облако» настольного приложения. Для новых установок кабинет включён. Если в настройках ранее сохранено `features.webUi=false`, включите «Веб-интерфейс» в панели администратора.
+
+Для входа нужен пароль облачного аккаунта. Web Worker выполняет OPAQUE через WebAssembly из общего `sync-protocol` и расшифровывает названия баз и устройств. После обновления страницы сессия сохраняется, а названия скрываются до повторного входа. Мастер-пароль и содержимое KDBX сайту недоступны.
+
+Веб-сессия действует 15 минут и не расходует квоту устройств. Для кабинета нужны HTTPS, cookie и WebAssembly. Для локальной проверки используйте `http://localhost:8787/`. Прокси должен отдавать сайт, `/assets/`, `/account/` и `/v1/` с одного источника. Сессионная cookie ограничена путём `/account/api` и имеет флаги HttpOnly, SameSite=Strict и Secure. Миграция `0004_web_sessions.sql` добавляет таблицу с хешами токенов.
+
+### Сборка комплекта
+
+Из корня репозитория выполните команды ниже. Установка Rust-цели и wasm-bindgen нужна только на машине сборки.
+
+```bash
+pnpm install --frozen-lockfile
+pnpm --dir admin install --frozen-lockfile
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.114 --locked --root ./server/target/web-tools
+pnpm build:server
+```
+
+Команда печатает путь к папке сборки и архиву для текущей платформы. Распакуйте архив в отдельную папку, задайте `DATABASE_URL` и запустите `./start.sh`. Укажите постоянное хранилище объектов через `BLOB_FS_ROOT` или S3. При локальном запуске по умолчанию файлы сохраняются в `./data/blobs` относительно рабочего каталога. Для пересборки одного сайта используйте `pnpm build:web`.
+
+## Запуск из исходников
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d postgres minio minio-init
+
+# После установки зависимостей из раздела «Сборка комплекта»
+pnpm build:web
 cd admin && pnpm install && pnpm build && cd ..
 
 cd server
@@ -28,7 +80,7 @@ S3_SECRET_KEY=passmanager-secret \
 BIND=127.0.0.1:18787 \
 ADMIN_RP_ID=localhost \
 ADMIN_RP_ORIGIN='http://localhost:18787' \
-ADMIN_STATIC_DIR=../admin/dist \
+WEB_STATIC_DIR=../web/dist ADMIN_STATIC_DIR=../admin/dist \
 cargo run
 ```
 
@@ -46,9 +98,10 @@ cargo run
 | `ACCESS_TOKEN_TTL_SECS` | время жизни токена доступа (по умолчанию 15 минут) |
 | `ADMIN_SESSION_TTL_SECS` | время жизни сессии администратора (по умолчанию 30 минут) |
 | `ADMIN_RP_ID`, `ADMIN_RP_ORIGIN` | идентификатор и адрес, на которых браузер регистрирует passkey |
+| `WEB_STATIC_DIR` | файлы лендинга и кабинета, по умолчанию `./web/dist` |
 | `ADMIN_STATIC_DIR` | папка со статическими файлами панели |
 | `PUBLIC_URL` | публичный адрес сервера для писем |
-| `OPAQUE_SETUP`, `EMAIL_PEPPER`, `EMAIL_KEY` | секреты в Base64; если не заданы, создаются один раз и хранятся в таблице `server_secrets` |
+| `OPAQUE_SETUP` | необязательный ключевой материал в Base64 для запуска из исходников. По умолчанию генерируется однократно и хранится вместе с секретами почты в таблице `server_secrets` |
 | `SMTP_HOST`, `SMTP_PORT` | сервер SMTP с TLS с начала соединения, по умолчанию порт 465 |
 | `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_FROM` | реквизиты SMTP и адрес отправителя |
 
@@ -94,11 +147,18 @@ cargo run -- admin list
 
 ## Тесты
 
+Для сквозной проверки на **отдельном локальном стенде** с открытой регистрацией без подтверждения почты запустите команду ниже. Тест проверит три страницы и JS, создаст временный аккаунт, загрузит зашифрованную KDBX в MinIO, скачает её вторым клиентом и удалит тестовый аккаунт.
+
+```bash
+PASSMANAGER_TEST_PORT=18787 cargo test --locked --manifest-path src-tauri/Cargo.toml --test sync compose_site_and_vault_roundtrip -- --ignored --exact
+```
+
 В корне проекта установите зависимости через `pnpm install --frozen-lockfile` и `pnpm --dir admin install --frozen-lockfile`. Укажите в `DATABASE_URL` отдельную тестовую БД PostgreSQL. Скрипт `./scripts/check.sh` проверяет в том числе раздачу JS и CSS из production-сборки по адресам в HTML. Для серверного прогона отдельно выполните следующие команды из корня проекта.
 
 ```bash
 pnpm --dir admin build
-ADMIN_TEST_DIST="$PWD/admin/dist" cargo test --locked --manifest-path server/Cargo.toml -- --include-ignored
+pnpm build:web
+WEB_TEST_DIST="$PWD/web/dist" ADMIN_TEST_DIST="$PWD/admin/dist" cargo test --locked --manifest-path server/Cargo.toml -- --include-ignored
 ```
 
 Тесты создают и удаляют схемы, используют временные файлы и тестовый почтовый канал. Не указывайте рабочую БД.

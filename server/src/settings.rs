@@ -48,7 +48,7 @@ impl Default for Features {
     fn default() -> Self {
         Self {
             passkey_login: false,
-            web_ui: false,
+            web_ui: true,
             mobile_sync: false,
             two_factor: false,
         }
@@ -173,8 +173,10 @@ mod tests {
         settings.rate_limits.auth_per_minute = 0;
         assert!(settings.validate().is_err());
 
-        let mut settings = Settings::default();
-        settings.default_plan = "план с пробелами".into();
+        let settings = Settings {
+            default_plan: "план с пробелами".into(),
+            ..Settings::default()
+        };
         assert!(settings.validate().is_err());
     }
 
