@@ -1,113 +1,10 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import {
-  ArrowLeft,
-  ArrowRight,
-  Cloud,
-  Eye,
-  EyeOff,
-  FolderLock,
-  Laptop,
-  LockKeyhole,
-  LogOut,
-  Monitor,
-} from "lucide-react";
+import { ArrowLeft, Cloud, FolderLock, Laptop, LogOut, Monitor } from "lucide-react";
 import { Brand } from "../Brand";
-import { api, ApiError, overview, type Overview } from "./api";
+import { api, ApiError, overview, registrationOpen, type Overview } from "./api";
+import { AuthForm } from "./AuthForm";
 
-function LoginForm({ onSuccess, notice }: { onSuccess: (account: Overview) => void; notice: string }) {
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const [visible, show] = useState(false);
-  const task = useRef<Worker | null>(null);
-  useEffect(() => () => task.current?.terminate(), []);
-  function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (busy) return;
-    const form = event.currentTarget;
-    const input = form.elements.namedItem("password") as HTMLInputElement;
-    const email = (form.elements.namedItem("email") as HTMLInputElement).value.trim();
-    setBusy(true);
-    setError("");
-    show(false);
-    function finish(message: string) {
-      task.current?.terminate();
-      task.current = null;
-      setBusy(false);
-      setError(message);
-      if (message) requestAnimationFrame(() => input.focus());
-    }
-    try {
-      const worker = new Worker(new URL("./login.worker.ts", import.meta.url), { type: "module" });
-      task.current = worker;
-      worker.onmessage = ({ data }) => {
-        finish(data.error || "");
-        if (data.account) onSuccess(data.account);
-      };
-      worker.onerror = () => finish("Не удалось загрузить модуль входа. Обновите страницу.");
-      worker.postMessage({ email, password: input.value });
-    } catch {
-      finish("Не удалось запустить модуль входа. Обновите страницу.");
-    } finally {
-      input.value = "";
-    }
-  }
-  return (
-    <div className="login-box">
-      <span className="avatar">
-        <LockKeyhole size={23} />
-      </span>
-      <h1>Личный кабинет</h1>
-      <p>Войдите с паролем облачного аккаунта. Мастер-пароль базы здесь не нужен.</p>
-      <form onSubmit={submit} method="post" aria-busy={busy}>
-        <label htmlFor="email">Электронная почта</label>
-        <input
-          required
-          disabled={busy}
-          type="email"
-          autoComplete="username"
-          spellCheck={false}
-          name="email"
-          id="email"
-          maxLength={254}
-          placeholder="name@example.com"
-        />
-        <label htmlFor="password">Пароль аккаунта</label>
-        <div className="password">
-          <input
-            required
-            disabled={busy}
-            type={visible ? "text" : "password"}
-            autoComplete="current-password"
-            spellCheck={false}
-            id="password"
-            name="password"
-          />
-          <button
-            className="icon-btn"
-            type="button"
-            disabled={busy}
-            onClick={() => show(!visible)}
-            aria-label={visible ? "Скрыть пароль" : "Показать пароль"}
-          >
-            {visible ? <EyeOff size={19} /> : <Eye size={19} />}
-          </button>
-        </div>
-        {error ? <p role="alert">{error}</p> : notice && <p role="status">{notice}</p>}
-        <button className="btn primary" disabled={busy}>
-          {busy ? (
-            "Проверяем данные…"
-          ) : (
-            <>
-              Войти <ArrowRight size={17} />
-            </>
-          )}
-        </button>
-      </form>
-      <p className="tip">Создать аккаунт можно в разделе «Облако» настольного приложения.</p>
-    </div>
-  );
-}
 const date = (text: string) => new Date(text).toLocaleString("ru-RU", { dateStyle: "medium", timeStyle: "short" });
 const size = (n: number) =>
   n < 1024 ? n + " Б" : n < 1048576 ? (n / 1024).toFixed(1) + " КиБ" : (n / 1048576).toFixed(1) + " МиБ";
@@ -121,6 +18,15 @@ function Dashboard({ account, restored }: { account: Overview; restored: boolean
       </div>
       <h1>{account.email}</h1>
       <p>Содержимое баз доступно только в приложении Passmanager.</p>
+      {!account.devices.length && (
+        <div className="setup">
+          <h2>Подключите первый компьютер</h2>
+          <p>
+            В приложении откройте «Облако», укажите адрес сервера <strong>{location.origin}</strong> и войдите с этой
+            почтой и паролем аккаунта. Затем привяжите базу для синхронизации.
+          </p>
+        </div>
+      )}
       {restored && Boolean(account.devices.length + account.vaults.length) && (
         <p className="tip">Чтобы расшифровать названия после обновления страницы, выйдите и войдите снова.</p>
       )}
@@ -163,6 +69,7 @@ function Dashboard({ account, restored }: { account: Overview; restored: boolean
 
 function AccountPage() {
   const [account, setAccount] = useState<Overview | null>(null);
+  const [open, setOpen] = useState(false);
   const [restored, setRestored] = useState(false);
   const [loading, setLoading] = useState(true);
   const [notice, setNotice] = useState("");
@@ -186,13 +93,15 @@ function AccountPage() {
       }
       try {
         const data = await overview();
+        void registrationOpen().then(setOpen);
         // Нельзя показывать шифротексты как имена после перезагрузки вкладки.
         for (const entry of [...data.devices, ...data.vaults]) entry.name = "";
+        history.replaceState(null, "", "/account/");
         setRestored(true);
         setAccount(data);
       } catch (e) {
-        if (!(e instanceof ApiError && e.status === 401))
-          setProblem(e instanceof ApiError ? e.message : "Не удалось связаться с сервером.");
+        if (e instanceof ApiError && e.status === 401) setOpen(await registrationOpen());
+        else setProblem(e instanceof ApiError ? e.message : "Не удалось связаться с сервером.");
       } finally {
         setLoading(false);
       }
@@ -228,6 +137,7 @@ function AccountPage() {
     try {
       await api("/account/api/logout", {});
       channel.current?.postMessage("logout");
+      setOpen(await registrationOpen());
       setNotice("Вы вышли из аккаунта.");
       setProblem("");
     } catch {
@@ -267,7 +177,8 @@ function AccountPage() {
         ) : account ? (
           <Dashboard account={account} restored={restored} />
         ) : (
-          <LoginForm
+          <AuthForm
+            registrationOpen={open}
             notice={notice}
             onSuccess={(data) => {
               channel.current?.postMessage("login");

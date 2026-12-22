@@ -404,12 +404,84 @@ details p,
 .lists p {
   font-size: 15px;
 }
+.benefits {
+  display: grid;
+  grid-template-columns: 1.08fr 1fr;
+  align-items: center;
+  gap: 8%;
+  padding-block: 84px;
+  border-bottom: 1px solid var(--line);
+}
+.benefits .platform {
+  justify-content: flex-start;
+}
+.benefits p + p {
+  margin-top: 12px;
+}
+.benefits .actions {
+  flex-wrap: wrap;
+  row-gap: 4px;
+  margin-top: 24px;
+}
+.sample {
+  padding: 28px 32px;
+  border-radius: 18px;
+  border: 1px solid var(--line);
+  background: var(--wash);
+  font-size: 15px;
+}
+.sample-head {
+  color: var(--blue);
+  font-size: 16px;
+}
+.sample .between {
+  gap: 10px;
+}
+.sample span {
+  color: var(--text);
+  font-size: 13px;
+}
+.sample h3 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 17px;
+  margin: 20px 0 16px;
+  padding-top: 20px;
+  border-top: 1px solid var(--line);
+}
+.sample h3 svg {
+  color: var(--blue);
+}
+.sample small {
+  font-size: 13px;
+  line-height: 1.5;
+}
+.sample small + div {
+  margin-top: 16px;
+}
+.setup {
+  margin-top: 28px;
+  border-radius: 14px;
+  background: var(--tint);
+  padding: 22px;
+  overflow-wrap: anywhere;
+}
+.setup h2 {
+  font-size: 20px;
+  margin-bottom: 8px;
+}
+.setup strong {
+  color: var(--blue);
+  user-select: all;
+}
 .security {
   display: grid;
   grid-template-columns: 40% 1fr;
   gap: 6%;
   padding-block: 94px;
 }
+.benefits h2,
 .security h2 {
   font-size: 38px;
   line-height: 1.12;
@@ -459,6 +531,7 @@ details p {
   min-height: calc(100vh - 84px);
 }
 .login-box {
+  overflow-wrap: anywhere;
   padding: 36px;
   width: min(100%, 432px);
   font-size: 14px;
@@ -509,6 +582,21 @@ form [role="status"] {
 .tip {
   font-size: 13px;
   margin-top: 22px;
+}
+.login-box small {
+  font-size: 13px;
+  margin-top: 7px;
+}
+.login-box .btn + .btn {
+  margin-top: 10px;
+}
+.text-action {
+  color: var(--blue);
+  font-weight: 600;
+  min-height: 32px;
+}
+.text-action:hover {
+  text-decoration: underline;
 }
 .login-box .tip {
   border-top: 1px solid var(--line);
@@ -642,11 +730,13 @@ form [role="status"] {
   h3 {
     margin-top: 0;
   }
+  .benefits,
   .security,
   .lists {
     grid-template-columns: 1fr;
     gap: 32px;
   }
+  .benefits,
   .security {
     padding-block: 56px;
   }
@@ -712,6 +802,11 @@ form [role="status"] {
     font-size: 12px;
     padding: 10px;
   }
+  .sample {
+    padding: 20px;
+    font-size: 14px;
+  }
+  .benefits h2,
   .security h2 {
     font-size: 32px;
   }

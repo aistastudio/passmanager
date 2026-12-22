@@ -2,11 +2,33 @@ import init, { Login } from "../generated/auth";
 import { api, ApiError, overview } from "./api";
 
 // Argon2 выполняется вне основного потока. После расшифровки названий вкладка завершает worker.
-self.onmessage = async ({ data: { email, password } }: MessageEvent<{ email: string; password: string }>) => {
+interface Credentials {
+  email: string;
+  password: string;
+  register: boolean;
+}
+
+self.onmessage = async ({ data: { email, password, register } }: MessageEvent<Credentials>) => {
+  let created = false;
   let login: Login | undefined;
   try {
     await init();
     login = new Login();
+    if (register) {
+      const { response } = await api<{ response: string }>("/v1/auth/register/start", {
+        email,
+        request: login.register_start(password),
+      });
+      const { verificationRequired } = await api<{ verificationRequired: boolean }>("/account/api/register", {
+        email,
+        upload: login.register_finish(email, password, response),
+      });
+      created = true;
+      if (verificationRequired) {
+        self.postMessage({ verify: true });
+        return;
+      }
+    }
     const start = await api<{ response: string; sessionId: string }>("/v1/auth/login/start", {
       email,
       request: login.start(password),
@@ -29,9 +51,14 @@ self.onmessage = async ({ data: { email, password } }: MessageEvent<{ email: str
     for (const vault of account.vaults) vault.name = login.name("vault", vault.name) || "";
     self.postMessage({ account });
   } catch (e) {
+    if (e instanceof ApiError && e.code === "verification_required") {
+      self.postMessage({ verify: true });
+      return;
+    }
+    const error = e instanceof ApiError ? e.message : "Проверьте соединение и поддержку WebAssembly.";
     self.postMessage({
-      error:
-        e instanceof ApiError ? e.message : "Не удалось выполнить вход. Проверьте соединение и поддержку WebAssembly.",
+      error: created ? "Аккаунт создан. Войдите с новым паролем. " + error : error,
+      login: created || (register && e instanceof ApiError && e.status === 409),
     });
   } finally {
     login?.free();

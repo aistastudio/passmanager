@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use tower_http::services::{ServeDir, ServeFile};
 use uuid::Uuid;
 
-use crate::api_auth::{LoginFinish, authenticate, quotas_for, rate_limit, record_login};
+use crate::api_auth::{LoginFinish, authenticate, create_account, quotas_for, rate_limit, record_login};
 use crate::auth::ClientIp;
 use crate::error::{ApiError, ApiResult};
 use crate::settings::Settings;
@@ -25,6 +25,7 @@ const COOKIE: &str = "pm_web";
 pub fn router(state: &AppState) -> Router<AppState> {
     let dir = &state.config.web_static_dir;
     let api = Router::new()
+        .route("/account/api/register", post(register))
         .route("/account/api/login", post(login))
         .route("/account/api/overview", get(overview))
         .route("/account/api/logout", post(logout))
@@ -88,6 +89,25 @@ fn check_enabled(settings: &Settings) -> ApiResult<()> {
     Ok(())
 }
 
+#[derive(serde::Deserialize)]
+struct WebRegistration {
+    email: String,
+    upload: String,
+}
+
+async fn register(
+    State(state): State<AppState>,
+    client: Option<Extension<ClientIp>>,
+    Json(body): Json<WebRegistration>,
+) -> ApiResult<Json<Value>> {
+    let settings = Settings::load(&state.pool).await?;
+    check_enabled(&settings)?;
+    rate_limit(&state, &settings, client)?;
+    create_account(&state, &settings, &body.email, &body.upload).await?;
+    // Сессию выдаём только после отдельного входа с доказательством знания пароля.
+    Ok(Json(json!({"verificationRequired": settings.email_verification})))
+}
+
 async fn login(
     State(state): State<AppState>,
     client: Option<Extension<ClientIp>>,
@@ -99,9 +119,7 @@ async fn login(
     rate_limit(&state, &settings, client)?;
     let user = authenticate(&state, &body).await?;
     if settings.email_verification && !user.email_verified {
-        return Err(ApiError::Forbidden(
-            "Подтвердите почту в приложении и повторите вход".into(),
-        ));
+        return Err(ApiError::VerificationRequired);
     }
     record_login(&state, user.id, "web.login").await?;
     let token = tokens::generate_token();

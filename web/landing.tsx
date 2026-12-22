@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
   ArrowDown,
@@ -21,6 +21,7 @@ import {
   EyeOff,
 } from "lucide-react";
 import { Brand } from "./Brand";
+import { registrationOpen } from "./account/api";
 
 const examples = [
   {
@@ -160,22 +161,86 @@ const questions = [
     "Сервер хранит зашифрованные файлы и названия баз. Для синхронизации ему доступны размер файла, номер версии и время обновления. Мастер-пароль остаётся в приложении.",
   ],
   [
-    "Как создать аккаунт?",
-    "Откройте раздел «Облако» в приложении, укажите адрес этого сервера и выберите регистрацию. После регистрации войдите на сайте с почтой и паролем аккаунта, чтобы посмотреть подключённые устройства и базы.",
+    "Как подключить компьютер к облаку?",
+    "В приложении откройте «Облако», укажите адрес этого сайта и войдите с почтой и паролем аккаунта. Выберите базу для синхронизации. На втором компьютере войдите в тот же аккаунт и скачайте базу.",
   ],
 ];
 
+function SignupLink({ open }: { open: boolean }) {
+  return (
+    <a className="btn primary" href={open ? "/account/?register" : "/account/"}>
+      {open ? "Создать аккаунт" : "Войти в кабинет"} <ArrowRight size={18} />
+    </a>
+  );
+}
+
+function AccountPreview({ open }: { open: boolean }) {
+  return (
+    <section id="account" className="wrap benefits">
+      <div>
+        <div className="platform">
+          <Cloud size={18} /> Личный кабинет
+        </div>
+        <h2>Что уже в облаке?</h2>
+        <p>Проверьте, когда обновилась каждая база, какая версия хранится в облаке и сколько места она занимает.</p>
+        <p>В списке устройств видно, какие компьютеры подключены к аккаунту и когда каждый из них был активен.</p>
+        <p>Пароли и ключи открываются только в приложении. Для просмотра кабинета мастер-пароль не нужен.</p>
+        <div className="actions">
+          <SignupLink open={open} />
+          {open && (
+            <a className="link" href="/account/">
+              Уже есть аккаунт? Войти
+            </a>
+          )}
+        </div>
+      </div>
+      <div className="sample" role="group" aria-label="Пример личного кабинета с вымышленными данными">
+        <div className="between sample-head">
+          <strong>alex@example.com</strong>
+          <span>Пример</span>
+        </div>
+        <h3>
+          <FolderLock size={19} /> Базы
+        </h3>
+        <div className="between">
+          <strong>Рабочая база</strong>
+          <span>Версия 18</span>
+        </div>
+        <small>2,4 МиБ · Обновлена сегодня в 10:42</small>
+        <h3>
+          <Laptop size={19} /> Устройства
+        </h3>
+        <div className="between">
+          <strong>Личный ноутбук</strong>
+          <span>macOS</span>
+        </div>
+        <small>Последняя активность сегодня в 10:42</small>
+        <div className="between">
+          <strong>Рабочий ПК</strong>
+          <span>Windows</span>
+        </div>
+        <small>Последняя активность вчера в 18:20</small>
+      </div>
+    </section>
+  );
+}
+
 function Landing() {
+  const [open, setOpen] = useState(true);
+  useEffect(() => {
+    void registrationOpen().then(setOpen);
+  }, []);
   return (
     <>
       <header className="wrap between">
         <Brand />
         <nav>
           <a href="#features">Возможности</a>
+          <a href="#account">Личный кабинет</a>
           <a href="#security">Безопасность</a>
         </nav>
         <a className="btn quiet" href="/account/">
-          Личный кабинет <ArrowRight size={17} />
+          Войти <ArrowRight size={17} />
         </a>
       </header>
       <main>
@@ -193,11 +258,9 @@ function Landing() {
               Храните доступы к сайтам, серверам и сетевым устройствам в зашифрованной базе KeePass на своём компьютере.
             </p>
             <div className="actions">
-              <a className="btn primary" href="/account/">
-                Войти в кабинет <ArrowRight size={18} />
-              </a>
-              <a className="link" href="#features">
-                Возможности <ArrowDown size={16} />
+              <SignupLink open={open} />
+              <a className="link" href="#account">
+                Что даёт кабинет <ArrowDown size={16} />
               </a>
             </div>
           </div>
@@ -215,6 +278,7 @@ function Landing() {
             ))}
           </div>
         </section>
+        <AccountPreview open={open} />
         <section id="security" className="wrap security">
           <div>
             <Fingerprint size={34} className="accent" />

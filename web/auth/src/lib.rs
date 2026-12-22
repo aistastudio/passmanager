@@ -21,6 +21,26 @@ impl Login {
         }
     }
 
+    pub fn register_start(&mut self, password: String) -> Result<String, JsError> {
+        let password = Zeroizing::new(password);
+        let (request, state) = opaque::client_registration_start(password.as_bytes())?;
+        self.state = state;
+        Ok(STANDARD.encode(request))
+    }
+
+    pub fn register_finish(&mut self, email: &str, password: String, response: &str) -> Result<String, JsError> {
+        let password = Zeroizing::new(password);
+        let state = Zeroizing::new(std::mem::take(&mut self.state));
+        let mut result = opaque::client_registration_finish(
+            password.as_bytes(),
+            &state,
+            &STANDARD.decode(response)?,
+            &email::normalize(email)?,
+        )?;
+        result.export_key.zeroize();
+        Ok(STANDARD.encode(result.upload))
+    }
+
     pub fn start(&mut self, password: String) -> Result<String, JsError> {
         let password = Zeroizing::new(password);
         let (request, state) = opaque::client_login_start(password.as_bytes())?;

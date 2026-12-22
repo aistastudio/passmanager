@@ -204,6 +204,17 @@ async fn register(app: &TestApp, email: &str, password: &[u8]) -> Reply {
 }
 
 async fn register_with_key(app: &TestApp, email: &str, password: &[u8]) -> (Reply, [u8; 32]) {
+    let (upload, key) = registration_upload(app, email, password).await;
+    let response = post_json(
+        &app.router,
+        "/v1/auth/register/finish",
+        json!({ "email": email, "upload": upload, "deviceName": "", "platform": "test" }),
+    )
+    .await;
+    (response, key)
+}
+
+async fn registration_upload(app: &TestApp, email: &str, password: &[u8]) -> (String, [u8; 32]) {
     let (request, state) = opaque::client_registration_start(password).expect("старт регистрации");
     let start = post_json(
         &app.router,
@@ -219,13 +230,7 @@ async fn register_with_key(app: &TestApp, email: &str, password: &[u8]) -> (Repl
     let result =
         opaque::client_registration_finish(password, &state, &response, email).expect("завершение регистрации");
     let key = passmanager_sync_protocol::meta::metadata_key(&result.export_key);
-    let response = post_json(
-        &app.router,
-        "/v1/auth/register/finish",
-        json!({ "email": email, "upload": b64(&result.upload), "deviceName": "", "platform": "test" }),
-    )
-    .await;
-    (response, key)
+    (b64(&result.upload), key)
 }
 
 /// Вход по OPAQUE: `None` — ответ сервера на первом шаге не получен.
@@ -812,6 +817,101 @@ async fn production_admin_assets_have_valid_paths_and_types() {
         }
     }
     assert_eq!(found, [true, true]);
+}
+
+async fn web_register(app: &TestApp, payload: &Value) -> Reply {
+    send(
+        &app.router,
+        Method::POST,
+        "/account/api/register",
+        &[
+            ("content-type", "application/json".into()),
+            ("x-passmanager-web", "1".into()),
+        ],
+        payload.to_string().into_bytes(),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn web_registration_requires_login_and_leaves_first_device_for_desktop() {
+    let app = app_in(Some("pm_web_signup")).await;
+    let email = unique_email();
+    let (upload, _) = registration_upload(&app, &email, PASSWORD).await;
+    let payload = json!({"email":email, "upload":upload});
+    let reply = web_register(&app, &payload).await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.json(), json!({"verificationRequired":false}));
+    assert!(!reply.headers.contains_key("set-cookie"));
+    assert_eq!(web_register(&app, &payload).await.status, StatusCode::CONFLICT);
+    assert_eq!(
+        login_for(&app, &email, PASSWORD, true).await.status,
+        StatusCode::NO_CONTENT
+    );
+    let devices: i64 = sqlx::query_scalar("SELECT count(*) FROM devices")
+        .fetch_one(&app.state.pool)
+        .await
+        .unwrap();
+    assert_eq!(devices, 0);
+    let desktop = login(&app, &email, PASSWORD).await.json();
+    assert!(desktop["deviceToken"].is_string());
+}
+
+#[tokio::test]
+async fn web_registration_rechecks_policy_before_writing() {
+    let app = app_in(Some("pm_web_policy")).await;
+    let email = unique_email();
+    let (upload, _) = registration_upload(&app, &email, PASSWORD).await;
+    let payload = json!({"email":email, "upload":upload});
+    let missing_header = post_json(&app.router, "/account/api/register", payload.clone()).await;
+    assert_eq!(missing_header.status, StatusCode::FORBIDDEN);
+    let mut settings = Settings::default();
+    settings.features.web_ui = false;
+    settings.save(&app.state.pool).await.unwrap();
+    assert_eq!(web_register(&app, &payload).await.status, StatusCode::FORBIDDEN);
+    settings.features.web_ui = true;
+    settings.maintenance = true;
+    settings.save(&app.state.pool).await.unwrap();
+    assert_eq!(web_register(&app, &payload).await.status, StatusCode::FORBIDDEN);
+    settings.maintenance = false;
+    for mode in [RegistrationMode::Closed, RegistrationMode::Invite] {
+        settings.registration = mode;
+        settings.save(&app.state.pool).await.unwrap();
+        assert_eq!(web_register(&app, &payload).await.status, StatusCode::FORBIDDEN);
+    }
+    let users: i64 = sqlx::query_scalar("SELECT count(*) FROM users")
+        .fetch_one(&app.state.pool)
+        .await
+        .unwrap();
+    assert_eq!(users, 0);
+}
+
+#[tokio::test]
+async fn web_registration_verifies_email_before_issuing_session() {
+    let mut app = app_in(Some("pm_web_verify")).await;
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.state.mailer = std::sync::Arc::new(passmanager_sync_server::mail::Mailer::Channel(tx));
+    app.router = router(app.state.clone());
+    let mut settings = Settings::load(&app.state.pool).await.unwrap();
+    settings.email_verification = true;
+    settings.save(&app.state.pool).await.unwrap();
+    let email = unique_email();
+    let (upload, _) = registration_upload(&app, &email, PASSWORD).await;
+    let reply = web_register(&app, &json!({"email":email, "upload":upload})).await;
+    assert_eq!(reply.json(), json!({"verificationRequired":true}));
+    assert!(!reply.headers.contains_key("set-cookie"));
+    assert_eq!(rx.try_recv().unwrap().0, email);
+    let denied = login_for(&app, &email, PASSWORD, true).await;
+    assert_eq!(denied.code(), "verification_required");
+    assert!(!denied.headers.contains_key("set-cookie"));
+    let resent = post_json(&app.router, "/v1/auth/verify/resend", json!({"email":email})).await;
+    assert_eq!(resent.status, StatusCode::OK);
+    let (_, code) = rx.try_recv().unwrap();
+    let verified = post_json(&app.router, "/v1/auth/verify", json!({"email":email,"code":code})).await;
+    assert_eq!(verified.status, StatusCode::OK);
+    let session = login_for(&app, &email, PASSWORD, true).await;
+    assert_eq!(session.status, StatusCode::NO_CONTENT);
+    assert!(session.headers.contains_key("set-cookie"));
 }
 
 #[tokio::test]

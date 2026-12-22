@@ -261,12 +261,7 @@ async fn register_start(
     let settings = Settings::load(&state.pool).await?;
     rate_limit(&state, &settings, client)?;
 
-    if settings.maintenance {
-        return Err(ApiError::Forbidden("Сервер на обслуживании".into()));
-    }
-    if settings.registration != RegistrationMode::Open {
-        return Err(ApiError::Forbidden("Регистрация закрыта".into()));
-    }
+    check_registration(&settings)?;
 
     let address = email::normalize(&body.email).map_err(|e| ApiError::BadRequest(e.to_string()))?;
     let hash = email::hash(&address, &state.secrets.email_pepper);
@@ -292,18 +287,42 @@ async fn register_finish(
 ) -> ApiResult<Json<AuthTokens>> {
     let settings = Settings::load(&state.pool).await?;
     rate_limit(&state, &settings, client)?;
+    let (device_name, platform) = device_fields(&body.device_name, &body.platform)?;
+    let user = create_account(&state, &settings, &body.email, &body.upload).await?;
+    if settings.email_verification {
+        return Ok(Json(verification_required(&state)));
+    }
+    Ok(Json(
+        tokens_for(&state, &settings, user.id, &user.plan_id, &device_name, &platform).await?,
+    ))
+}
+
+fn check_registration(settings: &Settings) -> ApiResult<()> {
+    if settings.maintenance {
+        return Err(ApiError::Forbidden("Сервер на обслуживании".into()));
+    }
     if settings.registration != RegistrationMode::Open {
         return Err(ApiError::Forbidden("Регистрация закрыта".into()));
     }
 
-    let address = email::normalize(&body.email).map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    Ok(())
+}
+
+/// Общий шаг регистрации. Только настольный клиент затем запрашивает токены устройства.
+pub(crate) async fn create_account(
+    state: &AppState,
+    settings: &Settings,
+    email: &str,
+    upload: &str,
+) -> ApiResult<db::User> {
+    check_registration(settings)?;
+    let address = email::normalize(email).map_err(|e| ApiError::BadRequest(e.to_string()))?;
     let hash = email::hash(&address, &state.secrets.email_pepper);
     if settings.email_verification {
         state.mailer.ensure_enabled()?;
     }
-    let password_file = opaque::registration_finish(&decode(&body.upload)?)
+    let password_file = opaque::registration_finish(&decode(upload)?)
         .map_err(|_| ApiError::BadRequest("Некорректные данные регистрации".into()))?;
-    let (device_name, platform) = device_fields(&body.device_name, &body.platform)?;
 
     // Почта нужна для писем: хранится зашифрованной ключом сервера.
     let email_encrypted = meta::encrypt_name(&state.secrets.email_key, b"email", &address);
@@ -324,13 +343,9 @@ async fn register_finish(
         .map_err(ApiError::internal)?;
 
     if settings.email_verification {
-        send_code(&state, user.id, &address).await?;
-        return Ok(Json(verification_required(&state)));
+        send_code(state, user.id, &address).await?;
     }
-
-    Ok(Json(
-        tokens_for(&state, &settings, user.id, &user.plan_id, &device_name, &platform).await?,
-    ))
+    Ok(user)
 }
 
 // --- Вход ---

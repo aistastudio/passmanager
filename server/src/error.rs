@@ -13,6 +13,8 @@ pub enum ApiError {
     Unauthorized(String),
     #[error("{0}")]
     Forbidden(String),
+    #[error("Подтвердите почту и повторите вход")]
+    VerificationRequired,
     #[error("{0}")]
     NotFound(String),
     /// Ревизия клиента устарела: в ответе передаётся текущая ревизия сервера.
@@ -57,6 +59,7 @@ impl IntoResponse for ApiError {
         let (status, code, current_revision) = match &self {
             Self::BadRequest(_) => (StatusCode::BAD_REQUEST, "bad_request", None),
             Self::Unauthorized(_) => (StatusCode::UNAUTHORIZED, "unauthorized", None),
+            Self::VerificationRequired => (StatusCode::FORBIDDEN, "verification_required", None),
             Self::Forbidden(_) => (StatusCode::FORBIDDEN, "forbidden", None),
             Self::NotFound(_) => (StatusCode::NOT_FOUND, "not_found", None),
             Self::Conflict { current_revision } => (StatusCode::CONFLICT, "conflict", Some(*current_revision)),
