@@ -66,6 +66,17 @@ export function useVaultStore() {
         }
         return result;
       });
+    } catch (cause) {
+      // После замены KDBX нельзя показывать снимок предыдущей ревизии.
+      if (current === epoch.current) {
+        setSnapshots((previous) => {
+          if (!changed) return {};
+          const next = { ...previous };
+          for (const id of changed) delete next[id];
+          return next;
+        });
+      }
+      throw cause;
     } finally {
       if (current === epoch.current) setLoading(false);
     }
@@ -117,8 +128,8 @@ export function useVaultStore() {
   );
 
   const lock = useCallback(
-    async (id: string) => {
-      const info = await api.lockVault(id);
+    async (id: string, discardChanges = false) => {
+      const info = await api.lockVault(id, discardChanges);
       epoch.current++;
       setLoading(false);
       setVaultInfo(info);
@@ -126,8 +137,8 @@ export function useVaultStore() {
     [setVaultInfo],
   );
 
-  const lockAll = useCallback(async () => {
-    setVaults(await api.lockAllVaults());
+  const lockAll = useCallback(async (discardChanges = false) => {
+    setVaults(await api.lockAllVaults(discardChanges));
     epoch.current++;
     setLoading(false);
     setSnapshots({});

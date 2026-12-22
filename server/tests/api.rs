@@ -990,6 +990,380 @@ async fn web_login_is_read_only_scoped_and_does_not_consume_a_device() {
     );
 }
 
+fn web_cookie(reply: &Reply) -> String {
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{:?}", reply.body);
+    reply.headers["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .into()
+}
+
+async fn web_security_post(app: &TestApp, cookie: &str, path: &str, body: Value) -> Reply {
+    send(
+        &app.router,
+        Method::POST,
+        path,
+        &[
+            ("cookie", cookie.into()),
+            ("content-type", "application/json".into()),
+            ("x-passmanager-web", "1".into()),
+        ],
+        body.to_string().into_bytes(),
+    )
+    .await
+}
+
+async fn security_proof(app: &TestApp, cookie: &str, email: &str, action: Value) -> Value {
+    let (request, state) = opaque::client_login_start(PASSWORD).unwrap();
+    let start = web_security_post(
+        app,
+        cookie,
+        "/account/api/security/start",
+        json!({"request":b64(&request),"action":action}),
+    )
+    .await;
+    assert_eq!(start.status, StatusCode::OK, "{:?}", start.body);
+    let response = start.json();
+    let data = STANDARD.decode(response["response"].as_str().unwrap()).unwrap();
+    let result = opaque::client_login_finish(PASSWORD, &state, &data, email).unwrap();
+    json!({"challengeId":response["challengeId"],"finalization":b64(&result.finalization)})
+}
+
+async fn web_overview(app: &TestApp, cookie: &str) -> Reply {
+    send(
+        &app.router,
+        Method::GET,
+        "/account/api/overview",
+        &[("cookie", cookie.into()), ("x-passmanager-web", "1".into())],
+        vec![],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn web_login_history_is_limited_to_own_successful_authentications() {
+    let app = app_in(Some("pm_web_login_history")).await;
+    let email = unique_email();
+    let registered = register(&app, &email, PASSWORD).await.json();
+    let user_id: Uuid = serde_json::from_value(registered["userId"].clone()).unwrap();
+    assert_eq!(login(&app, &email, PASSWORD).await.status, StatusCode::OK);
+    let cookie = web_cookie(&login_for(&app, &email, PASSWORD, true).await);
+    let initial = web_overview(&app, &cookie).await.json();
+    let history = initial["logins"].as_array().unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0]["type"], "web");
+    assert_eq!(history[1]["type"], "app");
+
+    // Более новые события других пользователей и других видов не должны
+    // вытеснять собственные входы из десяти возвращаемых записей.
+    let other = register(&app, &unique_email(), PASSWORD).await.json();
+    let other_id: Uuid = serde_json::from_value(other["userId"].clone()).unwrap();
+    for (actor, event) in [
+        (other_id, "auth.login"),
+        (other_id, "web.login"),
+        (user_id, "auth.login_failed"),
+        (user_id, "web.security_failed"),
+        (user_id, "web.device_revoke"),
+    ] {
+        sqlx::query(
+            "INSERT INTO audit_log (user_id, action, details, created_at)
+             VALUES ($1, $2, $3, now() + interval '1 day')",
+        )
+        .bind(actor)
+        .bind(event)
+        .bind(json!({"private":"never-disclose-event"}))
+        .execute(&app.state.pool)
+        .await
+        .unwrap();
+    }
+    for index in 1..=12_i64 {
+        sqlx::query(
+            "INSERT INTO audit_log (user_id, action, details, created_at)
+             VALUES ($1, $2, $3, now() + make_interval(secs => $4))",
+        )
+        .bind(user_id)
+        .bind(if index % 2 == 0 { "auth.login" } else { "web.login" })
+        .bind(json!({"private":"never-disclose-details"}))
+        .bind(index * 60)
+        .execute(&app.state.pool)
+        .await
+        .unwrap();
+    }
+    let reply = web_overview(&app, &cookie).await;
+    assert_eq!(reply.status, StatusCode::OK);
+    let payload = reply.json();
+    let history = payload["logins"].as_array().unwrap();
+    assert_eq!(history.len(), 10);
+    for (index, item) in history.iter().enumerate() {
+        assert_eq!(item["type"], if index % 2 == 0 { "app" } else { "web" });
+        assert_eq!(item.as_object().unwrap().len(), 2);
+        assert!(item["date"].is_string());
+    }
+    assert!(history.windows(2).all(|pair| {
+        let newer = chrono::DateTime::parse_from_rfc3339(pair[0]["date"].as_str().unwrap()).unwrap();
+        let older = chrono::DateTime::parse_from_rfc3339(pair[1]["date"].as_str().unwrap()).unwrap();
+        newer > older
+    }));
+    assert!(!payload.to_string().contains("never-disclose"));
+}
+
+#[tokio::test]
+async fn web_security_reauth_is_one_time_scoped_and_revokes_own_devices_only() {
+    let app = app_in(Some("pm_web_security")).await;
+    let mut settings = Settings::default();
+    settings.rate_limits.auth_per_minute = 100;
+    settings.save(&app.state.pool).await.unwrap();
+    let email = unique_email();
+    let first = register(&app, &email, PASSWORD).await.json();
+    let second = login(&app, &email, PASSWORD).await.json();
+    let other_email = unique_email();
+    let other = register(&app, &other_email, PASSWORD).await.json();
+    let a = web_cookie(&login_for(&app, &email, PASSWORD, true).await);
+    let b = web_cookie(&login_for(&app, &email, PASSWORD, true).await);
+    let c = web_cookie(&login_for(&app, &other_email, PASSWORD, true).await);
+    let overview = web_overview(&app, &a).await.json();
+    assert_eq!(overview["devices"].as_array().unwrap().len(), 2);
+    assert_eq!(overview["devices"][0]["id"], first["deviceId"]);
+    let route = "/account/api/security/finish";
+    let action = json!({"type":"revokeDevice","id":first["deviceId"]});
+
+    let proof = security_proof(&app, &a, &email, action.clone()).await;
+    // Ни другая учётная запись, ни другая сессия того же пользователя не подходят.
+    for cookie in [&b, &c] {
+        assert_eq!(
+            web_security_post(&app, cookie, route, proof.clone()).await.status,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        post_json(&app.router, route, proof.clone()).await.status,
+        StatusCode::FORBIDDEN
+    );
+    let invalid = web_security_post(
+        &app,
+        &a,
+        route,
+        json!({
+            "challengeId":proof["challengeId"], "finalization":b64(&[0_u8; 64])
+        }),
+    )
+    .await;
+    assert_eq!(invalid.status, StatusCode::UNAUTHORIZED);
+    // Даже некорректный ответ расходует вызов.
+    assert_eq!(
+        web_security_post(&app, &a, route, proof).await.status,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        get(&app.router, "/v1/vaults", first["accessToken"].as_str())
+            .await
+            .status,
+        StatusCode::OK
+    );
+
+    let foreign = security_proof(&app, &a, &email, json!({"type":"revokeDevice","id":other["deviceId"]})).await;
+    assert_eq!(
+        web_security_post(&app, &a, route, foreign).await.status,
+        StatusCode::NOT_FOUND
+    );
+    let proof = security_proof(&app, &a, &email, action).await;
+    let revoked = web_security_post(&app, &a, route, proof.clone()).await;
+    assert_eq!(revoked.status, StatusCode::NO_CONTENT);
+    assert!(!revoked.headers.contains_key("set-cookie"));
+    assert_eq!(
+        web_security_post(&app, &a, route, proof).await.status,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        get(&app.router, "/v1/vaults", first["accessToken"].as_str())
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        get(&app.router, "/v1/vaults", second["accessToken"].as_str())
+            .await
+            .status,
+        StatusCode::OK
+    );
+    let refresh = send(
+        &app.router,
+        Method::POST,
+        "/v1/auth/refresh",
+        &[(
+            "authorization",
+            format!("Bearer {}", first["deviceToken"].as_str().unwrap()),
+        )],
+        vec![],
+    )
+    .await;
+    assert_eq!(refresh.status, StatusCode::UNAUTHORIZED);
+    let proof = security_proof(&app, &a, &email, json!({"type":"revokeDevices"})).await;
+    assert_eq!(
+        web_security_post(&app, &a, route, proof).await.status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(web_overview(&app, &a).await.json()["devices"], json!([]));
+    assert_eq!(
+        get(&app.router, "/v1/vaults", second["accessToken"].as_str())
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        get(&app.router, "/v1/vaults", other["accessToken"].as_str())
+            .await
+            .status,
+        StatusCode::OK
+    );
+
+    let audit: Vec<String> = sqlx::query_scalar(
+        "SELECT action FROM audit_log WHERE action IN ('web.device_revoke', 'web.devices_revoke') ORDER BY id",
+    )
+    .fetch_all(&app.state.pool)
+    .await
+    .unwrap();
+    assert_eq!(audit, ["web.device_revoke", "web.devices_revoke"]);
+}
+
+#[tokio::test]
+async fn web_logout_all_invalidates_only_web_sessions_and_expired_challenges() {
+    let app = app_in(Some("pm_web_logout_all")).await;
+    let email = unique_email();
+    let device = register(&app, &email, PASSWORD).await.json();
+    let other_email = unique_email();
+    register(&app, &other_email, PASSWORD).await;
+    let a = web_cookie(&login_for(&app, &email, PASSWORD, true).await);
+    let b = web_cookie(&login_for(&app, &email, PASSWORD, true).await);
+    let c = web_cookie(&login_for(&app, &other_email, PASSWORD, true).await);
+    let route = "/account/api/security/finish";
+
+    let proof = security_proof(&app, &a, &email, json!({"type":"logoutAll"})).await;
+    sqlx::query("UPDATE web_security_challenges SET expires_at = now() - interval '1 second'")
+        .execute(&app.state.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        web_security_post(&app, &a, route, proof).await.status,
+        StatusCode::BAD_REQUEST
+    );
+    db::delete_expired_tokens(&app.state.pool).await.unwrap();
+    let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM web_security_challenges")
+        .fetch_one(&app.state.pool)
+        .await
+        .unwrap();
+    assert_eq!(remaining, 0);
+
+    let proof = security_proof(&app, &a, &email, json!({"type":"logoutAll"})).await;
+    let reply = web_security_post(&app, &a, route, proof).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT);
+    assert!(reply.headers["set-cookie"].to_str().unwrap().contains("Max-Age=0"));
+    for cookie in [&a, &b] {
+        assert_eq!(web_overview(&app, cookie).await.status, StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(web_overview(&app, &c).await.status, StatusCode::OK);
+    assert_eq!(
+        get(&app.router, "/v1/vaults", device["accessToken"].as_str())
+            .await
+            .status,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn admin_can_toggle_web_ui_but_viewer_and_future_features_are_rejected() {
+    let app = app_in(Some("pm_admin_web_ui")).await;
+    let email = unique_email();
+    register(&app, &email, PASSWORD).await;
+    let cookie = web_cookie(&login_for(&app, &email, PASSWORD, true).await);
+    let proof = security_proof(&app, &cookie, &email, json!({"type":"logoutAll"})).await;
+    let mut settings = Settings::default();
+    settings.features.web_ui = false;
+    let mut admin_headers = Vec::new();
+    for role in ["viewer", "operator"] {
+        let id = Uuid::new_v4();
+        sqlx::query("INSERT INTO admin_users (id, email, role) VALUES ($1, $2, $3)")
+            .bind(id)
+            .bind(format!("{role}@example.com"))
+            .bind(role)
+            .execute(&app.state.pool)
+            .await
+            .unwrap();
+        let token = tokens::generate_token();
+        db::create_admin_session(
+            &app.state.pool,
+            &tokens::hash_token(&token),
+            id,
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+        admin_headers.push([
+            ("cookie", format!("admin_session={token}")),
+            ("x-admin-request", "1".into()),
+            ("content-type", "application/json".into()),
+        ]);
+    }
+    let body = serde_json::to_vec(&settings).unwrap();
+    let path = "/admin/api/config";
+    assert_eq!(
+        send(&app.router, Method::PUT, path, &admin_headers[0], body.clone())
+            .await
+            .status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        send(&app.router, Method::PUT, path, &admin_headers[1], body)
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(web_overview(&app, &cookie).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        web_security_post(&app, &cookie, "/account/api/security/finish", proof)
+            .await
+            .status,
+        StatusCode::FORBIDDEN
+    );
+
+    settings.features.web_ui = true;
+    settings.features.two_factor = true;
+    assert_eq!(
+        send(
+            &app.router,
+            Method::PUT,
+            path,
+            &admin_headers[1],
+            serde_json::to_vec(&settings).unwrap()
+        )
+        .await
+        .status,
+        StatusCode::BAD_REQUEST
+    );
+    assert!(!Settings::load(&app.state.pool).await.unwrap().features.web_ui);
+    settings.features.two_factor = false;
+    assert_eq!(
+        send(
+            &app.router,
+            Method::PUT,
+            path,
+            &admin_headers[1],
+            serde_json::to_vec(&settings).unwrap()
+        )
+        .await
+        .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        get(&app.router, "/v1/config", None).await.json()["features"]["webUi"],
+        true
+    );
+    assert_eq!(web_overview(&app, &cookie).await.status, StatusCode::OK);
+}
+
 #[tokio::test]
 async fn expired_web_session_is_rejected_before_background_cleanup() {
     let app = app_in(Some("pm_web_expired")).await;

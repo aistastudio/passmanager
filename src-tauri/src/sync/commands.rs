@@ -55,6 +55,9 @@ pub struct VaultSyncStatus {
     pub last_warning: Option<String>,
     pub merge: Option<MergeReport>,
     pub conflict_copy: Option<String>,
+    pub remote_revision: Option<i64>,
+    pub last_checked_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_check_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -137,6 +140,9 @@ fn status_from(vault_id: &str, link: &VaultSync) -> VaultSyncStatus {
         last_warning: link.last_warning.clone(),
         merge: link.merge.clone(),
         conflict_copy: link.conflict_copy.clone(),
+        remote_revision: link.remote_revision,
+        last_checked_at: link.last_checked_at,
+        last_check_error: link.last_check_error.clone(),
     }
 }
 
@@ -197,6 +203,11 @@ pub async fn sync_set_server(state: State<'_, AppState>, url: String) -> AppResu
         state.persist_sync(&sync)?;
     }
     Ok(sync_config(state.clone()))
+}
+
+#[tauri::command]
+pub async fn sync_server_config(state: State<'_, AppState>) -> AppResult<crate::sync::client::ServerConfig> {
+    SyncClient::new(&server_url(&state)?, None)?.server_config().await
 }
 
 /// Регистрация или вход: OPAQUE выполняется на клиенте, пароль серверу не передаётся.
@@ -272,7 +283,13 @@ async fn authenticate(state: &AppState, email: String, mut password: String, reg
 }
 
 #[tauri::command]
-pub async fn sync_register(state: State<'_, AppState>, email: String, password: String) -> AppResult<AuthStatus> {
+pub async fn sync_register(state: State<'_, AppState>, email: String, mut password: String) -> AppResult<AuthStatus> {
+    if password.encode_utf16().count() < 12 {
+        password.zeroize();
+        return Err(AppError::invalid(
+            "Пароль аккаунта должен содержать не менее 12 символов",
+        ));
+    }
     let _operation = state.sync_operation.lock().await;
     authenticate(&state, email, password, true).await
 }
@@ -612,6 +629,103 @@ pub async fn sync_now(state: State<'_, AppState>, vault_id: String) -> AppResult
     run_sync(&state, &vault_id, None).await
 }
 
+fn matches_account(sync: &crate::sync::state::SyncState, server_url: &str, user_id: &str) -> bool {
+    sync.server_url.as_deref() == Some(server_url)
+        && sync.account.as_ref().is_some_and(|account| account.user_id == user_id)
+}
+
+/// Проверяет номера ревизий одним запросом, не блокируя ручные операции
+/// синхронизации и не изменяя базы. Устаревший ответ не применяется после смены аккаунта.
+#[tauri::command]
+pub async fn sync_check_updates(
+    state: State<'_, AppState>,
+    server_url: String,
+    user_id: String,
+) -> AppResult<Vec<VaultSyncStatus>> {
+    let (client, links, device_id) = {
+        let _operation = state.sync_operation.lock().await;
+        if !matches_account(&state.sync(), &server_url, &user_id) {
+            return Ok(vec![]);
+        }
+        let client = client_of(&state)?.0;
+        let sync = state.sync();
+        let device_id = sync.account.as_ref().map(|account| account.device_id.clone());
+        (client, sync.vaults.clone(), device_id)
+    };
+    if links.is_empty() {
+        return Ok(vec![]);
+    }
+
+    let result = client.list_vaults().await;
+    let _operation = state.sync_operation.lock().await;
+    let mut sync = state.sync();
+    if !matches_account(&sync, &server_url, &user_id)
+        || sync.account.as_ref().map(|account| &account.device_id) != device_id.as_ref()
+    {
+        return Ok(vec![]);
+    }
+    let checked_at = chrono::Utc::now();
+    let mut statuses = Vec::new();
+    for (id, link) in &mut sync.vaults {
+        let Some(old) = links.get(id) else { continue };
+        // Ручная синхронизация или изменение привязки могли завершиться во время запроса.
+        if old.vault_id != link.vault_id
+            || old.base_revision != link.base_revision
+            || old.last_checked_at != link.last_checked_at
+        {
+            continue;
+        }
+        match &result {
+            Ok(remote) => {
+                link.last_checked_at = Some(checked_at);
+                link.remote_revision = remote
+                    .iter()
+                    .find(|vault| vault.id == link.vault_id)
+                    .map(|vault| vault.revision);
+                link.last_check_error = match link.remote_revision {
+                    None => Some("База недоступна на сервере".into()),
+                    Some(revision) if revision < link.base_revision => {
+                        Some("Ревизия на сервере старше локальной. Проверьте состояние облака.".into())
+                    }
+                    _ => None,
+                };
+            }
+            Err(error) => {
+                link.last_check_error = Some(error.message.clone());
+            }
+        }
+        statuses.push(status_from(id, link));
+    }
+    state.persist_sync(&sync)?;
+    Ok(statuses)
+}
+
+/// Получает новую версию. Адрес и аккаунт сверяются после ожидания мьютекса,
+/// поэтому запоздавший запрос не может применить обновление другой учётной записи.
+#[tauri::command]
+pub async fn sync_background(
+    state: State<'_, AppState>,
+    vault_id: String,
+    server_url: String,
+    user_id: String,
+    remote_id: String,
+    revision: i64,
+) -> AppResult<Option<VaultSyncStatus>> {
+    let _operation = state.sync_operation.lock().await;
+    {
+        let sync = state.sync();
+        if !matches_account(&sync, &server_url, &user_id)
+            || !sync
+                .vaults
+                .get(&vault_id)
+                .is_some_and(|link| link.vault_id == remote_id && link.base_revision == revision)
+        {
+            return Ok(None);
+        }
+    }
+    run_sync_with_mode(&state, &vault_id, None, true).await.map(Some)
+}
+
 /// Синхронизирует все привязанные базы. Ошибка одной базы не отменяет остальные.
 #[tauri::command]
 pub async fn sync_all(state: State<'_, AppState>) -> AppResult<Vec<VaultSyncStatus>> {
@@ -673,7 +787,16 @@ pub async fn sync_restore(state: State<'_, AppState>, vault_id: String, revision
 }
 
 async fn run_sync(state: &AppState, vault_id: &str, expected: Option<uuid::Uuid>) -> AppResult<VaultSyncStatus> {
-    let result = sync_attempt(state, vault_id, expected).await;
+    run_sync_with_mode(state, vault_id, expected, false).await
+}
+
+async fn run_sync_with_mode(
+    state: &AppState,
+    vault_id: &str,
+    expected: Option<uuid::Uuid>,
+    incoming_only: bool,
+) -> AppResult<VaultSyncStatus> {
+    let result = sync_attempt(state, vault_id, expected, incoming_only).await;
     if let Err(error) = &result {
         let mut sync = state.sync();
         if let Some(entry) = sync.vaults.get_mut(vault_id) {
@@ -687,7 +810,12 @@ async fn run_sync(state: &AppState, vault_id: &str, expected: Option<uuid::Uuid>
     result
 }
 
-async fn sync_attempt(state: &AppState, vault_id: &str, expected: Option<uuid::Uuid>) -> AppResult<VaultSyncStatus> {
+async fn sync_attempt(
+    state: &AppState,
+    vault_id: &str,
+    expected: Option<uuid::Uuid>,
+    incoming_only: bool,
+) -> AppResult<VaultSyncStatus> {
     let (path, key, dirty, generation) = {
         let registry = state.registry();
         if let Some(expected) = expected {
@@ -708,7 +836,11 @@ async fn sync_attempt(state: &AppState, vault_id: &str, expected: Option<uuid::U
         .ok_or_else(|| AppError::new("sync_not_linked", "База не привязана к облаку"))?;
     let (client, _) = client_of(state)?;
 
-    let outcome = engine::sync(&client, &path, &link, key, dirty).await?;
+    let outcome = if incoming_only {
+        engine::sync_incoming(&client, &path, &link, key, dirty).await?
+    } else {
+        engine::sync(&client, &path, &link, key, dirty).await?
+    };
     finish_sync(state, vault_id, generation, outcome)
 }
 
@@ -741,6 +873,14 @@ fn finish_sync(
     entry.last_warning = (!warnings.is_empty()).then(|| warnings.join("; "));
     entry.merge = merge;
     entry.conflict_copy = conflict_copy.map(|path| path.to_string_lossy().to_string());
+    if matches!(
+        action,
+        SyncAction::Pulled | SyncAction::Pushed | SyncAction::Merged | SyncAction::UpToDate
+    ) {
+        entry.last_checked_at = Some(chrono::Utc::now());
+        entry.last_check_error = None;
+        entry.remote_revision = Some(base_revision);
+    }
     let status = status_from(vault_id, entry);
     state.persist_sync(&sync)?;
     Ok(status)

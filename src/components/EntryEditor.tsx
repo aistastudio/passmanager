@@ -1,3 +1,4 @@
+import { useDisclosure } from "../hooks/useDisclosure";
 import {
   Fragment,
   useLayoutEffect,
@@ -65,6 +66,8 @@ interface EntryEditorProps {
   restored: EditorDraft | null;
   state: EditorState | null;
   groups: GroupDto | null;
+  autoSave: boolean;
+  canSave: boolean;
   onClose: () => void;
   /** Возвращает текст ошибки или null при успехе. */
   onSubmit: (input: EntryInput, groupId: string) => Promise<string | null>;
@@ -86,13 +89,83 @@ interface GroupOption {
   label: string;
 }
 
-function flatten(group: GroupDto, depth = 0, out: GroupOption[] = []): GroupOption[] {
-  out.push({ id: group.id, label: depth === 0 ? "Корень базы" : `${"\u00A0\u00A0".repeat(depth)}${group.name}` });
-  for (const child of group.children) flatten(child, depth + 1, out);
+function flatten(group: GroupDto, keepId?: string, depth = 0, inBin = false, out: GroupOption[] = []): GroupOption[] {
+  const deleted = inBin || group.isRecycleBin;
+  if (!deleted || group.id === keepId)
+    out.push({ id: group.id, label: depth === 0 ? "Корень базы" : `${"\u00A0\u00A0".repeat(depth)}${group.name}` });
+  for (const child of group.children) flatten(child, keepId, depth + 1, deleted, out);
   return out;
 }
 
-export function EntryEditor({ state, groups, onClose, onSubmit, restored, draftRef }: EntryEditorProps) {
+function initialDraft(state: EditorState): EditorDraft {
+  const entry = state.mode === "edit" ? state.entry : null;
+  const entryKind = entry?.kind;
+  const kind = isEntryKind(entryKind) ? entryKind : "login";
+  const typedValues: Record<string, string> = {};
+  const customFields: CustomFieldInput[] = [];
+  for (const field of entry?.customFields ?? []) {
+    if (kind === "server" && isDeviceField(field.key)) continue;
+    if (isTypedFieldKey(field.key)) typedValues[field.key] = field.value;
+    else customFields.push({ key: field.key, value: field.value, protected: field.protected });
+  }
+  return {
+    state,
+    title: entry?.title ?? "",
+    username: entry?.username ?? "",
+    password: entry?.password ?? "",
+    url: entry?.url ?? "",
+    notes: entry?.notes ?? "",
+    totp: entry?.totp ?? "",
+    tagsText: entry?.tags.join(", ") ?? "",
+    kind,
+    typedValues,
+    customFields,
+    groupId: state.mode === "create" ? state.groupId : state.entry.groupId,
+    device:
+      kind === "server" && entry
+        ? readDevice(entry.username, entry.password, entry.customFields)
+        : readDevice("", "", []),
+    activeAccount: "1",
+  };
+}
+
+/** Смена вкладки пользователя или видимости секрета сама по себе не меняет запись. */
+export function draftChanged(draft: EditorDraft | null): boolean {
+  if (!draft) return false;
+  const comparable = ({
+    state: _state,
+    activeAccount: _activeAccount,
+    device,
+    typedValues,
+    ...fields
+  }: EditorDraft) => ({
+    ...fields,
+    typedValues: Object.fromEntries(
+      Object.entries(typedValues)
+        .filter(([, value]) => value)
+        .sort(([a], [b]) => a.localeCompare(b)),
+    ),
+    device:
+      fields.kind === "server"
+        ? {
+            type: device.type,
+            accounts: device.accounts.map(({ id: _id, keyError: _keyError, ...account }) => account),
+          }
+        : undefined,
+  });
+  return JSON.stringify(comparable(draft)) !== JSON.stringify(comparable(initialDraft(draft.state)));
+}
+
+export function EntryEditor({
+  state,
+  groups,
+  onClose,
+  onSubmit,
+  restored,
+  draftRef,
+  autoSave,
+  canSave,
+}: EntryEditorProps) {
   const [title, setTitle] = useState("");
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
@@ -108,14 +181,16 @@ export function EntryEditor({ state, groups, onClose, onSubmit, restored, draftR
   const [typedValues, setTypedValues] = useState<Record<string, string>>({});
   const [customFields, setCustomFields] = useState<CustomFieldInput[]>([]);
   const [groupId, setGroupId] = useState("");
-  const [showSecrets, setShowSecrets] = useState(false);
-  const [revealed, setRevealed] = useState(false);
+  const [showSecrets, setShowSecrets] = useDisclosure();
+  const [revealed, setRevealed] = useDisclosure();
   const [confirmTotp, setConfirmTotp] = useState(false);
   const [confirmSeed, setConfirmSeed] = useState(false);
   const [generatorOpen, setGeneratorOpen] = useState(false);
   const [generator, setGenerator] = useState<PasswordOptions>(DEFAULT_GENERATOR);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
+  const submitting = useRef(false);
+  const [discardPrompt, setDiscardPrompt] = useState(false);
   const titleRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -125,77 +200,42 @@ export function EntryEditor({ state, groups, onClose, onSubmit, restored, draftR
     setGeneratorOpen(false);
     setGenerator(DEFAULT_GENERATOR);
 
-    if (restored) {
-      setTitle(restored.title);
-      setUsername(restored.username);
-      setPassword(restored.password);
-      setUrl(restored.url);
-      setNotes(restored.notes);
-      setTotp(restored.totp);
-      setTagsText(restored.tagsText);
-      setDevice(restored.device);
-      setActiveAccount(restored.activeAccount);
-      setTypedValues(restored.typedValues);
-      setCustomFields(restored.customFields);
-      setKind(restored.kind);
-      setGroupId(restored.groupId);
-    } else if (state.mode === "edit") {
-      const { entry } = state;
-      setTitle(entry.title);
-      setUsername(entry.username);
-      setPassword(entry.password);
-      setUrl(entry.url);
-      setNotes(entry.notes);
-      setTotp(entry.totp ?? "");
-      setTagsText(entry.tags.join(", "));
-
-      if (entry.kind === "server") setDevice(readDevice(entry.username, entry.password, entry.customFields));
-      const typed: Record<string, string> = {};
-      const generic: CustomFieldInput[] = [];
-      for (const field of entry.customFields) {
-        if (entry.kind === "server" && isDeviceField(field.key)) continue;
-        if (isTypedFieldKey(field.key)) typed[field.key] = field.value;
-        else generic.push({ key: field.key, value: field.value, protected: field.protected });
-      }
-      setTypedValues(typed);
-      setCustomFields(generic);
-      setKind(isEntryKind(entry.kind) ? entry.kind : "login");
-      setGroupId(entry.groupId);
-    } else {
-      setTitle("");
-      setUsername("");
-      setPassword("");
-      setUrl("");
-      setNotes("");
-      setTotp("");
-      setTagsText("");
-      setTypedValues({});
-      setCustomFields([]);
-      setKind("login");
-      setGroupId(state.groupId);
-    }
+    const initial = restored ?? initialDraft(state);
+    setTitle(initial.title);
+    setUsername(initial.username);
+    setPassword(initial.password);
+    setUrl(initial.url);
+    setNotes(initial.notes);
+    setTotp(initial.totp);
+    setTagsText(initial.tagsText);
+    setDevice(initial.device);
+    setActiveAccount(initial.activeAccount);
+    setTypedValues(initial.typedValues);
+    setCustomFields(initial.customFields);
+    setKind(initial.kind);
+    setGroupId(initial.groupId);
+    setDiscardPrompt(false);
   }, [state, restored]);
 
   useLayoutEffect(() => {
-    draftRef.current =
-      state && !busy
-        ? {
-            state,
-            title,
-            username,
-            password,
-            url,
-            notes,
-            totp,
-            tagsText,
-            kind,
-            typedValues,
-            customFields,
-            groupId,
-            device,
-            activeAccount,
-          }
-        : null;
+    draftRef.current = state
+      ? {
+          state,
+          title,
+          username,
+          password,
+          url,
+          notes,
+          totp,
+          tagsText,
+          kind,
+          typedValues,
+          customFields,
+          groupId,
+          device,
+          activeAccount,
+        }
+      : null;
     return () => {
       draftRef.current = null;
     };
@@ -203,10 +243,16 @@ export function EntryEditor({ state, groups, onClose, onSubmit, restored, draftR
 
   if (!state) return null;
 
-  const options = groups ? flatten(groups) : [];
+  const options = groups ? flatten(groups, state.mode === "edit" ? state.entry.groupId : undefined) : [];
   const isEdit = state.mode === "edit";
   const typedFieldsForKind = fieldsForKind(kind);
   const seedWords = (typedValues[SEED_PHRASE_KEY] ?? "").split(/\s+/).filter(Boolean).length;
+  const requestClose = () => {
+    if (submitting.current || reading) return;
+    if (discardPrompt) setDiscardPrompt(false);
+    else if (draftChanged(draftRef.current)) setDiscardPrompt(true);
+    else onClose();
+  };
 
   const changeKind = (target: EntryKind) => {
     setSwitchTo(null);
@@ -231,7 +277,8 @@ export function EntryEditor({ state, groups, onClose, onSubmit, restored, draftR
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
-    if (busy || reading || switchTo) return;
+    if (submitting.current || reading || switchTo) return;
+    setDiscardPrompt(false);
 
     const nextErrors: Record<string, string> = {};
     const previousSeed =
@@ -244,6 +291,7 @@ export function EntryEditor({ state, groups, onClose, onSubmit, restored, draftR
       return;
     }
     if (!title.trim()) nextErrors.title = "Укажите название записи";
+    if (!options.some((option) => option.id === groupId)) nextErrors.form = "Выберите группу вне корзины";
 
     if (kind === "server") {
       if (!url.trim() || /[\s@/?#\\]/.test(url.trim()))
@@ -291,33 +339,40 @@ export function EntryEditor({ state, groups, onClose, onSubmit, restored, draftR
       return;
     }
 
+    submitting.current = true;
     setBusy(true);
     setErrors({});
-    const message = await onSubmit(
-      {
-        title: title.trim(),
-        username: kind === "server" ? device.accounts[0].username : username,
-        password: kind === "server" ? device.accounts[0].password : password,
-        url: kind === "server" ? url.trim() : url,
-        notes,
-        totp: trimmedTotp || null,
-        kind,
-        tags: tagsText
-          .split(",")
-          .map((tag) => tag.trim())
-          .filter(Boolean),
-        customFields: [...customFields, ...typedFields, ...(kind === "server" ? deviceFields(device) : [])],
-      },
-      groupId,
-    );
-    setBusy(false);
-    if (message) setErrors({ form: message });
+    try {
+      const message = await onSubmit(
+        {
+          title: title.trim(),
+          username: kind === "server" ? device.accounts[0].username : username,
+          password: kind === "server" ? device.accounts[0].password : password,
+          url: kind === "server" ? url.trim() : url,
+          notes,
+          totp: trimmedTotp || null,
+          kind,
+          tags: tagsText
+            .split(",")
+            .map((tag) => tag.trim())
+            .filter(Boolean),
+          customFields: [...customFields, ...typedFields, ...(kind === "server" ? deviceFields(device) : [])],
+        },
+        groupId,
+      );
+      if (message) setErrors({ form: message });
+    } catch (cause) {
+      setErrors({ form: errorMessage(cause) });
+    } finally {
+      submitting.current = false;
+      setBusy(false);
+    }
   };
 
   const generatePassword = async () => {
     try {
       setPassword(await api.generatePassword(generator));
-      setRevealed(true);
+      setRevealed(!document.hidden && document.hasFocus());
     } catch (cause) {
       setErrors({ form: errorMessage(cause) });
     }
@@ -356,15 +411,33 @@ export function EntryEditor({ state, groups, onClose, onSubmit, restored, draftR
   return (
     <Dialog
       open
-      onClose={onClose}
+      onClose={requestClose}
+      busy={busy || reading}
       size="lg"
       title={isEdit ? "Изменить запись" : "Новая запись"}
-      description="Изменения попадут в базу сразу, но на диск их нужно сохранить отдельно (⌘S)."
+      description={
+        discardPrompt
+          ? "В форме есть несохранённые изменения. Сохраните запись, продолжите редактирование или отбросьте правки."
+          : autoSave && canSave
+            ? "Изменения будут сохранены в файл базы."
+            : "Изменения будут применены в памяти. Сохраните базу на диск отдельно."
+      }
       footer={
         <>
-          <Button variant="ghost" onClick={onClose} disabled={busy}>
-            Отмена
-          </Button>
+          {discardPrompt ? (
+            <>
+              <Button variant="ghost" onClick={() => setDiscardPrompt(false)}>
+                Продолжить редактирование
+              </Button>
+              <Button variant="destructive" onClick={onClose}>
+                Отбросить
+              </Button>
+            </>
+          ) : (
+            <Button variant="ghost" onClick={requestClose} disabled={busy}>
+              Отмена
+            </Button>
+          )}
           <Button
             type="submit"
             form="entry-form"
@@ -372,12 +445,12 @@ export function EntryEditor({ state, groups, onClose, onSubmit, restored, draftR
             disabled={busy || reading || Boolean(switchTo)}
             aria-busy={busy || reading}
           >
-            {busy ? "Сохраняем…" : isEdit ? "Сохранить" : "Создать"}
+            {busy ? "Сохраняем…" : isEdit ? (autoSave && canSave ? "Сохранить" : "Применить") : "Создать"}
           </Button>
         </>
       }
     >
-      <form id="entry-form" onSubmit={(event) => void submit(event)} className="space-y-4" noValidate>
+      <form id="entry-form" onSubmit={(event) => void submit(event)} className="space-y-4" noValidate inert={busy}>
         {errors.form ? (
           <p role="alert" className="rounded-md bg-destructive/10 px-3 py-2 text-xs text-destructive">
             {errors.form}

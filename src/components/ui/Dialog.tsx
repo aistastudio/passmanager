@@ -15,6 +15,7 @@ interface DialogProps {
   children: ReactNode;
   footer?: ReactNode;
   size?: "sm" | "md" | "lg";
+  busy?: boolean;
 }
 
 const sizeClasses = {
@@ -27,10 +28,26 @@ const sizeClasses = {
  * Модальное окно: захват фокуса внутри, возврат фокуса после закрытия,
  * закрытие по Escape и клику по подложке.
  */
-export function Dialog({ open, onClose, title, description, children, footer, size = "md" }: DialogProps) {
+export function Dialog({
+  open,
+  onClose,
+  title,
+  description,
+  children,
+  footer,
+  size = "md",
+  busy = false,
+}: DialogProps) {
   const panelRef = useRef<HTMLDivElement>(null);
   const returnFocusRef = useRef<HTMLElement | null>(null);
   const titleId = useId();
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
+  const busyRef = useRef(busy);
+  busyRef.current = busy;
+  const requestClose = () => {
+    if (!busyRef.current) closeRef.current();
+  };
 
   useEffect(() => {
     if (!open) return;
@@ -42,10 +59,13 @@ export function Dialog({ open, onClose, title, description, children, footer, si
     initial?.focus();
 
     const onKeyDown = (event: KeyboardEvent) => {
+      // Подтверждение может открываться поверх редактора. Обрабатывает клавиши только верхнее окно.
+      const dialogs = document.querySelectorAll('[role="dialog"][aria-modal="true"]');
+      if (dialogs[dialogs.length - 1] !== panelRef.current) return;
       if (event.key === "Escape") {
         event.preventDefault();
-        event.stopPropagation();
-        onClose();
+        event.stopImmediatePropagation();
+        if (!busyRef.current) closeRef.current();
         return;
       }
       if (event.key !== "Tab" || !panelRef.current) return;
@@ -71,7 +91,7 @@ export function Dialog({ open, onClose, title, description, children, footer, si
       document.removeEventListener("keydown", onKeyDown, true);
       returnFocusRef.current?.focus();
     };
-  }, [open, onClose]);
+  }, [open]);
 
   if (!open) return null;
 
@@ -79,7 +99,7 @@ export function Dialog({ open, onClose, title, description, children, footer, si
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
       onMouseDown={(event) => {
-        if (event.target === event.currentTarget) onClose();
+        if (event.target === event.currentTarget) requestClose();
       }}
     >
       <div
@@ -99,7 +119,7 @@ export function Dialog({ open, onClose, title, description, children, footer, si
             </h2>
             {description ? <p className="mt-1 text-sm text-muted-foreground">{description}</p> : null}
           </div>
-          <Button variant="ghost" size="icon" onClick={onClose} aria-label="Закрыть">
+          <Button variant="ghost" size="icon" onClick={requestClose} aria-label="Закрыть" disabled={busy}>
             <X className="h-4 w-4" aria-hidden="true" />
           </Button>
         </div>
@@ -135,6 +155,7 @@ export function ConfirmDialog({
     <Dialog
       open={open}
       onClose={onClose}
+      busy={busy}
       title={title}
       size="sm"
       footer={

@@ -406,7 +406,7 @@ export function ConfigTab({ me, plans }: { me: Me; plans: Plan[] }) {
 
   const feature = (key: keyof Settings["features"], label: string) => (
     <label className="check" key={key}>
-      <input type="checkbox" checked={false} disabled />
+      <input type="checkbox" checked={settings.features[key]} disabled />
       {label}
     </label>
   );
@@ -502,11 +502,19 @@ export function ConfigTab({ me, plans }: { me: Me; plans: Plan[] }) {
           />
           Режим обслуживания
         </label>
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={settings.features.webUi}
+            disabled={!canEdit || busy}
+            onChange={(e) => setSettings({ ...settings, features: { ...settings.features, webUi: e.target.checked } })}
+          />
+          Веб-кабинет (вход и регистрация на сайте)
+        </label>
       </div>
       <div className="row">
         <p>Планируемые функции аккаунтов (пока недоступны)</p>
         {feature("passkeyLogin", "Вход по passkey")}
-        {feature("webUi", "Веб-интерфейс")}
         {feature("mobileSync", "Мобильная синхронизация")}
         {feature("twoFactor", "Второй фактор")}
       </div>

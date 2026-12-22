@@ -194,7 +194,7 @@ fn commands_work_over_ipc() {
     assert_eq!(error["code"], "invalid_input");
     let _ = std::fs::remove_dir_all(&dir);
 
-    let locked = call(&webview, "lock_vault", json!({ "id": id })).expect("lock");
+    let locked = call(&webview, "lock_vault", json!({ "id": id, "discardChanges": true })).expect("lock");
     assert_eq!(locked["locked"], true);
 
     let error = call(&webview, "vault_snapshot", json!({ "id": id })).expect_err("ошибка");
@@ -321,6 +321,65 @@ fn legacy_draft_survives_repeated_locks_without_upgrading_the_source() {
     assert_eq!(restored["vault"]["canSave"], false);
     assert_eq!(restored["entries"], original["entries"]);
     assert_eq!(restored["editorDraft"], "draft");
+}
+
+#[test]
+fn manual_lock_requires_explicit_discard_and_lock_all_rejects_atomically() {
+    let ui = setup();
+    let dir = tempfile::tempdir().unwrap();
+    let create = |name: &str| {
+        call(
+            &ui,
+            "create_vault",
+            json!({"path":dir.path().join(name),"password":"sample password","name":name}),
+        )
+        .unwrap()
+    };
+    // Чистая база идёт первой, чтобы заметить частичную блокировку при отказе.
+    let clean = create("clean.kdbx");
+    let dirty = create("dirty.kdbx");
+    let id = &dirty["vault"]["id"];
+    let clean_id = &clean["vault"]["id"];
+    call(
+        &ui,
+        "create_entry",
+        json!({"vaultId":id,"groupId":dirty["root"]["id"],"input":{"title":"unsaved local edit"}}),
+    )
+    .unwrap();
+    let list_before = call(&ui, "list_vaults", json!({})).unwrap();
+    let snapshot_before = call(&ui, "vault_snapshot", json!({"id":id})).unwrap();
+
+    for args in [json!({"id":id}), json!({"id":id,"discardChanges":false})] {
+        assert_eq!(call(&ui, "lock_vault", args).unwrap_err()["code"], "dirty");
+        assert_eq!(call(&ui, "vault_snapshot", json!({"id":id})).unwrap(), snapshot_before);
+    }
+    for args in [json!({}), json!({"discardChanges":false})] {
+        assert_eq!(call(&ui, "lock_all_vaults", args).unwrap_err()["code"], "dirty");
+        assert_eq!(call(&ui, "list_vaults", json!({})).unwrap(), list_before);
+        assert_eq!(call(&ui, "vault_snapshot", json!({"id":id})).unwrap(), snapshot_before);
+    }
+
+    assert_eq!(call(&ui, "lock_vault", json!({"id":clean_id})).unwrap()["locked"], true);
+    assert_eq!(
+        call(&ui, "lock_vault", json!({"id":id,"discardChanges":true})).unwrap()["locked"],
+        true
+    );
+    let reopened = call(&ui, "unlock_vault", json!({"id":id,"password":"sample password"})).unwrap();
+    assert_eq!(reopened["entries"], json!([]));
+    call(
+        &ui,
+        "create_entry",
+        json!({"vaultId":id,"groupId":reopened["root"]["id"],"input":{"title":"second unsaved edit"}}),
+    )
+    .unwrap();
+    let locked = call(&ui, "lock_all_vaults", json!({"discardChanges":true})).unwrap();
+    assert!(
+        locked
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|vault| vault["locked"] == true && vault["dirty"] == false)
+    );
 }
 
 #[test]

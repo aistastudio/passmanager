@@ -37,7 +37,7 @@ test("planned features and invite registration are unavailable even for an admin
     registration: "open",
     defaultPlan: "free",
     rateLimits: { authPerMinute: 20, uploadPerMinute: 10 },
-    features: { mobileSync: true },
+    features: { mobileSync: false, passkeyLogin: false, twoFactor: false, webUi: true },
     plansEnabled: false,
     maintenance: false,
     emailVerification: false,
@@ -46,9 +46,39 @@ test("planned features and invite registration are unavailable even for an admin
   render(<ConfigTab me={{ id: "admin", email: "test@example.com", role: "admin" }} plans={[]} />);
   const invite = await screen.findByRole("option", { name: /По приглашениям/ });
   expect((invite as HTMLOptionElement).disabled).toBe(true);
-  for (const name of ["Вход по passkey", "Второй фактор", "Мобильная синхронизация", "Веб-интерфейс"]) {
+  for (const name of ["Вход по passkey", "Второй фактор", "Мобильная синхронизация"]) {
     const field = screen.getByRole("checkbox", { name }) as HTMLInputElement;
     expect(field.disabled).toBe(true);
     expect(field.checked).toBe(false);
   }
+});
+
+test.each(["admin", "operator", "viewer"] as const)("web cabinet permissions for %s", async (role) => {
+  const settings = {
+    registration: "open",
+    defaultPlan: "free",
+    rateLimits: { authPerMinute: 20, uploadPerMinute: 10 },
+    features: { mobileSync: false, passkeyLogin: false, twoFactor: false, webUi: true },
+    plansEnabled: false,
+    maintenance: false,
+    emailVerification: false,
+  };
+  const fetchMock = vi
+    .fn()
+    .mockResolvedValueOnce(Response.json(settings))
+    .mockResolvedValueOnce(Response.json({ ...settings, features: { ...settings.features, webUi: false } }));
+  vi.stubGlobal("fetch", fetchMock);
+  render(<ConfigTab me={{ id: role, email: "test@example.com", role }} plans={[]} />);
+  const web = (await screen.findByRole("checkbox", { name: /Веб-кабинет/ })) as HTMLInputElement;
+  expect(web.checked).toBe(true);
+  expect(web.disabled).toBe(role === "viewer");
+  if (role === "viewer") {
+    expect(screen.queryByRole("button", { name: "Сохранить" })).toBeNull();
+    return;
+  }
+  fireEvent.click(web);
+  fireEvent.click(screen.getByRole("button", { name: "Сохранить" }));
+  await screen.findByText("Сохранено");
+  expect(fetchMock.mock.calls[1][1].method).toBe("PUT");
+  expect(JSON.parse(fetchMock.mock.calls[1][1].body).features).toEqual({ ...settings.features, webUi: false });
 });

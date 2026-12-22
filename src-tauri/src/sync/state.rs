@@ -50,6 +50,10 @@ pub struct VaultSync {
     pub last_warning: Option<String>,
     pub merge: Option<MergeReport>,
     pub conflict_copy: Option<String>,
+    /// Метаданные последней успешной проверки сервера. Старая версия состояния их не содержит.
+    pub remote_revision: Option<i64>,
+    pub last_checked_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_check_error: Option<String>,
 }
 
 impl SyncState {

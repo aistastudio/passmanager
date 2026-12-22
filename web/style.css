@@ -457,6 +457,52 @@ details p,
   font-size: 13px;
   line-height: 1.5;
 }
+.copy-address,
+.device-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
+.copy-address {
+  margin-top: 16px;
+}
+.copy-address input {
+  flex: 1;
+  min-width: min(220px, 100%);
+}
+.device-row {
+  justify-content: space-between;
+}
+.device-row > div {
+  flex: 1 1 160px;
+  min-width: 0;
+}
+.security-prompt,
+.account-security {
+  margin-top: 24px;
+  padding: clamp(16px, 3vw, 24px);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--paper);
+}
+.security-prompt form {
+  max-width: 460px;
+}
+.account-security .btn {
+  margin-top: 12px;
+}
+.security-prompt .actions {
+  justify-content: flex-start;
+  margin-top: 16px;
+}
+.danger {
+  color: var(--white);
+  background: #b91c1c;
+}
+.danger:hover {
+  background: #991b1b;
+}
 .sample small + div {
   margin-top: 16px;
 }

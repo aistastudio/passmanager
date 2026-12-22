@@ -569,7 +569,12 @@ async fn put_config(
     if settings.registration == crate::settings::RegistrationMode::Invite {
         return Err(ApiError::BadRequest("Приглашения пока недоступны".into()));
     }
-    if settings.features != Settings::load(&state.pool).await?.features {
+    let current = Settings::load(&state.pool).await?;
+    // Веб-кабинет уже реализован. Остальные экспериментальные функции
+    // нельзя включить через конфигурацию до появления их реализации.
+    let mut allowed_features = current.features;
+    allowed_features.web_ui = settings.features.web_ui;
+    if settings.features != allowed_features {
         return Err(ApiError::BadRequest("Эти функции пока недоступны".into()));
     }
     if db::plan_quotas(&state.pool, &settings.default_plan)

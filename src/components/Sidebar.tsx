@@ -1,4 +1,4 @@
-import { Cloud, Folder, Layers, Lock, LockOpen, Plus, Pencil, Trash2, X } from "lucide-react";
+import { Cloud, Undo2, Folder, Layers, Lock, LockOpen, Plus, Pencil, Trash2, X } from "lucide-react";
 
 import { cn } from "../lib/cn";
 import type { GroupDto, VaultInfo, VaultSnapshot, VaultSyncStatus } from "../lib/types";
@@ -19,13 +19,28 @@ interface SidebarProps {
   onRemoveVault: (id: string) => void;
   onCreateGroup: (parentId: string) => void;
   onRenameGroup: (groupId: string, name: string) => void;
+  onRestoreGroup: (group: GroupDto) => void;
   onDeleteGroup: (groupId: string, name: string) => void;
 }
 
 function syncTitle(status: VaultSyncStatus): string {
-  if (status.lastError) return `Синхронизация: ${status.lastError}`;
-  if (status.localChanged) return "Синхронизация: есть неотправленные изменения";
-  return `Синхронизация: ревизия ${status.revision ?? "?"}`;
+  if (status.conflictCopy) return "Конфликт версий";
+  if (status.lastError) return "Ошибка синхронизации";
+  if (status.lastCheckError) return "Проверка не удалась";
+  if (status.localChanged) return "Есть неотправленные изменения";
+  if (status.remoteRevision != null && status.revision != null && status.remoteRevision > status.revision)
+    return "В облаке новая версия";
+  const checked = status.lastCheckedAt
+    ? new Date(status.lastCheckedAt).toLocaleString("ru-RU", {
+        day: "numeric",
+        month: "short",
+        hour: "2-digit",
+        minute: "2-digit",
+      })
+    : "";
+  return [status.revision ? "Версия " + status.revision : "В облаке", checked && "Проверено " + checked]
+    .filter(Boolean)
+    .join(" · ");
 }
 
 export function Sidebar({
@@ -41,6 +56,7 @@ export function Sidebar({
   onCreateGroup,
   onRenameGroup,
   onDeleteGroup,
+  onRestoreGroup,
 }: SidebarProps) {
   // В корне группы записи из корзины уже не учитываются.
   const totalEntries = Object.values(snapshots).reduce((sum, snapshot) => sum + snapshot.root.entryCount, 0);
@@ -71,13 +87,16 @@ export function Sidebar({
         <ul className="space-y-0.5">
           {vaults.map((vault) => {
             const selected = view.kind === "vault" && view.id === vault.id;
+            const status = sync[vault.id];
             return (
               <li key={vault.id} className="group relative">
                 <button
                   type="button"
                   onClick={() => onSelectVault(vault.id)}
                   aria-current={selected ? "true" : undefined}
-                  title={vault.path}
+                  title={[vault.path, status && syncTitle(status), status?.lastError, status?.lastCheckError]
+                    .filter(Boolean)
+                    .join("\n")}
                   className={cn(
                     "flex w-full items-center gap-2 rounded-md px-2 py-1.5 pr-8 text-left text-sm transition-colors duration-100",
                     "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
@@ -89,18 +108,23 @@ export function Sidebar({
                   ) : (
                     <LockOpen className="h-4 w-4 shrink-0 text-primary" aria-hidden="true" />
                   )}
-                  <span className="flex-1 truncate">{vault.name}</span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate">{vault.name}</span>
+                    {status && (
+                      <span className="block text-xs font-normal text-muted-foreground">{syncTitle(status)}</span>
+                    )}
+                  </span>
                   {sync[vault.id] ? (
                     <Cloud
                       className={cn(
                         "h-3.5 w-3.5 shrink-0",
-                        sync[vault.id].lastError
+                        status.lastError || status.lastCheckError || status.conflictCopy
                           ? "text-destructive"
                           : sync[vault.id].localChanged
                             ? "text-warning"
                             : "text-primary/70",
                       )}
-                      aria-label={syncTitle(sync[vault.id])}
+                      aria-hidden="true"
                     />
                   ) : null}
                   {vault.dirty ? (
@@ -151,6 +175,7 @@ export function Sidebar({
               onCreate={onCreateGroup}
               onRename={onRenameGroup}
               onDelete={onDeleteGroup}
+              onRestore={onRestoreGroup}
             />
           </>
         ) : null}
@@ -166,10 +191,23 @@ interface GroupTreeProps {
   onSelect: (id: string | null) => void;
   onCreate: (parentId: string) => void;
   onRename: (groupId: string, name: string) => void;
+  onRestore: (group: GroupDto) => void;
+  inBin?: boolean;
   onDelete: (groupId: string, name: string) => void;
 }
 
-function GroupTree({ group, depth, selectedId, onSelect, onCreate, onRename, onDelete }: GroupTreeProps) {
+function GroupTree({
+  group,
+  depth,
+  selectedId,
+  onSelect,
+  onCreate,
+  onRename,
+  onDelete,
+  onRestore,
+  inBin = false,
+}: GroupTreeProps) {
+  const trashed = inBin || group.isRecycleBin;
   const isRoot = depth === 0;
   const selected = isRoot ? selectedId === null : selectedId === group.id;
 
@@ -191,21 +229,35 @@ function GroupTree({ group, depth, selectedId, onSelect, onCreate, onRename, onD
             className={cn("h-4 w-4 shrink-0", group.isRecycleBin ? "text-muted-foreground" : "text-primary/80")}
             aria-hidden="true"
           />
-          <span className="flex-1 truncate">{isRoot ? "Все записи" : group.name}</span>
+          <span className="flex-1 truncate">{isRoot ? "Все записи" : group.isRecycleBin ? "Корзина" : group.name}</span>
           <span className="font-mono text-xs text-muted-foreground tabular-nums">{group.entryCount}</span>
         </button>
         <div className="absolute right-1 flex items-center gap-0.5 opacity-0 transition-opacity duration-100 pointer-events-none group-hover:pointer-events-auto group-hover:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100">
-          <Button
-            variant="ghost"
-            size="icon"
-            className="h-6 w-6"
-            onClick={() => onCreate(group.id)}
-            aria-label={`Новая подгруппа в «${group.name}»`}
-            title="Новая подгруппа"
-          >
-            <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-          </Button>
-          {!isRoot ? (
+          {inBin && (
+            <Button
+              variant="ghost"
+              size="icon"
+              className="h-6 w-6"
+              onClick={() => onRestore(group)}
+              aria-label={`Восстановить группу «${group.name}»`}
+              title="Восстановить группу"
+            >
+              <Undo2 className="h-3.5 w-3.5" aria-hidden="true" />
+            </Button>
+          )}
+          {!trashed && (
+            <Button
+              variant="ghost"
+              size="icon"
+              className="h-6 w-6"
+              onClick={() => onCreate(group.id)}
+              aria-label={`Новая подгруппа в «${group.name}»`}
+              title="Новая подгруппа"
+            >
+              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+            </Button>
+          )}
+          {!isRoot && !group.isRecycleBin ? (
             <>
               <Button
                 variant="ghost"
@@ -241,6 +293,8 @@ function GroupTree({ group, depth, selectedId, onSelect, onCreate, onRename, onD
           onCreate={onCreate}
           onRename={onRename}
           onDelete={onDelete}
+          inBin={trashed}
+          onRestore={onRestore}
         />
       ))}
     </div>

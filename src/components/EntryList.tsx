@@ -100,7 +100,12 @@ export function EntryList({
           </p>
         </div>
         {canCreate ? (
-          <Button variant="primary" size="sm" onClick={onCreate} title="Новая запись (⌘N)">
+          <Button
+            variant="primary"
+            size="sm"
+            onClick={onCreate}
+            title={/Mac/.test(navigator.platform) ? "Новая запись (⌘N)" : "Новая запись (Ctrl+N)"}
+          >
             <Plus className="h-3.5 w-3.5" aria-hidden="true" />
             Новая
           </Button>

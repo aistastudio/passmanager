@@ -1,3 +1,4 @@
+import { useDisclosure } from "../hooks/useDisclosure";
 import { useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { Check, Eye, EyeOff, FileKey, Plus, Trash2, Upload, UserRound } from "lucide-react";
 import { cn } from "../lib/cn";
@@ -219,7 +220,7 @@ function SecretInput({
   onChange: (value: string) => void;
   placeholder: string;
 }) {
-  const [show, setShow] = useState(false);
+  const [show, setShow] = useDisclosure();
   return (
     <Field label={label} htmlFor={id}>
       <div className="flex gap-1">

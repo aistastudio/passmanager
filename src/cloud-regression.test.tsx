@@ -1,0 +1,312 @@
+// @vitest-environment jsdom
+import { act, cleanup, fireEvent, render, renderHook, screen } from "@testing-library/react";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { CloudDialog } from "./components/CloudDialog";
+import { ToastProvider } from "./components/ui/Toast";
+import { useBackgroundSync } from "./hooks/useBackgroundSync";
+import { api } from "./lib/api";
+import { PASSMANAGER_CLOUD_URL, releaseCloudUrl } from "./lib/cloud";
+import { createMockApi } from "./lib/mock";
+import type { SyncConfigInfo, VaultInfo, VaultSyncStatus } from "./lib/types";
+
+const account = { userId: "test-user", email: "fixture@example.com" };
+const serverUrl = "https://example.com";
+const connected: SyncConfigInfo = { serverUrl, account, deviceId: "test-device", vaults: [] };
+const status: VaultSyncStatus = {
+  vaultId: "local",
+  remoteId: "remote",
+  name: "Test",
+  revision: 1,
+  localChanged: false,
+  lastAction: "upToDate",
+  lastError: null,
+  lastWarning: null,
+  conflictCopy: null,
+  merge: null,
+  remoteRevision: 2,
+  lastCheckedAt: "2026-01-02T03:04:05Z",
+};
+const vault: VaultInfo = {
+  id: "local",
+  path: "local.kdbx",
+  name: "Test",
+  locked: false,
+  dirty: false,
+  format: "KDBX 4.1",
+  canSave: true,
+  needsUpgrade: false,
+  missing: false,
+  entryCount: 0,
+  groupCount: 1,
+};
+const config = { ...connected, vaults: [status] };
+
+function click(name: string) {
+  fireEvent.click(screen.getByRole("button", { name }));
+}
+
+function fill(label: string, value: string) {
+  fireEvent.change(screen.getByLabelText(label, { selector: "input" }), { target: { value } });
+}
+
+function dialog(value = connected, onChanged = vi.fn(async () => {})) {
+  return render(
+    <ToastProvider>
+      <CloudDialog open config={value} vaults={[]} onChanged={onChanged} onClose={() => {}} />
+    </ToastProvider>,
+  );
+}
+
+const flush = () =>
+  act(async () => {
+    await Promise.resolve();
+  });
+
+beforeEach(() => {
+  Object.assign(api, createMockApi());
+  vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+  vi.spyOn(navigator, "onLine", "get").mockReturnValue(true);
+});
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
+test("список облачных баз отличает ошибку, пустой ответ и найденные базы", async () => {
+  const request = vi
+    .spyOn(api, "syncRemoteVaults")
+    .mockRejectedValueOnce(new Error("network"))
+    .mockResolvedValueOnce([])
+    .mockResolvedValueOnce([{ id: "abc", name: "Удалённая", revision: 3, size: 12 }]);
+  dialog();
+  await screen.findByText(/Не удалось загрузить список облачных баз/);
+  click("Повторить");
+  await screen.findByText("Нет новых баз для подключения.");
+  click("Обновить список");
+  await screen.findByText("Удалённая");
+  expect(screen.getByText("Скачать в новый файл")).toBeTruthy();
+  expect(request).toHaveBeenCalledTimes(3);
+});
+
+test("встроенное облако доступно в разработке, адрес release задаётся при сборке", async () => {
+  expect(PASSMANAGER_CLOUD_URL).toBe("http://localhost:18789");
+  expect(releaseCloudUrl()).toBeNull();
+  expect(releaseCloudUrl(" https://cloud.example.com/ ")).toBe("https://cloud.example.com");
+  expect(releaseCloudUrl("http://cloud.example.com")).toBeNull();
+  expect(releaseCloudUrl("https://admin:secret@cloud.example.com")).toBeNull();
+  const connect = vi.spyOn(api, "syncSetServer").mockResolvedValue(connected);
+  dialog({ ...connected, serverUrl: null, account: null });
+  expect(screen.getByRole("radio", { name: "Облако Passmanager" })).toHaveProperty("checked", true);
+  expect(screen.queryByLabelText("Адрес сервера")).toBeNull();
+  click("Подключиться");
+  await flush();
+  expect(connect).toHaveBeenCalledWith("http://localhost:18789");
+});
+
+test("свой сервер сохраняется при повторном открытии настройки и требует подтверждения смены аккаунта", async () => {
+  const connect = vi.spyOn(api, "syncSetServer").mockResolvedValue(connected);
+  dialog();
+  click("Аккаунт");
+  click("Изменить сервер");
+  expect(screen.getByRole("radio", { name: "Собственный сервер" })).toHaveProperty("checked", true);
+  expect(screen.getByLabelText("Адрес сервера")).toHaveProperty("value", serverUrl);
+  fill("Адрес сервера", "https://other.example.com");
+  click("Подключиться");
+  expect(connect).not.toHaveBeenCalled();
+  click("Сменить сервер");
+  await flush();
+  expect(connect).toHaveBeenCalledWith("https://other.example.com");
+});
+
+test("регистрация проверяет длину и подтверждение пароля; вход сохраняет совместимость", async () => {
+  const login = vi.spyOn(api, "syncLogin").mockResolvedValue({ status: "verification_required", email: account.email });
+  const register = vi
+    .spyOn(api, "syncRegister")
+    .mockResolvedValue({ status: "verification_required", email: account.email });
+  dialog({ ...connected, account: null });
+  fireEvent.click(screen.getByRole("tab", { name: "Регистрация" }));
+  fill("Почта", account.email);
+  fill("Пароль аккаунта", "short");
+  click("Создать аккаунт");
+  expect(screen.getByRole("alert").textContent).toContain("12 символов");
+  fill("Пароль аккаунта", "long-enough-password");
+  fill("Повторите пароль", "other-password");
+  click("Создать аккаунт");
+  expect(screen.getByRole("alert").textContent).toContain("не совпадают");
+  expect(register).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("tab", { name: "Вход" }));
+  fill("Пароль аккаунта", "legacy");
+  click("Войти");
+  await flush();
+  expect(login).toHaveBeenCalledWith(account.email, "legacy");
+});
+
+test("закрытая регистрация не предлагает создание аккаунта", async () => {
+  vi.spyOn(api, "syncServerConfig").mockResolvedValue({
+    apiVersion: 1,
+    registration: "closed",
+    emailVerification: false,
+    plansEnabled: false,
+    maintenance: false,
+  });
+  dialog({ ...connected, account: null });
+  await screen.findByText("Регистрация на сервере закрыта.");
+  expect(screen.getByRole("tab", { name: "Регистрация" })).toHaveProperty("disabled", true);
+});
+
+test("отзыв устройства требует явного подтверждения и объясняет судьбу локальной копии", async () => {
+  vi.spyOn(api, "syncDevices").mockResolvedValue([
+    {
+      id: "device",
+      name: "Ноутбук",
+      current: false,
+      revoked: false,
+      platform: "macOS",
+      createdAt: "2026-01-01",
+      lastSeenAt: "2026-01-02",
+    },
+  ]);
+  const revoke = vi.spyOn(api, "syncRevokeDevice").mockResolvedValue(undefined);
+  dialog();
+  expect(screen.queryByText("Ноутбук")).toBeNull();
+  click("Устройства");
+  await screen.findByText("Ноутбук");
+  click("Отозвать");
+  expect(revoke).not.toHaveBeenCalled();
+  expect(screen.getByRole("alert").textContent).toContain("локальные копии");
+  click("Отозвать устройство");
+  await flush();
+  expect(revoke).toHaveBeenCalledWith("device");
+});
+
+test("фоновая проверка не блокирует редактор, скачивание защищает только конкретную базу", async () => {
+  let completeCheck!: (statuses: VaultSyncStatus[]) => void;
+  let completeDownload!: (value: VaultSyncStatus) => void;
+  vi.spyOn(api, "syncCheckUpdates").mockImplementation(
+    () =>
+      new Promise((resolve) => {
+        completeCheck = resolve;
+      }),
+  );
+  const download = vi.spyOn(api, "syncBackground").mockImplementation(
+    () =>
+      new Promise((resolve) => {
+        completeDownload = resolve;
+      }),
+  );
+  const onChanged = vi.fn(async () => {});
+  const options = { enabled: true, config, vaults: [vault], paused: false, onChanged };
+  const hook = renderHook((props) => useBackgroundSync(props), { initialProps: options });
+  expect(hook.result.current.runningRef.current).toBeNull();
+  expect(hook.result.current.checking).toBe(true);
+  hook.rerender({ ...options, paused: true });
+  await act(async () => completeCheck([status]));
+  expect(download).not.toHaveBeenCalled();
+  hook.rerender(options);
+  await act(async () => completeCheck([status]));
+  expect(download).toHaveBeenCalledWith(vault.id, serverUrl, account.userId, status.remoteId, status.revision);
+  expect(hook.result.current.runningRef.current).toBe(vault.id);
+  fireEvent(window, new Event("focus"));
+  fireEvent(window, new Event("online"));
+  expect(download).toHaveBeenCalledTimes(1);
+  await act(async () => completeDownload({ ...status, lastAction: "pulled" }));
+  expect(onChanged).toHaveBeenCalledWith([vault.id]);
+  expect(hook.result.current.runningRef.current).toBeNull();
+});
+
+test.each(["dirty", "conflict", "localChanged"] as const)("фон не скачивает базу с состоянием %s", async (problem) => {
+  const affected =
+    problem === "conflict"
+      ? { ...status, conflictCopy: "copy.kdbx" }
+      : problem === "localChanged"
+        ? { ...status, localChanged: true }
+        : status;
+  vi.spyOn(api, "syncCheckUpdates").mockResolvedValue([affected]);
+  const download = vi.spyOn(api, "syncBackground");
+  renderHook(() =>
+    useBackgroundSync({
+      enabled: true,
+      config: { ...config, vaults: [affected] },
+      paused: false,
+      vaults: [{ ...vault, dirty: problem === "dirty" }],
+      onChanged: async () => {},
+    }),
+  );
+  await flush();
+  expect(download).not.toHaveBeenCalled();
+});
+
+test.each(["pulled", "unknown"] as const)(
+  "при отключении фона начатая загрузка (%s) обновляет снимок до снятия блокировки",
+  async (outcome) => {
+    let finish!: () => void;
+    let refresh!: () => void;
+    vi.spyOn(api, "syncCheckUpdates").mockResolvedValue([status]);
+    vi.spyOn(api, "syncBackground").mockImplementation(
+      () =>
+        new Promise((resolve, reject) => {
+          finish = () =>
+            outcome === "pulled" ? resolve({ ...status, lastAction: "pulled" }) : reject(new Error("persist failed"));
+        }),
+    );
+    const changed = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          refresh = resolve;
+        }),
+    );
+    const options = { enabled: true, config, vaults: [vault], paused: false, onChanged: changed };
+    const hook = renderHook((props) => useBackgroundSync(props), { initialProps: options });
+    await flush();
+    expect(hook.result.current.runningRef.current).toBe(vault.id);
+    hook.rerender({ ...options, enabled: false });
+    await act(async () => finish());
+    expect(changed).toHaveBeenCalledWith([vault.id]);
+    expect(hook.result.current.runningRef.current).toBe(vault.id);
+    await act(async () => refresh());
+    expect(hook.result.current.runningRef.current).toBeNull();
+  },
+);
+
+test("фоновая проверка игнорирует запоздавший ответ после смены аккаунта", async () => {
+  let complete!: (statuses: VaultSyncStatus[]) => void;
+  vi.spyOn(api, "syncCheckUpdates").mockImplementation(
+    () =>
+      new Promise((resolve) => {
+        complete = resolve;
+      }),
+  );
+  const download = vi.spyOn(api, "syncBackground");
+  const props = { enabled: true, config, vaults: [vault], paused: false, onChanged: async () => {} };
+  const hook = renderHook((value) => useBackgroundSync(value), { initialProps: props });
+  hook.rerender({ ...props, config: { ...config, account: { ...account, userId: "other-account" } } });
+  await act(async () => complete([status]));
+  expect(download).not.toHaveBeenCalled();
+});
+
+test("проверяет изменения при фокусе, восстановлении сети и каждую минуту", async () => {
+  vi.useFakeTimers();
+  const check = vi.spyOn(api, "syncCheckUpdates").mockResolvedValue([]);
+  renderHook(() =>
+    useBackgroundSync({
+      enabled: true,
+      config,
+      vaults: [vault],
+      paused: false,
+      onChanged: async () => {},
+    }),
+  );
+  await flush();
+  expect(check).toHaveBeenCalledTimes(1);
+  await act(async () => {
+    window.dispatchEvent(new Event("focus"));
+  });
+  await act(async () => {
+    window.dispatchEvent(new Event("online"));
+  });
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(60_000);
+  });
+  expect(check).toHaveBeenCalledTimes(4);
+});

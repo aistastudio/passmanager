@@ -53,7 +53,7 @@ pub struct RemoteRevision {
     pub created_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerConfig {
     pub api_version: u32,

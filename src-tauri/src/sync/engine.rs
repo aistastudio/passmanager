@@ -132,6 +132,29 @@ pub async fn sync(
     key: Option<DatabaseKey>,
     dirty: bool,
 ) -> AppResult<SyncOutcome> {
+    sync_with_mode(client, path, link, key, dirty, false).await
+}
+
+/// Фоновая проверка может применить входящую версию только к чистому
+/// файлу. Отправка локальных изменений и слияние требуют явной синхронизации.
+pub async fn sync_incoming(
+    client: &SyncClient,
+    path: &Path,
+    link: &VaultSync,
+    key: Option<DatabaseKey>,
+    dirty: bool,
+) -> AppResult<SyncOutcome> {
+    sync_with_mode(client, path, link, key, dirty, true).await
+}
+
+async fn sync_with_mode(
+    client: &SyncClient,
+    path: &Path,
+    link: &VaultSync,
+    key: Option<DatabaseKey>,
+    dirty: bool,
+    incoming_only: bool,
+) -> AppResult<SyncOutcome> {
     if link.conflict_copy.is_some() {
         let mut pending = SyncOutcome::unchanged(SyncAction::KeptBoth, link);
         pending.conflict_copy = link.conflict_copy.as_ref().map(PathBuf::from);
@@ -145,10 +168,29 @@ pub async fn sync(
 
     let local = fs::read(path)?;
     let local_sha = sha256_hex(&local);
+    if incoming_only && local_sha != link.synced_sha256 {
+        let mut pending = SyncOutcome::unchanged(SyncAction::Skipped, link);
+        pending
+            .warnings
+            .push("Локальный файл изменился. Запустите синхронизацию вручную.".into());
+        return Ok(pending);
+    }
     let remote = client.get_vault(&link.vault_id).await?;
 
     let local_changed = local_sha != link.synced_sha256;
     let remote_changed = remote.revision != link.base_revision;
+    if incoming_only && remote.revision < link.base_revision {
+        return Err(AppError::new(
+            "sync_integrity",
+            "Ревизия на сервере старше локальной. Проверьте состояние облака.",
+        ));
+    }
+    if incoming_only && !remote_changed && remote.sha256 != local_sha {
+        return Err(AppError::new(
+            "sync_integrity",
+            "Содержимое ревизии на сервере изменилось. Проверьте состояние облака.",
+        ));
+    }
 
     if !remote_changed {
         if !local_changed {
@@ -176,7 +218,7 @@ pub async fn sync(
                 ..SyncOutcome::unchanged(SyncAction::UpToDate, link)
             });
         }
-        return pull(client, local_sha, link, key, &remote).await;
+        return pull(client, local_sha, link, key, &remote, incoming_only).await;
     }
 
     resolve_conflict(client, path, link, key, local, local_sha).await
@@ -281,9 +323,10 @@ async fn pull(
     link: &VaultSync,
     key: Option<DatabaseKey>,
     remote: &RemoteVault,
+    incoming_only: bool,
 ) -> AppResult<SyncOutcome> {
-    let (revision, data) = client.download(&link.vault_id, None).await?;
-    if sha256_hex(&data) != remote.sha256 {
+    let (revision, data) = client.download(&link.vault_id, Some(remote.revision)).await?;
+    if sha256_hex(&data) != remote.sha256 || revision != remote.revision {
         return Err(AppError::new(
             "sync_integrity",
             "Скачанная ревизия не совпала с метаданными сервера",
@@ -291,6 +334,20 @@ async fn pull(
     }
 
     let (reopened, reload_failed) = reopen(&data, key);
+    if incoming_only {
+        // Фоновая операция не должна заменять работающий файл версией,
+        // которую уже не удалось открыть. Для запертой базы проверяем формат.
+        if reload_failed {
+            return Err(AppError::new(
+                "sync_integrity",
+                "Не удалось открыть новую ревизию прежним ключом. Проверьте файл в облаке.",
+            ));
+        }
+        let version = Database::get_version(&mut data.as_slice())?;
+        if !matches!(version, DatabaseVersion::KDB3(_) | DatabaseVersion::KDB4(_)) {
+            return Err(AppError::invalid("Неподдерживаемый формат базы"));
+        }
+    }
     Ok(SyncOutcome {
         action: SyncAction::Pulled,
         base_revision: revision,

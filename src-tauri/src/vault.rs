@@ -463,6 +463,7 @@ impl Registry {
         let vault = self.get_mut(vault_id)?;
         let open = vault.open.as_mut().ok_or_else(AppError::locked)?;
         let group = parse_group_id(group_id)?;
+        check_destination(&open.db, group)?;
         let otp = checked_totp(input)?;
 
         let id = {
@@ -494,8 +495,8 @@ impl Registry {
         let id = parse_entry_id(entry_id)?;
         let otp = checked_totp(input)?;
         let target = group_id.map(parse_group_id).transpose()?;
-        if target.is_some_and(|group| open.db.group(group).is_none()) {
-            return Err(AppError::not_found("группа"));
+        if let Some(group) = target {
+            check_destination(&open.db, group)?;
         }
         let mut entry = open.db.entry_mut(id).ok_or_else(|| AppError::not_found("запись"))?;
         let mut result = Ok(());
@@ -554,6 +555,7 @@ impl Registry {
         let open = vault.open.as_mut().ok_or_else(AppError::locked)?;
         let id = parse_entry_id(entry_id)?;
         let target = parse_group_id(group_id)?;
+        check_destination(&open.db, target)?;
 
         let mut entry = open.db.entry_mut(id).ok_or_else(|| AppError::not_found("запись"))?;
         let mut result = Ok(());
@@ -602,6 +604,7 @@ impl Registry {
         let vault = self.get_mut(vault_id)?;
         let open = vault.open.as_mut().ok_or_else(AppError::locked)?;
         let parent = parse_group_id(parent_id)?;
+        check_destination(&open.db, parent)?;
 
         {
             let mut group = open.db.group_mut(parent).ok_or_else(|| AppError::not_found("группа"))?;
@@ -636,11 +639,36 @@ impl Registry {
         self.snapshot(vault_id)
     }
 
+    /// Восстанавливаем целую ветку, включая вложенные записи. Назначение вне
+    /// корзины исключает перенос в себя или в собственную подгруппу.
+    pub fn restore_group(&mut self, vault_id: &str, group_id: &str, parent_id: &str) -> AppResult<VaultSnapshot> {
+        let vault = self.get_mut(vault_id)?;
+        let open = vault.open.as_mut().ok_or_else(AppError::locked)?;
+        let id = parse_group_id(group_id)?;
+        let parent = parse_group_id(parent_id)?;
+        let bin = recycle_bin_id(&open.db);
+        if bin == Some(id) || !in_recycle_bin(&open.db, id, bin) {
+            return Err(AppError::invalid("Выберите удалённую группу в корзине"));
+        }
+        check_destination(&open.db, parent)?;
+        open.db
+            .group_mut(id)
+            .ok_or_else(|| AppError::not_found("группа"))?
+            .track_changes()
+            .move_to(parent)
+            .map_err(|_| AppError::invalid("Не удалось восстановить группу"))?;
+        vault.touch();
+        self.snapshot(vault_id)
+    }
+
     pub fn delete_group(&mut self, vault_id: &str, group_id: &str) -> AppResult<VaultSnapshot> {
         let vault = self.get_mut(vault_id)?;
         let open = vault.open.as_mut().ok_or_else(AppError::locked)?;
         let id = parse_group_id(group_id)?;
 
+        if recycle_bin_id(&open.db) == Some(id) {
+            return Err(AppError::invalid("Саму корзину удалить нельзя"));
+        }
         if open.db.root().id() == id {
             return Err(AppError::invalid("Корневую группу удалить нельзя"));
         }
@@ -648,14 +676,32 @@ impl Registry {
         let bin = ensure_recycle_bin(&mut open.db);
         let inside_bin = in_recycle_bin(&open.db, id, bin);
 
-        let mut group = open.db.group_mut(id).ok_or_else(|| AppError::not_found("группа"))?;
         match bin {
             Some(bin_id) if bin_id != id && !inside_bin => {
-                group
+                open.db
+                    .group_mut(id)
+                    .ok_or_else(|| AppError::not_found("группа"))?
+                    .track_changes()
                     .move_to(bin_id)
                     .map_err(|_| AppError::invalid("Не удалось переместить группу в корзину"))?;
             }
-            _ => group.remove(),
+            _ => {
+                // Записываем удаление всех дочерних объектов. GroupMut::remove
+                // также очищает ссылки на пользовательские иконки и метаданные.
+                let mut deleted = Vec::new();
+                collect_group_objects(
+                    open.db.group(id).ok_or_else(|| AppError::not_found("группа"))?,
+                    &mut deleted,
+                );
+                let now = Times::now();
+                for uuid in deleted {
+                    open.db.deleted_objects.insert(uuid, Some(now));
+                }
+                open.db
+                    .group_mut(id)
+                    .ok_or_else(|| AppError::not_found("группа"))?
+                    .remove();
+            }
         }
 
         vault.touch();
@@ -905,6 +951,14 @@ impl Registry {
     }
 }
 
+fn collect_group_objects(group: GroupRef<'_>, objects: &mut Vec<Uuid>) {
+    objects.push(group.id().uuid());
+    objects.extend(group.entries().map(|entry| entry.id().uuid()));
+    for child in group.groups() {
+        collect_group_objects(child, objects);
+    }
+}
+
 /// Параметры новой базы: KDBX 4.1, AES-256, сжатие GZip, Argon2id
 /// (64 МиБ памяти, 3 прохода, 4 потока).
 pub fn new_database_config() -> DatabaseConfig {
@@ -1073,6 +1127,16 @@ fn ensure_recycle_bin(db: &mut Database) -> Option<GroupId> {
     db.meta.recyclebin_uuid = Some(id.uuid());
     db.meta.recyclebin_changed = Some(Times::now());
     Some(id)
+}
+
+fn check_destination(db: &Database, group: GroupId) -> AppResult<()> {
+    if db.group(group).is_none() {
+        return Err(AppError::not_found("группа"));
+    }
+    if in_recycle_bin(db, group, recycle_bin_id(db)) {
+        return Err(AppError::invalid("Выберите группу вне корзины"));
+    }
+    Ok(())
 }
 
 fn in_recycle_bin(db: &Database, group: GroupId, bin: Option<GroupId>) -> bool {

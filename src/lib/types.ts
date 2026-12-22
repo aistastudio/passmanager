@@ -156,6 +156,10 @@ export interface VaultSyncStatus {
   lastWarning: string | null;
   merge: MergeReport | null;
   conflictCopy: string | null;
+  /** Последняя проверенная облачная ревизия. */
+  remoteRevision?: number | null;
+  lastCheckedAt?: string | null;
+  lastCheckError?: string | null;
 }
 
 export interface SyncConfigInfo {
@@ -170,6 +174,14 @@ export interface AuthStatus {
   /** `authenticated` или `verification_required`. */
   status: string;
   email: string;
+}
+
+export interface SyncServerConfig {
+  apiVersion: number;
+  registration: string;
+  emailVerification: boolean;
+  plansEnabled: boolean;
+  maintenance: boolean;
 }
 
 export interface DeviceInfo {

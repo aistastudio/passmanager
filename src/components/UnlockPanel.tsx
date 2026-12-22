@@ -1,3 +1,4 @@
+import { useDisclosure } from "../hooks/useDisclosure";
 import { useState, type FormEvent } from "react";
 import { Eye, EyeOff, Lock, Trash2 } from "lucide-react";
 
@@ -13,7 +14,7 @@ interface UnlockPanelProps {
 
 export function UnlockPanel({ vault, onUnlock, onRemove }: UnlockPanelProps) {
   const [password, setPassword] = useState("");
-  const [revealed, setRevealed] = useState(false);
+  const [revealed, setRevealed] = useDisclosure();
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 

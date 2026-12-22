@@ -1,3 +1,4 @@
+import { useDisclosure } from "../hooks/useDisclosure";
 import { useEffect, useState, type ReactNode } from "react";
 import {
   AlertTriangle,
@@ -42,6 +43,7 @@ interface EntryDetailProps {
   vaultName: string;
   onEdit: () => void;
   onDelete: () => void;
+  onRecover: () => void;
   onCopy: (value: string, label: string, secret: boolean) => void;
   onOpenUrl: (url: string) => void;
   onAddAttachment: () => void;
@@ -57,6 +59,7 @@ export function EntryDetail({
   vaultName,
   onEdit,
   onDelete,
+  onRecover,
   onCopy,
   onOpenUrl,
   onAddAttachment,
@@ -140,7 +143,14 @@ export function EntryDetail({
             Срок действия записи истёк {detail.expiresAt ? formatDate(detail.expiresAt) : ""}. Пароль стоит обновить.
           </Banner>
         ) : null}
-        {detail.inRecycleBin ? <Banner tone="muted">Запись в корзине. Удаление отсюда окончательное.</Banner> : null}
+        {detail.inRecycleBin ? (
+          <div className="flex items-center justify-between gap-2 rounded-md bg-muted px-3 py-2 text-sm">
+            <span>Запись в корзине. Удаление отсюда окончательное.</span>
+            <Button variant="secondary" size="sm" onClick={onRecover}>
+              Восстановить в…
+            </Button>
+          </div>
+        ) : null}
 
         {device && (
           <DeviceSection
@@ -407,7 +417,7 @@ interface FieldRowProps {
 }
 
 function FieldRow({ label, value, secret = false, onCopy, onOpen }: FieldRowProps) {
-  const [revealed, setRevealed] = useState(false);
+  const [revealed, setRevealed] = useDisclosure();
 
   useEffect(() => {
     setRevealed(false);
@@ -525,7 +535,7 @@ function CardSection({ fields, onCopy }: { fields: CustomField[]; onCopy: CopyHa
 
 /** Номер карты: по умолчанию видны только последние 4 цифры. */
 function CardNumberRow({ value, onCopy }: { value: string; onCopy: () => void }) {
-  const [revealed, setRevealed] = useState(false);
+  const [revealed, setRevealed] = useDisclosure();
 
   useEffect(() => {
     setRevealed(false);
@@ -597,7 +607,7 @@ function AddressSection({ fields, onCopy }: { fields: CustomField[]; onCopy: Cop
 }
 
 function SeedPhraseSection({ value, onCopy }: { value: string; onCopy: () => void }) {
-  const [revealed, setRevealed] = useState(false);
+  const [revealed, setRevealed] = useDisclosure();
 
   useEffect(() => {
     setRevealed(false);
@@ -647,7 +657,7 @@ function SeedPhraseSection({ value, onCopy }: { value: string; onCopy: () => voi
         </p>
       )}
       <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">
-        Фраза даёт полный доступ к кошельку. Скопированная фраза удаляется из буфера через 20 секунд.
+        Фраза даёт полный доступ к кошельку. Время очистки буфера задаётся в настройках.
       </p>
     </section>
   );

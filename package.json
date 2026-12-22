@@ -9,6 +9,7 @@
     "dev": "vite",
     "test": "vitest run",
     "build": "tsc && vite build",
+    "build:local": "tsc && vite build --mode local-cloud",
     "preview": "vite preview",
     "tauri": "tauri"
   },

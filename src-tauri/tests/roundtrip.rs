@@ -11,7 +11,7 @@ use std::process::{Command, Stdio};
 
 use keepass::DatabaseVersion;
 use passmanager_lib::dto::{CustomFieldInput, EntryInput, GroupDto};
-use passmanager_lib::vault::{open_file, Registry};
+use passmanager_lib::vault::{Registry, open_file};
 
 const PASSWORD: &str = "test";
 
@@ -183,7 +183,9 @@ fn reads_keepassxc_database() {
 
 #[test]
 fn wrong_password_is_reported() {
-    let error = open_file(&fixture(), "не тот пароль").err().expect("должна быть ошибка");
+    let error = open_file(&fixture(), "не тот пароль")
+        .err()
+        .expect("должна быть ошибка");
     assert_eq!(error.code, "wrong_password", "сообщение: {}", error.message);
 }
 
@@ -213,7 +215,11 @@ fn search_spans_all_unlocked_vaults() {
     assert!(registry.search("hunter2", 100).is_empty(), "пароли не ищутся");
 
     registry.lock(&first).expect("lock");
-    assert_eq!(registry.search("octocat", 100).len(), 1, "заблокированные базы не ищутся");
+    assert_eq!(
+        registry.search("octocat", 100).len(),
+        1,
+        "заблокированные базы не ищутся"
+    );
 }
 
 #[test]
@@ -229,11 +235,7 @@ fn save_as_converts_to_kdbx41_and_preserves_content() {
         .expect("GitHub")
         .clone();
 
-    let history_before = registry
-        .entry_detail(&id, &github.id)
-        .expect("detail")
-        .history
-        .len();
+    let history_before = registry.entry_detail(&id, &github.id).expect("detail").history.len();
 
     let detail = registry
         .update_entry(
@@ -305,7 +307,12 @@ fn save_as_converts_to_kdbx41_and_preserves_content() {
     }
 
     let xml = run_cli(&cli, &["export", "-f", "xml", "-q", path], "test\n");
-    for marker in ["<Key>otp</Key>", "JBSWY3DPEHPK3PXP", "<Key>Region</Key>", "<Key>PIN</Key>"] {
+    for marker in [
+        "<Key>otp</Key>",
+        "JBSWY3DPEHPK3PXP",
+        "<Key>Region</Key>",
+        "<Key>PIN</Key>",
+    ] {
         assert!(xml.contains(marker), "в XML-экспорте нет {marker}");
     }
 
@@ -444,7 +451,10 @@ fn creates_new_vault_that_keepassxc_can_open() {
 
     let snapshot = registry.snapshot(&info.id).expect("snapshot");
     assert!(snapshot.entries.is_empty());
-    assert!(snapshot.recycle_bin_id.is_none(), "корзина появится при первом удалении");
+    assert!(
+        snapshot.recycle_bin_id.is_none(),
+        "корзина появится при первом удалении"
+    );
 
     // Перечитываем с диска: пароль подходит, чужой — нет.
     let reopened = open_file(&path, "pass-1234").expect("open");
@@ -452,7 +462,11 @@ fn creates_new_vault_that_keepassxc_can_open() {
     assert_eq!(open_file(&path, "wrong").err().expect("ошибка").code, "wrong_password");
 
     if let Some(cli) = keepassxc_cli() {
-        let info = run_cli(&cli, &["db-info", "-q", path.to_str().expect("utf-8 path")], "pass-1234\n");
+        let info = run_cli(
+            &cli,
+            &["db-info", "-q", path.to_str().expect("utf-8 path")],
+            "pass-1234\n",
+        );
         assert!(info.contains("Argon2"), "KeePassXC не видит Argon2: {info}");
         assert!(info.contains("Number of entries: 0"), "{info}");
     }
@@ -503,7 +517,10 @@ fn kdbx40_requires_explicit_upgrade_before_save() {
     let snapshot = registry.snapshot(&info.id).expect("snapshot");
     assert!(snapshot.vault.needs_upgrade);
 
-    let error = registry.prepare_save(&info.id, false).err().expect("должна быть ошибка");
+    let error = registry
+        .prepare_save(&info.id, false)
+        .err()
+        .expect("должна быть ошибка");
     assert_eq!(error.code, "upgrade_required");
 
     let prepared = registry.prepare_save(&info.id, true).expect("save с апгрейдом");
@@ -514,4 +531,204 @@ fn kdbx40_requires_explicit_upgrade_before_save() {
     assert_eq!(info.format.as_deref(), Some("KDBX4.1"));
     assert!(info.can_save);
     assert!(!info.needs_upgrade);
+}
+
+#[test]
+fn trash_is_not_a_destination_and_deleted_groups_restore_with_children() {
+    let dir = temp_dir("restore-group");
+    let (mut registry, source_id) = unlocked_registry(&fixture());
+    let path = dir.join("trash.kdbx");
+    let (prepared, vault) = registry.prepare_save_as(&source_id, &path).unwrap();
+    fs::write(&path, prepared.data).unwrap();
+    let id = vault.id.as_str();
+    let snapshot = registry.snapshot(id).unwrap();
+    let root = snapshot.root.id;
+    let work = snapshot.root.children.iter().find(|g| g.name == "Work").unwrap();
+    let input = EntryInput {
+        title: "restore-fixture-8392".into(),
+        ..Default::default()
+    };
+    let snapshot = registry.create_group(id, &work.id, "Nested").unwrap();
+    let nested = &snapshot
+        .root
+        .children
+        .iter()
+        .find(|g| g.id == work.id)
+        .unwrap()
+        .children
+        .iter()
+        .find(|g| g.name == "Nested")
+        .unwrap()
+        .id;
+    let child = registry.create_entry(id, nested, &input).unwrap();
+    let other = registry
+        .create_entry(
+            id,
+            &root,
+            &EntryInput {
+                title: "Keep".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let bin = registry.delete_group(id, &work.id).unwrap().recycle_bin_id.unwrap();
+    assert!(registry.entry_detail(id, &child.id).unwrap().in_recycle_bin);
+    assert!(registry.search("restore-fixture-8392", 10).is_empty());
+    for destination in [&bin, &work.id, nested] {
+        assert!(registry.create_entry(id, destination, &input).is_err());
+        assert!(registry.create_group(id, destination, "forbidden").is_err());
+        assert!(registry.move_entry(id, &other.id, destination).is_err());
+        assert!(
+            registry
+                .update_and_move(id, &other.id, &input, Some(destination))
+                .is_err()
+        );
+        assert!(registry.restore_group(id, &work.id, destination).is_err());
+    }
+    assert_eq!(registry.entry_detail(id, &other.id).unwrap().title, "Keep");
+    assert!(registry.delete_group(id, &bin).is_err());
+    assert!(registry.restore_group(id, &bin, &root).is_err());
+    registry.restore_group(id, &work.id, &root).unwrap();
+    assert!(registry.restore_group(id, &work.id, &root).is_err());
+    assert_eq!(registry.search("restore-fixture-8392", 10).len(), 1);
+    registry.delete_entry(id, &child.id).unwrap();
+    assert!(registry.move_entry(id, &child.id, &bin).is_err());
+    registry.move_entry(id, &child.id, nested).unwrap();
+    let saved = registry.prepare_save(id, false).unwrap();
+    fs::write(&path, saved.data).unwrap();
+    let (reopened, file) = unlocked_registry(&path);
+    let restored = reopened.entry_detail(&file, &child.id).unwrap();
+    assert_eq!(restored.group_id, *nested);
+    assert!(!restored.in_recycle_bin);
+    assert_eq!(restored.group_path, ["Work", "Nested"]);
+}
+
+#[test]
+fn recycle_operations_survive_merging_with_an_unrelated_change() {
+    use keepass::db::Times;
+
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source.kdbx");
+    let (mut original, _) = passmanager_lib::vault::create_database("Merge test", PASSWORD).unwrap();
+    let root = original.db.root().id();
+    let work = original.db.root_mut().add_group().edit(|g| g.name = "Work".into()).id();
+    let nested = original
+        .db
+        .group_mut(work)
+        .unwrap()
+        .add_group()
+        .edit(|g| g.name = "Nested".into())
+        .id();
+    let entry = original.db.group_mut(nested).unwrap().add_entry().id();
+    let independent = original.db.root_mut().add_entry().id();
+    let bin = original
+        .db
+        .root_mut()
+        .add_group()
+        .edit(|g| g.name = "Recycle Bin".into())
+        .id();
+    original.db.meta.recyclebin_uuid = Some(bin.uuid());
+
+    let old = Times::epoch();
+    original.db.group_mut(work).unwrap().times.location_changed = Some(old);
+    original.db.entry_mut(entry).unwrap().times.location_changed = Some(old);
+    original.db.entry_mut(independent).unwrap().times.last_modification = Some(old);
+    let mut bytes = Vec::new();
+    original.db.save(&mut bytes, original.key.clone()).unwrap();
+    fs::write(&source, &bytes).unwrap();
+
+    let (mut registry, id) = unlocked_registry(&source);
+    let work_id = work.uuid().to_string();
+    let root_id = root.uuid().to_string();
+    registry.delete_group(&id, &work_id).unwrap();
+    fs::write(&source, registry.prepare_save(&id, false).unwrap().data).unwrap();
+    let moved = open_file(&source, PASSWORD).unwrap();
+    let moved_group = moved.db.group(work).unwrap();
+    assert_eq!(moved_group.parent().unwrap().id(), bin);
+    assert!(moved_group.times.location_changed.unwrap() > old);
+    original.db.merge(&moved.db).unwrap();
+    assert_eq!(original.db.group(work).unwrap().parent().unwrap().id(), bin);
+
+    // Снимок корзины имеет более раннюю метку перемещения. Это имитирует
+    // сохранённую на другом устройстве ревизию и делает тест независимым от точности часов.
+    let mut other = open_file(&source, PASSWORD).unwrap();
+    other.db.group_mut(work).unwrap().times.location_changed = Some(old);
+    let trash = dir.path().join("trash.kdbx");
+    let mut bytes = Vec::new();
+    other.db.save(&mut bytes, other.key.clone()).unwrap();
+    fs::write(&trash, &bytes).unwrap();
+
+    // В независимой копии правят запись вне корзины.
+    let concurrent = dir.path().join("concurrent.kdbx");
+    {
+        let mut unrelated = other.db.entry_mut(independent).unwrap();
+        unrelated.set_unprotected("Title", "Независимая правка");
+        unrelated.times.last_modification = Some(Times::now());
+    }
+    let mut bytes = Vec::new();
+    other.db.save(&mut bytes, other.key.clone()).unwrap();
+    fs::write(&concurrent, &bytes).unwrap();
+
+    let restore_path = dir.path().join("restore.kdbx");
+    fs::copy(&trash, &restore_path).unwrap();
+    let (mut restoring, restore_id) = unlocked_registry(&restore_path);
+    restoring.restore_group(&restore_id, &work_id, &root_id).unwrap();
+    fs::write(&restore_path, restoring.prepare_save(&restore_id, false).unwrap().data).unwrap();
+
+    let restored = open_file(&restore_path, PASSWORD).unwrap();
+    assert!(restored.db.group(work).unwrap().times.location_changed.unwrap() > old);
+    let mut merged = open_file(&concurrent, PASSWORD).unwrap();
+    merged.db.merge(&restored.db).unwrap();
+    assert_eq!(merged.db.group(work).unwrap().parent().unwrap().id(), root);
+    assert_eq!(merged.db.entry(entry).unwrap().parent().id(), nested);
+    assert_eq!(
+        merged.db.entry(independent).unwrap().get_title(),
+        Some("Независимая правка")
+    );
+
+    // Удаление всей ветки не должно воскресить её из старой копии.
+    let deleted = dir.path().join("deleted.kdbx");
+    fs::copy(&trash, &deleted).unwrap();
+    let (mut registry, id) = unlocked_registry(&deleted);
+    registry.delete_group(&id, &work_id).unwrap();
+    fs::write(&deleted, registry.prepare_save(&id, false).unwrap().data).unwrap();
+
+    for reversed in [false, true] {
+        let (left, right) = if reversed {
+            (&concurrent, &deleted)
+        } else {
+            (&deleted, &concurrent)
+        };
+        let mut dest = open_file(left, PASSWORD).unwrap();
+        let other = open_file(right, PASSWORD).unwrap();
+        dest.db.merge(&other.db).unwrap();
+        assert!(dest.db.group(work).is_none());
+        assert!(dest.db.group(nested).is_none());
+        assert!(dest.db.entry(entry).is_none());
+        assert_eq!(
+            dest.db.entry(independent).unwrap().get_title(),
+            Some("Независимая правка")
+        );
+        for uuid in [work.uuid(), nested.uuid(), entry.uuid()] {
+            assert!(dest.db.deleted_objects.contains_key(&uuid));
+        }
+    }
+
+    // Обычная запись так же отслеживает перемещение и окончательное удаление.
+    let single = dir.path().join("entry.kdbx");
+    fs::copy(&trash, &single).unwrap();
+    let (mut registry, id) = unlocked_registry(&single);
+    registry.move_entry(&id, &entry.uuid().to_string(), &root_id).unwrap();
+    let prepared = registry.prepare_save(&id, false).unwrap();
+    fs::write(&single, prepared.data).unwrap();
+    registry.mark_saved(&id, prepared.revision).unwrap();
+    let reopened = open_file(&single, PASSWORD).unwrap();
+    assert!(reopened.db.entry(entry).unwrap().times.location_changed.unwrap() > old);
+    registry.delete_entry(&id, &entry.uuid().to_string()).unwrap();
+    registry.delete_entry(&id, &entry.uuid().to_string()).unwrap();
+    fs::write(&single, registry.prepare_save(&id, false).unwrap().data).unwrap();
+    let reopened = open_file(&single, PASSWORD).unwrap();
+    assert!(reopened.db.entry(entry).is_none());
+    assert!(reopened.db.deleted_objects.contains_key(&entry.uuid()));
+    assert!(reopened.db.group(bin).is_some());
 }

@@ -286,3 +286,172 @@ async fn attach_refuses_dirty_vault_download_is_exclusive_and_links_are_scoped()
         remote["remoteId"]
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn background_sync_checks_and_pulls_but_never_uploads_or_overwrites_local_changes() {
+    use passmanager_lib::sync::client::{IfMatch, PushOutcome, SyncClient};
+
+    let h = harness().await;
+    h.ok("sync_set_server", json!({"url": h.base_url}));
+    assert_eq!(h.ok("sync_server_config", json!({}))["registration"], "open");
+    let email = format!("{}@example.com", uuid::Uuid::new_v4().simple());
+    assert_eq!(
+        h.err("sync_register", json!({"email":email,"password":"short"}))["code"],
+        "invalid_input"
+    );
+    h.ok("sync_register", json!({"email":email,"password":ACCOUNT_PASSWORD}));
+    let user_id = h.ok("sync_config", json!({}))["account"]["userId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let path = h.path("background.kdbx");
+    let created = h.ok("create_vault", json!({"path":path,"password":PASSWORD,"name":"Общая"}));
+    let vault_id = created["vault"]["id"].as_str().unwrap().to_string();
+    let linked = h.ok("sync_link", json!({"vaultId":vault_id}));
+    let remote_id = linked["remoteId"].as_str().unwrap();
+    let check = json!({"serverUrl":h.base_url,"userId":user_id});
+    let pull = json!({"serverUrl":h.base_url,"userId":user_id,"vaultId":vault_id,"remoteId":remote_id,"revision":1});
+
+    let first_check = h.ok("sync_check_updates", check.clone());
+    assert_eq!(first_check[0]["remoteRevision"], 1);
+    assert!(first_check[0]["lastCheckedAt"].is_string());
+
+    // Новая ревизия другого устройства. До явной фоновой загрузки
+    // проверка метаданных ничего не заменяет на диске.
+    let login = SyncClient::new(&h.base_url, None)
+        .unwrap()
+        .login(&email, ACCOUNT_PASSWORD.as_bytes())
+        .await
+        .unwrap();
+    let second = SyncClient::new(&h.base_url, login.tokens.device_token).unwrap();
+    let (remote, bytes) = passmanager_lib::vault::create_database("Обновлённая", PASSWORD).unwrap();
+    drop(remote);
+    assert!(matches!(
+        second
+            .upload(remote_id, bytes.clone(), IfMatch::Revision(1))
+            .await
+            .unwrap(),
+        PushOutcome::Created(_)
+    ));
+    let before = std::fs::read(&path).unwrap();
+    let checked = h.ok("sync_check_updates", check.clone());
+    assert_eq!(checked[0]["revision"], 1);
+    assert_eq!(checked[0]["remoteRevision"], 2);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(h.ok("sync_background", pull.clone())["lastAction"], "pulled");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    // Запоздавший запрос к прежней ревизии пропускается.
+    assert_eq!(h.ok("sync_background", pull.clone()), Value::Null);
+    let pull = json!({"serverUrl":h.base_url,"userId":user_id,"vaultId":vault_id,"remoteId":remote_id,"revision":2});
+
+    // Создаём локальную правку; фон не перезаписывает её и не отправляет.
+    let snapshot = h.ok("vault_snapshot", json!({"id":vault_id}));
+    let new_group = snapshot["root"]["id"].as_str().unwrap();
+    h.ok(
+        "create_entry",
+        json!({"vaultId":vault_id,"groupId":new_group,"input":entry_input("Локальная","pw")}),
+    );
+    assert_eq!(h.ok("sync_background", pull.clone())["lastAction"], "skipped");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    h.ok("save_vault", json!({"id":vault_id,"allowUpgrade":false}));
+    let local = std::fs::read(&path).unwrap();
+    assert_ne!(local, bytes);
+    let skipped = h.ok("sync_background", pull.clone());
+    assert_eq!(skipped["lastAction"], "skipped");
+    assert!(skipped["lastWarning"].as_str().unwrap().contains("вручную"));
+    assert_eq!(second.get_vault(remote_id).await.unwrap().revision, 2);
+    assert_eq!(std::fs::read(&path).unwrap(), local);
+
+    let wrong =
+        json!({"serverUrl":h.base_url,"userId":"different","vaultId":vault_id,"remoteId":remote_id,"revision":2});
+    assert_eq!(h.ok("sync_background", wrong), Value::Null);
+    assert_eq!(
+        h.ok(
+            "sync_check_updates",
+            json!({"serverUrl":h.base_url,"userId":"different"})
+        ),
+        json!([])
+    );
+    // Явная синхронизация обеспечивает повтор отправки после фоновой проверки.
+    assert_eq!(h.ok("sync_now", json!({"vaultId":vault_id}))["lastAction"], "pushed");
+    assert_eq!(second.get_vault(remote_id).await.unwrap().revision, 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn background_sync_rejects_bad_revision_without_replacing_working_database() {
+    use passmanager_lib::sync::client::{IfMatch, PushOutcome, SyncClient};
+
+    let h = harness().await;
+    h.ok("sync_set_server", json!({"url":h.base_url}));
+    let email = format!("{}@example.com", uuid::Uuid::new_v4().simple());
+    h.ok("sync_register", json!({"email":email,"password":ACCOUNT_PASSWORD}));
+    let user_id = h.ok("sync_config", json!({}))["account"]["userId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let path = h.path("working.kdbx");
+    let created = h.ok(
+        "create_vault",
+        json!({"path":path,"password":PASSWORD,"name":"Working"}),
+    );
+    let vault_id = created["vault"]["id"].as_str().unwrap().to_string();
+    let linked = h.ok("sync_link", json!({"vaultId":vault_id}));
+    let remote_id = linked["remoteId"].as_str().unwrap();
+    let before = std::fs::read(&path).unwrap();
+
+    let login = SyncClient::new(&h.base_url, None)
+        .unwrap()
+        .login(&email, ACCOUNT_PASSWORD.as_bytes())
+        .await
+        .unwrap();
+    let second = SyncClient::new(&h.base_url, login.tokens.device_token).unwrap();
+    let (_, wrong_password) = passmanager_lib::vault::create_database("New key", "new-password").unwrap();
+    assert!(matches!(
+        second
+            .upload(remote_id, wrong_password, IfMatch::Revision(1))
+            .await
+            .unwrap(),
+        PushOutcome::Created(_)
+    ));
+    let request = json!({"serverUrl":h.base_url,"userId":user_id,"vaultId":vault_id,"remoteId":remote_id,"revision":1});
+    let error = h.err("sync_background", request.clone());
+    assert_eq!(error["code"], "sync_integrity");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(h.ok("vault_snapshot", json!({"id":vault_id}))["vault"]["locked"], false);
+
+    h.ok("lock_vault", json!({"id":vault_id}));
+    assert!(matches!(
+        second
+            .upload(remote_id, b"not a database".to_vec(), IfMatch::Revision(2))
+            .await
+            .unwrap(),
+        PushOutcome::Created(_)
+    ));
+    h.err("sync_background", request);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(h.ok("sync_config", json!({}))["vaults"][0]["revision"], 1);
+
+    // Имитация восстановления старой резервной копии на сервере.
+    h.webview
+        .state::<AppState>()
+        .sync()
+        .vaults
+        .get_mut(&vault_id)
+        .unwrap()
+        .base_revision = 99;
+    let check = h.ok("sync_check_updates", json!({"serverUrl":h.base_url,"userId":user_id}));
+    assert!(
+        check[0]["lastCheckError"]
+            .as_str()
+            .unwrap()
+            .contains("старше локальной")
+    );
+    let error = h.err(
+        "sync_background",
+        json!({"serverUrl":h.base_url,"userId":user_id,"vaultId":vault_id,"remoteId":remote_id,"revision":99}),
+    );
+    assert_eq!(error["code"], "sync_integrity");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    h.ok("sync_delete_account", json!({}));
+}

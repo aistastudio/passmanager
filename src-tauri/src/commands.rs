@@ -47,8 +47,17 @@ pub fn unlock_vault(state: State<'_, AppState>, id: String, password: String) ->
 }
 
 #[tauri::command(async)]
-pub fn lock_vault(state: State<'_, AppState>, id: String) -> AppResult<VaultInfo> {
-    state.registry().lock(&id)
+pub fn lock_vault(state: State<'_, AppState>, id: String, discard_changes: Option<bool>) -> AppResult<VaultInfo> {
+    let mut registry = state.registry();
+    if discard_changes != Some(true)
+        && registry
+            .list()
+            .iter()
+            .any(|vault| vault.id == id && !vault.locked && vault.dirty)
+    {
+        return Err(AppError::new("dirty", "Сначала сохраните изменения базы"));
+    }
+    registry.lock(&id)
 }
 
 #[tauri::command(async)]
@@ -64,8 +73,12 @@ pub fn idle_lock(
 }
 
 #[tauri::command(async)]
-pub fn lock_all_vaults(state: State<'_, AppState>) -> Vec<VaultInfo> {
-    state.registry().lock_all()
+pub fn lock_all_vaults(state: State<'_, AppState>, discard_changes: Option<bool>) -> AppResult<Vec<VaultInfo>> {
+    let mut registry = state.registry();
+    if discard_changes != Some(true) && registry.list().iter().any(|vault| !vault.locked && vault.dirty) {
+        return Err(AppError::new("dirty", "Сначала сохраните изменения открытых баз"));
+    }
+    Ok(registry.lock_all())
 }
 
 #[tauri::command(async)]
@@ -144,6 +157,16 @@ pub fn rename_group(
     name: String,
 ) -> AppResult<VaultSnapshot> {
     state.registry().rename_group(&vault_id, &group_id, &name)
+}
+
+#[tauri::command(async)]
+pub fn restore_group(
+    state: State<'_, AppState>,
+    vault_id: String,
+    group_id: String,
+    parent_id: String,
+) -> AppResult<VaultSnapshot> {
+    state.registry().restore_group(&vault_id, &group_id, &parent_id)
 }
 
 #[tauri::command(async)]
@@ -304,7 +327,8 @@ pub fn create_vault(
 
 /// Завершает приложение (после подтверждения о несохранённых изменениях).
 #[tauri::command(async)]
-pub fn quit_app<R: tauri::Runtime>(app: AppHandle<R>) {
+pub fn quit_app<R: tauri::Runtime>(app: AppHandle<R>, state: State<'_, AppState>) {
+    state.confirm_exit();
     app.exit(0);
 }
 

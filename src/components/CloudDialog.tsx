@@ -1,9 +1,19 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { Cloud, History, Link2, LogOut, Monitor, RefreshCw, Trash2, Unlink } from "lucide-react";
 
 import { api, dialogs } from "../lib/api";
+import { PASSMANAGER_CLOUD_URL } from "../lib/cloud";
 import { errorMessage } from "../lib/errors";
-import type { DeviceInfo, RemoteRevision, RemoteVault, SyncConfigInfo, VaultInfo, VaultSyncStatus } from "../lib/types";
+import type {
+  AccountInfo,
+  DeviceInfo,
+  RemoteRevision,
+  RemoteVault,
+  SyncConfigInfo,
+  SyncServerConfig,
+  VaultInfo,
+  VaultSyncStatus,
+} from "../lib/types";
 import { Button } from "./ui/Button";
 import { Dialog } from "./ui/Dialog";
 import { Field, Input } from "./ui/Input";
@@ -12,6 +22,7 @@ import { useToast } from "./ui/Toast";
 interface CloudDialogProps {
   open: boolean;
   onClose: () => void;
+  onBusyChange?: (busy: boolean) => void;
   vaults: VaultInfo[];
   config: SyncConfigInfo | null;
   /** Вызывается после каждой операции: приложение перечитывает базы и состояние синхронизации. */
@@ -24,7 +35,7 @@ const ACTION_LABELS: Record<string, string> = {
   pulled: "Получена новая версия",
   merged: "Конфликт разрешён слиянием",
   keptBoth: "Сохранены обе версии",
-  skipped: "Есть несохранённые изменения",
+  skipped: "Синхронизация отложена",
 };
 
 function formatSize(bytes: number): string {
@@ -60,26 +71,40 @@ export function describeSync(status: VaultSyncStatus): string {
 function statusLine(status: VaultSyncStatus): string {
   if (status.lastError) return status.lastError;
   if (status.conflictCopy) return "Конфликт — выберите основную версию";
+  if (status.lastCheckError) return status.lastCheckError;
   if (status.localChanged) return "Есть неотправленные изменения";
+  if (status.remoteRevision != null && status.revision != null && status.remoteRevision > status.revision)
+    return `Доступна ревизия ${status.remoteRevision}`;
   if (status.lastAction) return ACTION_LABELS[status.lastAction] ?? status.lastAction;
   return "Привязана к облаку";
 }
 
-export function CloudDialog({ open, onClose, vaults, config, onChanged }: CloudDialogProps) {
+export function CloudDialog({ open, onClose, vaults, config, onChanged, onBusyChange }: CloudDialogProps) {
   const toast = useToast();
   const [url, setUrl] = useState("");
+  const [serverKind, setServerKind] = useState<"default" | "custom">(PASSMANAGER_CLOUD_URL ? "default" : "custom");
+  const [serverConfig, setServerConfig] = useState<SyncServerConfig | null>(null);
+  const [serverConfigError, setServerConfigError] = useState<string | null>(null);
+  const [tab, setTab] = useState<"vaults" | "devices" | "account">("vaults");
   const [editingServer, setEditingServer] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
+  useEffect(() => {
+    onBusyChange?.(busy !== null);
+    return () => onBusyChange?.(false);
+  }, [busy, onBusyChange]);
 
   const [mode, setMode] = useState<"login" | "register">("login");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
   const [pendingEmail, setPendingEmail] = useState<string | null>(null);
   const [code, setCode] = useState("");
 
   const [remote, setRemote] = useState<RemoteVault[] | null>(null);
-  const [confirmation, setConfirmation] = useState<{ text: string; execute: () => void } | null>(null);
+  const [remoteError, setRemoteError] = useState<string | null>(null);
+  const remoteRequest = useRef(0);
+  const [confirmation, setConfirmation] = useState<{ text: string; execute: () => void; label?: string } | null>(null);
   const [attachChoice, setAttachChoice] = useState<Record<string, string>>({});
   const [historyFor, setHistoryFor] = useState<string | null>(null);
   const [history, setHistory] = useState<RemoteRevision[]>([]);
@@ -87,6 +112,11 @@ export function CloudDialog({ open, onClose, vaults, config, onChanged }: CloudD
   const [confirmDelete, setConfirmDelete] = useState(false);
 
   const [devices, setDevices] = useState<DeviceInfo[] | null>(null);
+  const [devicesError, setDevicesError] = useState<string | null>(null);
+  const devicesRequest = useRef(0);
+  const [accountInfo, setAccountInfo] = useState<AccountInfo | null>(null);
+  const [accountError, setAccountError] = useState<string | null>(null);
+  const accountRequest = useRef(0);
   const [renameId, setRenameId] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState("");
 
@@ -102,19 +132,38 @@ export function CloudDialog({ open, onClose, vaults, config, onChanged }: CloudD
   );
 
   const loadRemote = useCallback(async () => {
+    const request = ++remoteRequest.current;
+    setRemote(null);
+    setRemoteError(null);
     try {
-      setRemote(await api.syncRemoteVaults());
-    } catch {
-      // Список баз в облаке не критичен: остальные действия работают без него.
-      setRemote(null);
+      const result = await api.syncRemoteVaults();
+      if (request === remoteRequest.current) setRemote(result);
+    } catch (cause) {
+      if (request === remoteRequest.current) setRemoteError(errorMessage(cause));
     }
   }, []);
 
   const loadDevices = useCallback(async () => {
+    const request = ++devicesRequest.current;
+    setDevices(null);
+    setDevicesError(null);
     try {
-      setDevices(await api.syncDevices());
-    } catch {
-      setDevices(null);
+      const result = await api.syncDevices();
+      if (request === devicesRequest.current) setDevices(result);
+    } catch (cause) {
+      if (request === devicesRequest.current) setDevicesError(errorMessage(cause));
+    }
+  }, []);
+
+  const loadAccount = useCallback(async () => {
+    const request = ++accountRequest.current;
+    setAccountInfo(null);
+    setAccountError(null);
+    try {
+      const result = await api.syncAccount();
+      if (request === accountRequest.current) setAccountInfo(result);
+    } catch (cause) {
+      if (request === accountRequest.current) setAccountError(errorMessage(cause));
     }
   }, []);
 
@@ -127,17 +176,57 @@ export function CloudDialog({ open, onClose, vaults, config, onChanged }: CloudD
     setConfirmUnlink(null);
     setConfirmDelete(false);
     setRemote(null);
+    setRemoteError(null);
     setDevices(null);
+    setDevicesError(null);
+    setAccountInfo(null);
+    setAccountError(null);
     setPendingEmail(null);
     setCode("");
     setPassword("");
+    setConfirmPassword("");
     setEditingServer(!connected);
+    setServerKind(
+      PASSMANAGER_CLOUD_URL && (!config?.serverUrl || config.serverUrl === PASSMANAGER_CLOUD_URL)
+        ? "default"
+        : "custom",
+    );
     if (config?.serverUrl) setUrl(config.serverUrl);
+    setTab("vaults");
     if (account) {
       void loadRemote();
       void loadDevices();
     }
+    return () => {
+      remoteRequest.current++;
+      devicesRequest.current++;
+      accountRequest.current++;
+    };
   }, [open, connected, account?.userId, config?.serverUrl, loadRemote, loadDevices]);
+
+  useEffect(() => {
+    if (open && account && tab === "account") void loadAccount();
+  }, [open, account?.userId, tab, loadAccount]);
+
+  useEffect(() => {
+    let cancelled = false;
+    setServerConfig(null);
+    setServerConfigError(null);
+    if (!open || !connected || account) return;
+    void api
+      .syncServerConfig()
+      .then((settings) => {
+        if (cancelled) return;
+        setServerConfig(settings);
+        if (settings.registration !== "open") setMode("login");
+      })
+      .catch((cause) => {
+        if (!cancelled) setServerConfigError(errorMessage(cause));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, connected, config?.serverUrl, account?.userId]);
 
   const run = useCallback(
     async (key: string, action: () => Promise<void | string[]>) => {
@@ -157,16 +246,10 @@ export function CloudDialog({ open, onClose, vaults, config, onChanged }: CloudD
     [busy, onChanged, toast],
   );
 
-  const connect = async (event: FormEvent) => {
-    event.preventDefault();
-    setFormError(null);
-    if (!url.trim()) {
-      setFormError("Укажите адрес сервера");
-      return;
-    }
+  const connectTo = async (address: string) => {
     setBusy("server");
     try {
-      await api.syncSetServer(url.trim());
+      await api.syncSetServer(address);
       setEditingServer(false);
       await onChanged();
     } catch (cause) {
@@ -176,12 +259,47 @@ export function CloudDialog({ open, onClose, vaults, config, onChanged }: CloudD
     }
   };
 
+  const connect = async (event: FormEvent) => {
+    event.preventDefault();
+    if (busy) return;
+    setFormError(null);
+    const address = (serverKind === "default" ? (PASSMANAGER_CLOUD_URL ?? "") : url).trim().replace(/\/+$/, "");
+    if (!address) {
+      setFormError("Укажите адрес сервера");
+      return;
+    }
+    if (account && address !== config?.serverUrl) {
+      setConfirmation({
+        text: "Сменить сервер? Текущий аккаунт будет отключён. Локальные файлы и привязки к прежнему серверу сохранятся.",
+        label: "Сменить сервер",
+        execute: () => void connectTo(address),
+      });
+      return;
+    }
+    await connectTo(address);
+  };
+
   const authenticate = async (event: FormEvent) => {
     event.preventDefault();
+    if (busy) return;
     setFormError(null);
     if (!email.trim() || !password) {
       setFormError("Укажите почту и пароль");
       return;
+    }
+    if (mode === "register") {
+      if (serverConfig && serverConfig.registration !== "open") {
+        setFormError("Регистрация на сервере закрыта");
+        return;
+      }
+      if (password.length < 12) {
+        setFormError("Пароль аккаунта должен содержать не менее 12 символов");
+        return;
+      }
+      if (password !== confirmPassword) {
+        setFormError("Пароли не совпадают");
+        return;
+      }
     }
     setBusy("auth");
     try {
@@ -190,14 +308,13 @@ export function CloudDialog({ open, onClose, vaults, config, onChanged }: CloudD
           ? await api.syncRegister(email.trim(), password)
           : await api.syncLogin(email.trim(), password);
       setPassword("");
+      setConfirmPassword("");
       if (result.status === "verification_required") {
         setPendingEmail(result.email);
         return;
       }
       setPendingEmail(null);
       await onChanged();
-      await loadRemote();
-      await loadDevices();
       toast.push({ variant: "success", title: mode === "register" ? "Аккаунт создан" : "Вы вошли" });
     } catch (cause) {
       setFormError(errorMessage(cause));
@@ -208,7 +325,11 @@ export function CloudDialog({ open, onClose, vaults, config, onChanged }: CloudD
 
   const verify = async (event: FormEvent) => {
     event.preventDefault();
-    if (!pendingEmail || !code.trim()) return;
+    if (busy || !pendingEmail) return;
+    if (!/^\d{6}$/.test(code.trim())) {
+      setFormError("Введите шестизначный код из письма");
+      return;
+    }
     setBusy("verify");
     setFormError(null);
     try {
@@ -228,8 +349,12 @@ export function CloudDialog({ open, onClose, vaults, config, onChanged }: CloudD
   const logout = () =>
     run("logout", async () => {
       await api.syncLogout();
+      devicesRequest.current++;
+      remoteRequest.current++;
+      accountRequest.current++;
       setDevices(null);
       setRemote(null);
+      setAccountInfo(null);
       toast.push({ variant: "info", title: "Вы вышли из аккаунта" });
     });
 
@@ -237,8 +362,12 @@ export function CloudDialog({ open, onClose, vaults, config, onChanged }: CloudD
     run("delete-account", async () => {
       await api.syncDeleteAccount();
       setConfirmDelete(false);
+      devicesRequest.current++;
+      remoteRequest.current++;
+      accountRequest.current++;
       setDevices(null);
       setRemote(null);
+      setAccountInfo(null);
       toast.push({ variant: "info", title: "Аккаунт удалён", description: "Все данные в облаке удалены." });
     });
 
@@ -373,7 +502,9 @@ export function CloudDialog({ open, onClose, vaults, config, onChanged }: CloudD
   return (
     <Dialog
       open={open}
-      onClose={onClose}
+      onClose={() => {
+        if (!busy) onClose();
+      }}
       size="lg"
       title="Облачная синхронизация"
       description={
@@ -384,13 +515,13 @@ export function CloudDialog({ open, onClose, vaults, config, onChanged }: CloudD
       footer={
         account && !editingServer && !confirmation ? (
           <>
-            <Button variant="ghost" onClick={onClose}>
+            <Button variant="ghost" onClick={onClose} disabled={busy !== null}>
               Закрыть
             </Button>
             <Button
               variant="primary"
               onClick={() => void syncEverything()}
-              disabled={busy !== null || linked.length === 0}
+              disabled={busy !== null || linked.length === 0 || tab !== "vaults"}
               aria-busy={busy === "sync-all"}
             >
               <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
@@ -411,22 +542,56 @@ export function CloudDialog({ open, onClose, vaults, config, onChanged }: CloudD
               confirmation.execute();
             }}
           >
-            Подтвердить замену
+            {confirmation.label ?? "Подтвердить замену"}
           </Button>
         </div>
       ) : editingServer || !connected ? (
         <form onSubmit={(event) => void connect(event)} className="space-y-4" noValidate>
           {error}
-          <Field label="Адрес сервера" htmlFor="cloud-url" hint="Например, http://localhost:8787">
-            <Input
-              id="cloud-url"
-              value={url}
-              onChange={(event) => setUrl(event.target.value)}
-              data-autofocus
-              spellCheck={false}
-              placeholder="https://sync.example.com"
-            />
-          </Field>
+          {PASSMANAGER_CLOUD_URL && (
+            <fieldset className="space-y-2">
+              <legend className="text-sm font-medium">Где синхронизировать базы</legend>
+              <label className="flex items-center gap-2 text-sm">
+                <input
+                  type="radio"
+                  name="cloud-server"
+                  checked={serverKind === "default"}
+                  onChange={() => {
+                    setServerKind("default");
+                    setFormError(null);
+                  }}
+                  disabled={busy !== null}
+                />
+                Облако Passmanager
+              </label>
+              <label className="flex items-center gap-2 text-sm">
+                <input
+                  type="radio"
+                  name="cloud-server"
+                  checked={serverKind === "custom"}
+                  onChange={() => {
+                    setServerKind("custom");
+                    setFormError(null);
+                  }}
+                  disabled={busy !== null}
+                />
+                Собственный сервер
+              </label>
+            </fieldset>
+          )}
+          {serverKind === "custom" && (
+            <Field label="Адрес сервера" htmlFor="cloud-url" hint="HTTPS или локальный HTTP">
+              <Input
+                id="cloud-url"
+                value={url}
+                onChange={(event) => setUrl(event.target.value)}
+                data-autofocus
+                spellCheck={false}
+                disabled={busy !== null}
+                placeholder="https://sync.example.com"
+              />
+            </Field>
+          )}
           <div className="flex gap-2">
             <Button type="submit" variant="primary" disabled={busy !== null} aria-busy={busy === "server"}>
               {busy === "server" ? "Проверяем…" : "Подключиться"}
@@ -453,6 +618,8 @@ export function CloudDialog({ open, onClose, vaults, config, onChanged }: CloudD
                 onChange={(event) => setCode(event.target.value)}
                 data-autofocus
                 inputMode="numeric"
+                maxLength={6}
+                disabled={busy !== null}
                 autoComplete="one-time-code"
                 spellCheck={false}
               />
@@ -463,7 +630,13 @@ export function CloudDialog({ open, onClose, vaults, config, onChanged }: CloudD
               </Button>
               <Button
                 variant="ghost"
-                onClick={() => void run("resend", async () => void (await api.syncResendCode(pendingEmail)))}
+                onClick={() =>
+                  void run("resend", async () => {
+                    await api.syncResendCode(pendingEmail);
+                    setCode("");
+                    toast.push({ variant: "info", title: "Новый код отправлен" });
+                  })
+                }
                 disabled={busy !== null}
               >
                 Отправить ещё раз
@@ -473,6 +646,19 @@ export function CloudDialog({ open, onClose, vaults, config, onChanged }: CloudD
         ) : (
           <form onSubmit={(event) => void authenticate(event)} className="space-y-4" noValidate>
             {error}
+            {serverConfigError && (
+              <p role="status" className="text-xs text-warning">
+                Не удалось загрузить настройки сервера. {serverConfigError}
+              </p>
+            )}
+            {serverConfig?.maintenance && (
+              <p role="status" className="text-xs text-warning">
+                Сервер на обслуживании.
+              </p>
+            )}
+            {serverConfig && serverConfig.registration !== "open" && (
+              <p className="text-xs text-muted-foreground">Регистрация на сервере закрыта.</p>
+            )}
             <div className="flex gap-1 rounded-md bg-secondary p-1" role="tablist" aria-label="Вход или регистрация">
               {(["login", "register"] as const).map((value) => (
                 <button
@@ -480,7 +666,15 @@ export function CloudDialog({ open, onClose, vaults, config, onChanged }: CloudD
                   type="button"
                   role="tab"
                   aria-selected={mode === value}
-                  onClick={() => setMode(value)}
+                  disabled={
+                    busy !== null || (value === "register" && !!serverConfig && serverConfig.registration !== "open")
+                  }
+                  onClick={() => {
+                    setMode(value);
+                    setPassword("");
+                    setConfirmPassword("");
+                    setFormError(null);
+                  }}
                   className={`flex-1 rounded-sm px-3 py-1.5 text-xs font-medium transition-colors ${
                     mode === value
                       ? "bg-background text-foreground shadow-sm"
@@ -495,6 +689,7 @@ export function CloudDialog({ open, onClose, vaults, config, onChanged }: CloudD
               <Input
                 id="cloud-email"
                 type="email"
+                disabled={busy !== null}
                 value={email}
                 onChange={(event) => setEmail(event.target.value)}
                 data-autofocus
@@ -510,14 +705,32 @@ export function CloudDialog({ open, onClose, vaults, config, onChanged }: CloudD
               <Input
                 id="cloud-password"
                 type="password"
+                disabled={busy !== null}
                 value={password}
                 onChange={(event) => setPassword(event.target.value)}
                 autoComplete={mode === "register" ? "new-password" : "current-password"}
                 spellCheck={false}
               />
             </Field>
+            {mode === "register" && (
+              <Field label="Повторите пароль" htmlFor="cloud-confirm-password" hint="Не менее 12 символов">
+                <Input
+                  id="cloud-confirm-password"
+                  type="password"
+                  autoComplete="new-password"
+                  value={confirmPassword}
+                  onChange={(event) => setConfirmPassword(event.target.value)}
+                  disabled={busy !== null}
+                />
+              </Field>
+            )}
             <div className="flex gap-2">
-              <Button type="submit" variant="primary" disabled={busy !== null} aria-busy={busy === "auth"}>
+              <Button
+                type="submit"
+                variant="primary"
+                disabled={busy !== null || !!serverConfig?.maintenance}
+                aria-busy={busy === "auth"}
+              >
                 {busy === "auth" ? "Выполняем…" : mode === "register" ? "Создать аккаунт" : "Войти"}
               </Button>
               <Button variant="ghost" onClick={() => setEditingServer(true)} disabled={busy !== null}>
@@ -528,351 +741,490 @@ export function CloudDialog({ open, onClose, vaults, config, onChanged }: CloudD
         )
       ) : (
         <div className="space-y-5">
-          <section className="flex flex-wrap items-center gap-2 rounded-md border border-border px-3 py-2">
-            <div className="min-w-0 flex-1">
-              <p className="truncate text-sm font-medium">{account.email}</p>
-              <p className="text-xs text-muted-foreground">Аккаунт облачной синхронизации</p>
-            </div>
-            <Button size="sm" variant="ghost" onClick={logout} disabled={busy !== null} aria-busy={busy === "logout"}>
-              <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
-              Выйти
-            </Button>
-            <Button size="sm" variant="ghost" onClick={() => setConfirmDelete(true)} disabled={busy !== null}>
-              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-              Удалить аккаунт
-            </Button>
-            {confirmDelete ? (
-              <div className="flex w-full flex-wrap items-center gap-2 rounded-md bg-destructive/10 px-2 py-1.5">
-                <span className="min-w-0 flex-1 text-xs">
-                  Удалить аккаунт и все базы в облаке? Локальные файлы останутся на диске.
-                </span>
-                <Button size="sm" variant="ghost" onClick={() => setConfirmDelete(false)} disabled={busy !== null}>
-                  Отмена
+          <div className="grid grid-cols-3 gap-1 rounded-md bg-secondary p-1" role="group" aria-label="Разделы облака">
+            {(
+              [
+                ["vaults", "Базы"],
+                ["devices", "Устройства"],
+                ["account", "Аккаунт"],
+              ] as const
+            ).map(([value, label]) => (
+              <button
+                key={value}
+                type="button"
+                aria-pressed={tab === value}
+                disabled={busy !== null}
+                onClick={() => setTab(value)}
+                className={`rounded-sm px-3 py-2 text-sm font-medium ${tab === value ? "bg-background shadow-sm" : "text-muted-foreground"}`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          {tab === "account" && (
+            <>
+              <section className="space-y-2 rounded-md border border-border px-3 py-3">
+                <div className="min-w-0 flex-1">
+                  <p className="truncate text-sm font-medium">{account.email}</p>
+                  <p className="text-xs text-muted-foreground">Аккаунт облачной синхронизации</p>
+                </div>
+                {accountInfo ? (
+                  <dl className="grid grid-cols-2 gap-3 text-xs">
+                    <div>
+                      <dt className="text-muted-foreground">Базы</dt>
+                      <dd>
+                        {accountInfo.vaults} / {accountInfo.quotas.maxVaults || "без лимита"}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-muted-foreground">Устройства</dt>
+                      <dd>
+                        {accountInfo.devices} / {accountInfo.quotas.maxDevices || "без лимита"}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-muted-foreground">Облако</dt>
+                      <dd>{formatSize(accountInfo.bytes)}</dd>
+                    </div>
+                    <div>
+                      <dt className="text-muted-foreground">Тариф</dt>
+                      <dd>{accountInfo.plan}</dd>
+                    </div>
+                  </dl>
+                ) : accountError ? (
+                  <div role="alert" className="space-y-2 text-xs">
+                    <p>Не удалось получить сведения об аккаунте. {accountError}</p>
+                    <Button size="sm" onClick={() => void loadAccount()}>
+                      Повторить
+                    </Button>
+                  </div>
+                ) : (
+                  <p role="status" className="text-xs text-muted-foreground">
+                    Загружаем сведения об аккаунте…
+                  </p>
+                )}
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={logout}
+                    disabled={busy !== null}
+                    aria-busy={busy === "logout"}
+                  >
+                    <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+                    Выйти
+                  </Button>
+                  <Button size="sm" variant="ghost" onClick={() => setEditingServer(true)} disabled={busy !== null}>
+                    Изменить сервер
+                  </Button>
+                </div>
+              </section>
+              <section className="space-y-2 border-t border-border pt-3">
+                <h3 className="text-xs font-medium text-destructive">Удаление аккаунта</h3>
+                <p className="text-xs text-muted-foreground">Уничтожает все облачные базы и настройки аккаунта.</p>
+                <Button size="sm" variant="ghost" onClick={() => setConfirmDelete(true)} disabled={busy !== null}>
+                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  Удалить аккаунт
                 </Button>
+                {confirmDelete ? (
+                  <div className="flex w-full flex-wrap items-center gap-2 rounded-md bg-destructive/10 px-2 py-1.5">
+                    <span className="min-w-0 flex-1 text-xs">
+                      Удалить аккаунт и все базы в облаке? Локальные файлы останутся на диске.
+                    </span>
+                    <Button size="sm" variant="ghost" onClick={() => setConfirmDelete(false)} disabled={busy !== null}>
+                      Отмена
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="destructive"
+                      onClick={deleteAccount}
+                      disabled={busy !== null}
+                      aria-busy={busy === "delete-account"}
+                    >
+                      Удалить
+                    </Button>
+                  </div>
+                ) : null}
+              </section>
+            </>
+          )}
+
+          {tab === "devices" && (
+            <section className="space-y-2">
+              <div className="flex items-center justify-between">
+                <h3 className="text-[11px] font-semibold tracking-wider text-muted-foreground uppercase">Устройства</h3>
                 <Button
                   size="sm"
-                  variant="destructive"
-                  onClick={deleteAccount}
+                  variant="ghost"
+                  onClick={() =>
+                    setConfirmation({
+                      text: "Отозвать все остальные устройства? Они потеряют доступ к синхронизации, но локальные копии баз сохранятся.",
+                      label: "Отозвать устройства",
+                      execute: () => void revokeOthers(),
+                    })
+                  }
                   disabled={busy !== null}
-                  aria-busy={busy === "delete-account"}
+                  aria-busy={busy === "revoke-others"}
                 >
-                  Удалить
+                  Отозвать остальные
                 </Button>
               </div>
-            ) : null}
-          </section>
-
-          <section className="space-y-2">
-            <div className="flex items-center justify-between">
-              <h3 className="text-[11px] font-semibold tracking-wider text-muted-foreground uppercase">Устройства</h3>
-              <Button
-                size="sm"
-                variant="ghost"
-                onClick={revokeOthers}
-                disabled={busy !== null}
-                aria-busy={busy === "revoke-others"}
-              >
-                Отозвать остальные
-              </Button>
-            </div>
-            {devices === null ? (
-              <p className="text-xs text-muted-foreground">Список устройств недоступен.</p>
-            ) : (
-              <ul className="space-y-1">
-                {devices.map((device) => (
-                  <li
-                    key={device.id}
-                    className="flex flex-wrap items-center gap-2 rounded-md border border-border px-3 py-2"
-                  >
-                    <Monitor className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />
-                    <div className="min-w-0 flex-1">
-                      {renameId === device.id ? (
-                        <Input
-                          value={renameValue}
-                          onChange={(event) => setRenameValue(event.target.value)}
-                          aria-label="Название устройства"
-                          data-autofocus
-                          spellCheck={false}
-                        />
-                      ) : (
-                        <p className="truncate text-sm">
-                          {device.name}
-                          {device.current ? (
-                            <span className="ml-2 text-xs text-muted-foreground">это устройство</span>
-                          ) : null}
-                          {device.revoked ? <span className="ml-2 text-xs text-destructive">отозвано</span> : null}
-                        </p>
-                      )}
-                      <p className="text-xs text-muted-foreground">
-                        {device.platform || "неизвестная платформа"} · был в сети {formatDate(device.lastSeenAt)}
-                      </p>
-                    </div>
-                    {renameId === device.id ? (
-                      <Button
-                        size="sm"
-                        variant="secondary"
-                        onClick={() => void renameDevice(device.id)}
-                        disabled={busy !== null}
-                      >
-                        Сохранить
-                      </Button>
-                    ) : (
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        onClick={() => {
-                          setRenameId(device.id);
-                          setRenameValue(device.name);
-                        }}
-                        disabled={busy !== null || device.revoked}
-                      >
-                        Переименовать
-                      </Button>
-                    )}
-                    {!device.current && !device.revoked ? (
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        onClick={() => void revokeDevice(device.id)}
-                        disabled={busy !== null}
-                      >
-                        Отозвать
-                      </Button>
-                    ) : null}
-                  </li>
-                ))}
-              </ul>
-            )}
-          </section>
-
-          <section className="space-y-2">
-            <h3 className="text-[11px] font-semibold tracking-wider text-muted-foreground uppercase">
-              Привязанные базы
-            </h3>
-            {linked.length === 0 ? (
-              <p className="text-xs text-muted-foreground">Ни одна база пока не привязана к облаку.</p>
-            ) : (
-              <ul className="space-y-2">
-                {linked.map((status) => (
-                  <li key={status.vaultId} className="rounded-md border border-border px-3 py-2">
-                    <div className="flex items-center gap-2">
-                      <Cloud className="h-4 w-4 shrink-0 text-primary" aria-hidden="true" />
+              {devicesError ? (
+                <div role="alert" className="space-y-2 text-xs">
+                  <p>Не удалось получить список устройств. {devicesError}</p>
+                  <Button size="sm" onClick={() => void loadDevices()}>
+                    Повторить
+                  </Button>
+                </div>
+              ) : devices === null ? (
+                <p role="status" className="text-xs text-muted-foreground">
+                  Загружаем устройства…
+                </p>
+              ) : devices.length === 0 ? (
+                <p className="text-xs text-muted-foreground">Нет устройств.</p>
+              ) : (
+                <ul className="space-y-1">
+                  {devices.map((device) => (
+                    <li
+                      key={device.id}
+                      className="flex flex-wrap items-center gap-2 rounded-md border border-border px-3 py-2"
+                    >
+                      <Monitor className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />
                       <div className="min-w-0 flex-1">
-                        <p className="truncate text-sm font-medium">{localName(status.vaultId)}</p>
-                        <p
-                          className={`truncate text-xs ${status.lastError ? "text-destructive" : "text-muted-foreground"}`}
-                          title={statusLine(status)}
-                        >
-                          {statusLine(status)}
-                          {status.revision !== null ? ` · ревизия ${status.revision}` : ""}
+                        {renameId === device.id ? (
+                          <Input
+                            value={renameValue}
+                            onChange={(event) => setRenameValue(event.target.value)}
+                            aria-label="Название устройства"
+                            data-autofocus
+                            spellCheck={false}
+                          />
+                        ) : (
+                          <p className="truncate text-sm">
+                            {device.name}
+                            {device.current ? (
+                              <span className="ml-2 text-xs text-muted-foreground">это устройство</span>
+                            ) : null}
+                            {device.revoked ? <span className="ml-2 text-xs text-destructive">отозвано</span> : null}
+                          </p>
+                        )}
+                        <p className="text-xs text-muted-foreground">
+                          {device.platform || "неизвестная платформа"} · был в сети {formatDate(device.lastSeenAt)}
                         </p>
                       </div>
-                      <Button
-                        size="sm"
-                        variant="secondary"
-                        onClick={() => void syncOne(status.vaultId)}
-                        disabled={busy !== null}
-                        aria-busy={busy === `sync:${status.vaultId}`}
-                      >
-                        <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-                        Синхронизировать
-                      </Button>
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        onClick={() => void openHistory(status.vaultId)}
-                        disabled={busy !== null}
-                        aria-label={`История ревизий базы «${localName(status.vaultId)}»`}
-                        title="История ревизий"
-                      >
-                        <History className="h-3.5 w-3.5" aria-hidden="true" />
-                      </Button>
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        onClick={() => setConfirmUnlink(status.vaultId)}
-                        disabled={busy !== null}
-                        aria-label={`Отвязать «${localName(status.vaultId)}»`}
-                        title="Отвязать от облака"
-                      >
-                        <Unlink className="h-3.5 w-3.5" aria-hidden="true" />
-                      </Button>
-                    </div>
-
-                    {status.conflictCopy && (
-                      <div className="mt-2 space-y-2 break-words text-xs">
-                        <p>Синхронизация приостановлена. Копия облачной версии — {status.conflictCopy}</p>
-                        <Button size="sm" disabled={!!busy} onClick={() => resolve(status.vaultId, true)}>
-                          Выбрать облачную
-                        </Button>
-                        <Button size="sm" disabled={!!busy} onClick={() => resolve(status.vaultId, false)}>
-                          Выбрать локальную
-                        </Button>
-                      </div>
-                    )}
-                    {status.lastWarning ? (
-                      <p className="mt-1 text-xs text-warning" title={status.lastWarning}>
-                        {status.lastWarning}
-                      </p>
-                    ) : null}
-
-                    {confirmUnlink === status.vaultId ? (
-                      <div className="mt-2 flex flex-wrap items-center gap-2 rounded-md bg-destructive/10 px-2 py-1.5">
-                        <span className="min-w-0 flex-1 text-xs">
-                          Удалить базу из облака? Локальный файл в любом случае останется на диске.
-                        </span>
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          onClick={() => setConfirmUnlink(null)}
-                          disabled={busy !== null}
-                        >
-                          Отмена
-                        </Button>
+                      {renameId === device.id ? (
                         <Button
                           size="sm"
                           variant="secondary"
-                          onClick={() => void unlink(status.vaultId, false)}
+                          onClick={() => void renameDevice(device.id)}
                           disabled={busy !== null}
                         >
-                          Только отвязать
+                          Сохранить
                         </Button>
+                      ) : (
                         <Button
                           size="sm"
-                          variant="destructive"
-                          onClick={() => void unlink(status.vaultId, true)}
+                          variant="ghost"
+                          onClick={() => {
+                            setRenameId(device.id);
+                            setRenameValue(device.name);
+                          }}
+                          disabled={busy !== null || device.revoked}
+                        >
+                          Переименовать
+                        </Button>
+                      )}
+                      {!device.current && !device.revoked ? (
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          onClick={() =>
+                            setConfirmation({
+                              text: `Отозвать устройство «${device.name}»? Доступ к синхронизации будет закрыт, локальные копии сохранятся.`,
+                              label: "Отозвать устройство",
+                              execute: () => void revokeDevice(device.id),
+                            })
+                          }
                           disabled={busy !== null}
                         >
-                          Удалить из облака
+                          Отозвать
                         </Button>
-                      </div>
-                    ) : null}
+                      ) : null}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+          )}
 
-                    {historyFor === status.vaultId ? (
-                      <ul className="mt-2 space-y-1 border-t border-border pt-2">
-                        {history.map((revision) => (
-                          <li key={revision.revision} className="flex items-center gap-2 text-xs">
-                            <span className="font-mono tabular-nums">#{revision.revision}</span>
-                            <span className="min-w-0 flex-1 truncate text-muted-foreground">
-                              {formatDate(revision.createdAt)} · {revision.deviceId || "устройство"} ·{" "}
-                              {formatSize(revision.size)}
-                              {revision.restoredFrom !== null ? ` · восстановлена из #${revision.restoredFrom}` : ""}
+          {tab === "vaults" && (
+            <>
+              <section className="space-y-2">
+                <h3 className="text-[11px] font-semibold tracking-wider text-muted-foreground uppercase">
+                  Привязанные базы
+                </h3>
+                {linked.length === 0 ? (
+                  <p className="text-xs text-muted-foreground">Ни одна база пока не привязана к облаку.</p>
+                ) : (
+                  <ul className="space-y-2">
+                    {linked.map((status) => (
+                      <li key={status.vaultId} className="rounded-md border border-border px-3 py-2">
+                        <div className="flex items-center gap-2">
+                          <Cloud className="h-4 w-4 shrink-0 text-primary" aria-hidden="true" />
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate text-sm font-medium">{localName(status.vaultId)}</p>
+                            <p
+                              className={`truncate text-xs ${status.lastError || status.lastCheckError ? "text-destructive" : "text-muted-foreground"}`}
+                              title={statusLine(status)}
+                            >
+                              {statusLine(status)}
+                              {status.revision !== null ? ` · ревизия ${status.revision}` : ""}
+                            </p>
+                            {status.lastCheckedAt && (
+                              <p className="text-xs text-muted-foreground">
+                                Проверено {formatDate(status.lastCheckedAt)}
+                              </p>
+                            )}
+                            {status.lastError && status.lastCheckError && (
+                              <p className="text-xs text-destructive" role="status">
+                                {status.lastCheckError}
+                              </p>
+                            )}
+                          </div>
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            onClick={() => void syncOne(status.vaultId)}
+                            disabled={busy !== null}
+                            aria-busy={busy === `sync:${status.vaultId}`}
+                          >
+                            <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                            {status.lastError ? "Повторить синхронизацию" : "Синхронизировать"}
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            onClick={() => void openHistory(status.vaultId)}
+                            disabled={busy !== null}
+                            aria-label={`История ревизий базы «${localName(status.vaultId)}»`}
+                            title="История ревизий"
+                          >
+                            <History className="h-3.5 w-3.5" aria-hidden="true" />
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            onClick={() => setConfirmUnlink(status.vaultId)}
+                            disabled={busy !== null}
+                            aria-label={`Отвязать «${localName(status.vaultId)}»`}
+                            title="Отвязать от облака"
+                          >
+                            <Unlink className="h-3.5 w-3.5" aria-hidden="true" />
+                          </Button>
+                        </div>
+
+                        {status.conflictCopy && (
+                          <div className="mt-2 space-y-2 break-words text-xs">
+                            <p>Синхронизация приостановлена. Копия облачной версии — {status.conflictCopy}</p>
+                            <Button size="sm" disabled={!!busy} onClick={() => resolve(status.vaultId, true)}>
+                              Выбрать облачную
+                            </Button>
+                            <Button size="sm" disabled={!!busy} onClick={() => resolve(status.vaultId, false)}>
+                              Выбрать локальную
+                            </Button>
+                          </div>
+                        )}
+                        {status.lastWarning ? (
+                          <p className="mt-1 text-xs text-warning" title={status.lastWarning}>
+                            {status.lastWarning}
+                          </p>
+                        ) : null}
+
+                        {confirmUnlink === status.vaultId ? (
+                          <div className="mt-2 flex flex-wrap items-center gap-2 rounded-md bg-destructive/10 px-2 py-1.5">
+                            <span className="min-w-0 flex-1 text-xs">
+                              Удалить базу из облака? Локальный файл в любом случае останется на диске.
                             </span>
                             <Button
                               size="sm"
                               variant="ghost"
-                              onClick={() =>
-                                setConfirmation({
-                                  text: `Восстановить ревизию ${revision.revision} базы «${localName(status.vaultId)}» на сервере и на устройстве?`,
-                                  execute: () => void restore(status.vaultId, revision.revision),
-                                })
-                              }
+                              onClick={() => setConfirmUnlink(null)}
                               disabled={busy !== null}
-                              aria-busy={busy === `restore:${status.vaultId}:${revision.revision}`}
                             >
-                              Восстановить
+                              Отмена
                             </Button>
-                          </li>
-                        ))}
-                      </ul>
-                    ) : null}
-                  </li>
-                ))}
-              </ul>
-            )}
-          </section>
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              onClick={() => void unlink(status.vaultId, false)}
+                              disabled={busy !== null}
+                            >
+                              Только отвязать
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="destructive"
+                              onClick={() => void unlink(status.vaultId, true)}
+                              disabled={busy !== null}
+                            >
+                              Удалить из облака
+                            </Button>
+                          </div>
+                        ) : null}
 
-          {unlinked.length > 0 ? (
-            <section className="space-y-2">
-              <h3 className="text-[11px] font-semibold tracking-wider text-muted-foreground uppercase">
-                Базы в приложении
-              </h3>
-              <ul className="space-y-1">
-                {unlinked.map((vault) => (
-                  <li key={vault.id} className="flex items-center gap-2 rounded-md border border-border px-3 py-2">
-                    <span className="min-w-0 flex-1 truncate text-sm">{vault.name}</span>
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      onClick={() => void link(vault.id)}
-                      disabled={busy !== null || vault.dirty}
-                      aria-busy={busy === `link:${vault.id}`}
-                    >
-                      <Link2 className="h-3.5 w-3.5" aria-hidden="true" />
-                      Привязать
-                    </Button>
-                  </li>
-                ))}
-              </ul>
-              <p className="text-xs text-muted-foreground">Текущий файл базы станет первой ревизией в облаке.</p>
-            </section>
-          ) : null}
+                        {historyFor === status.vaultId ? (
+                          <ul className="mt-2 space-y-1 border-t border-border pt-2">
+                            {history.map((revision) => (
+                              <li key={revision.revision} className="flex items-center gap-2 text-xs">
+                                <span className="font-mono tabular-nums">#{revision.revision}</span>
+                                <span className="min-w-0 flex-1 truncate text-muted-foreground">
+                                  {formatDate(revision.createdAt)} · {revision.deviceId || "устройство"} ·{" "}
+                                  {formatSize(revision.size)}
+                                  {revision.restoredFrom !== null
+                                    ? ` · восстановлена из #${revision.restoredFrom}`
+                                    : ""}
+                                </span>
+                                <Button
+                                  size="sm"
+                                  variant="ghost"
+                                  onClick={() =>
+                                    setConfirmation({
+                                      text: `Восстановить ревизию ${revision.revision} базы «${localName(status.vaultId)}» на сервере и на устройстве?`,
+                                      execute: () => void restore(status.vaultId, revision.revision),
+                                    })
+                                  }
+                                  disabled={busy !== null}
+                                  aria-busy={busy === `restore:${status.vaultId}:${revision.revision}`}
+                                >
+                                  Восстановить
+                                </Button>
+                              </li>
+                            ))}
+                          </ul>
+                        ) : null}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </section>
 
-          {remote && remote.length > 0 ? (
-            <section className="space-y-2">
-              <h3 className="text-[11px] font-semibold tracking-wider text-muted-foreground uppercase">
-                Базы в облаке
-              </h3>
-              <ul className="space-y-1">
-                {remote.map((vault) => (
-                  <li
-                    key={vault.id}
-                    className="flex flex-wrap items-center gap-2 rounded-md border border-border px-3 py-2"
-                  >
-                    <div className="min-w-0 flex-1">
-                      <p className="truncate text-sm">{vault.name || "Без названия"}</p>
-                      <p className="text-xs text-muted-foreground">
-                        ревизия {vault.revision} · {formatSize(vault.size)}
-                      </p>
-                    </div>
-                    <Button size="sm" variant="primary" disabled={!!busy} onClick={() => void download(vault)}>
-                      Скачать в новый файл
-                    </Button>
-                    {unlinked.length > 0 && (
-                      <>
-                        <select
-                          aria-label={`Локальная база для подключения к «${vault.name || vault.id}»`}
-                          value={attachChoice[vault.id] ?? ""}
-                          onChange={(event) => {
-                            const path = event.currentTarget.value;
-                            setAttachChoice((current) => ({ ...current, [vault.id]: path }));
-                          }}
-                          disabled={!!busy}
-                          className="h-8 max-w-full rounded-md border border-input bg-background px-2 text-xs"
-                        >
-                          <option value="">Выбрать файл для замены…</option>
-                          {unlinked.map((local) => (
-                            <option key={local.id} value={local.id} disabled={local.dirty}>
-                              {local.path}
-                              {local.dirty ? " (есть изменения)" : ""}
-                            </option>
-                          ))}
-                        </select>
+              {unlinked.length > 0 ? (
+                <section className="space-y-2">
+                  <h3 className="text-[11px] font-semibold tracking-wider text-muted-foreground uppercase">
+                    Базы в приложении
+                  </h3>
+                  <ul className="space-y-1">
+                    {unlinked.map((vault) => (
+                      <li key={vault.id} className="flex items-center gap-2 rounded-md border border-border px-3 py-2">
+                        <span className="min-w-0 flex-1 truncate text-sm">{vault.name}</span>
                         <Button
                           size="sm"
-                          variant="destructive"
-                          disabled={
-                            !!busy || !unlinked.some((local) => local.id === attachChoice[vault.id] && !local.dirty)
-                          }
-                          onClick={() =>
-                            setConfirmation({
-                              text: `Заменить файл ${attachChoice[vault.id]} версией «${vault.name}» из облака? Прежняя версия сохранится рядом.`,
-                              execute: () => void attach(attachChoice[vault.id], vault.id),
-                            })
-                          }
+                          variant="secondary"
+                          onClick={() => void link(vault.id)}
+                          disabled={busy !== null || vault.dirty}
+                          aria-busy={busy === `link:${vault.id}`}
                         >
-                          Заменить файл…
+                          <Link2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          Привязать
                         </Button>
-                      </>
-                    )}
-                  </li>
-                ))}
-              </ul>
-              <p className="text-xs text-muted-foreground">
-                При скачивании выберите новое имя. Замена существующего файла требует отдельного подтверждения.
-              </p>
-            </section>
-          ) : null}
+                      </li>
+                    ))}
+                  </ul>
+                  <p className="text-xs text-muted-foreground">Текущий файл базы станет первой ревизией в облаке.</p>
+                </section>
+              ) : null}
+
+              <section className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-[11px] font-semibold tracking-wider text-muted-foreground uppercase">
+                    Базы в облаке
+                  </h3>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => void loadRemote()}
+                    disabled={busy !== null || (remote === null && !remoteError)}
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                    {remoteError ? "Повторить" : "Обновить список"}
+                  </Button>
+                </div>
+                {remoteError ? (
+                  <p role="alert" className="text-xs text-destructive">
+                    Не удалось загрузить список облачных баз. {remoteError}
+                  </p>
+                ) : remote === null ? (
+                  <p role="status" className="text-xs text-muted-foreground">
+                    Загружаем список облачных баз…
+                  </p>
+                ) : remote.length === 0 ? (
+                  <p className="text-xs text-muted-foreground">Нет новых баз для подключения.</p>
+                ) : (
+                  <>
+                    <ul className="space-y-1">
+                      {remote.map((vault) => (
+                        <li
+                          key={vault.id}
+                          className="flex flex-wrap items-center gap-2 rounded-md border border-border px-3 py-2"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate text-sm">{vault.name || "Без названия"}</p>
+                            <p className="text-xs text-muted-foreground">
+                              ревизия {vault.revision} · {formatSize(vault.size)}
+                            </p>
+                          </div>
+                          <Button size="sm" variant="primary" disabled={!!busy} onClick={() => void download(vault)}>
+                            Скачать в новый файл
+                          </Button>
+                          {unlinked.length > 0 && (
+                            <>
+                              <select
+                                aria-label={`Локальная база для подключения к «${vault.name || vault.id}»`}
+                                value={attachChoice[vault.id] ?? ""}
+                                onChange={(event) => {
+                                  const path = event.currentTarget.value;
+                                  setAttachChoice((current) => ({ ...current, [vault.id]: path }));
+                                }}
+                                disabled={!!busy}
+                                className="h-8 max-w-full rounded-md border border-input bg-background px-2 text-xs"
+                              >
+                                <option value="">Выбрать файл для замены…</option>
+                                {unlinked.map((local) => (
+                                  <option key={local.id} value={local.id} disabled={local.dirty}>
+                                    {local.path}
+                                    {local.dirty ? " (есть изменения)" : ""}
+                                  </option>
+                                ))}
+                              </select>
+                              <Button
+                                size="sm"
+                                variant="destructive"
+                                disabled={
+                                  !!busy ||
+                                  !unlinked.some((local) => local.id === attachChoice[vault.id] && !local.dirty)
+                                }
+                                onClick={() =>
+                                  setConfirmation({
+                                    text: `Заменить файл ${attachChoice[vault.id]} версией «${vault.name}» из облака? Прежняя версия сохранится рядом.`,
+                                    execute: () => void attach(attachChoice[vault.id], vault.id),
+                                  })
+                                }
+                              >
+                                Заменить файл…
+                              </Button>
+                            </>
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                    <p className="text-xs text-muted-foreground">
+                      При скачивании выберите новое имя. Замена существующего файла требует отдельного подтверждения.
+                    </p>
+                  </>
+                )}
+              </section>
+            </>
+          )}
         </div>
       )}
     </Dialog>

@@ -1,73 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { ArrowLeft, Cloud, FolderLock, Laptop, LogOut, Monitor } from "lucide-react";
+import { ArrowLeft, LogOut } from "lucide-react";
 import { Brand } from "../Brand";
-import { api, ApiError, overview, registrationOpen, type Overview } from "./api";
+import { api, ApiError, overview, accountAvailability, type Overview } from "./api";
 import { AuthForm } from "./AuthForm";
+import { Dashboard } from "./Dashboard";
 
-const date = (text: string) => new Date(text).toLocaleString("ru-RU", { dateStyle: "medium", timeStyle: "short" });
-const size = (n: number) =>
-  n < 1024 ? n + " Б" : n < 1048576 ? (n / 1024).toFixed(1) + " КиБ" : (n / 1048576).toFixed(1) + " МиБ";
-const count = (n: number, limit: number) => (limit > 0 ? n + " из " + limit : n);
+const reloadPage = () => window.location.reload();
 
-function Dashboard({ account, restored }: { account: Overview; restored: boolean }) {
-  return (
-    <div className="dashboard wrap">
-      <div className="platform">
-        <Cloud size={18} /> Личный кабинет
-      </div>
-      <h1>{account.email}</h1>
-      <p>Содержимое баз доступно только в приложении Passmanager.</p>
-      {!account.devices.length && (
-        <div className="setup">
-          <h2>Подключите первый компьютер</h2>
-          <p>
-            В приложении откройте «Облако», укажите адрес сервера <strong>{location.origin}</strong> и войдите с этой
-            почтой и паролем аккаунта. Затем привяжите базу для синхронизации.
-          </p>
-        </div>
-      )}
-      {restored && Boolean(account.devices.length + account.vaults.length) && (
-        <p className="tip">Чтобы расшифровать названия после обновления страницы, выйдите и войдите снова.</p>
-      )}
-      <div className="lists">
-        <section>
-          <h2>
-            <FolderLock />
-            Базы <span>{count(account.vaults.length, account.maxVaults)}</span>
-          </h2>
-          {!account.vaults.length && <p>Привяжите базу в разделе «Облако» приложения.</p>}
-          {account.vaults.map((v, i) => (
-            <div className="row" key={i}>
-              <strong>{v.name || "База " + (i + 1)}</strong>
-              <small>
-                {size(v.size)} · Версия {v.revision} · {date(v.updated)}
-              </small>
-            </div>
-          ))}
-        </section>
-        <section>
-          <h2>
-            <Laptop />
-            Устройства <span>{count(account.devices.length, account.maxDevices)}</span>
-          </h2>
-          {!account.devices.length && <p>Войдите в аккаунт из настольного приложения.</p>}
-          {account.devices.map((d, i) => (
-            <div className="row" key={i}>
-              <strong>{d.name || "Устройство " + (i + 1)}</strong>
-              <small>
-                <Monitor size={14} />
-                {d.platform || "Компьютер"} · {date(d.seen)}
-              </small>
-            </div>
-          ))}
-        </section>
-      </div>
-    </div>
-  );
-}
-
-function AccountPage() {
+export function AccountPage({ reload = reloadPage }: { reload?: () => void } = {}) {
   const [account, setAccount] = useState<Overview | null>(null);
   const [open, setOpen] = useState(false);
   const [restored, setRestored] = useState(false);
@@ -77,13 +18,22 @@ function AccountPage() {
   const [leaving, setLeaving] = useState(false);
   const [retryLogout, setRetryLogout] = useState(false);
   const channel = useRef<BroadcastChannel | null>(null);
+  async function loadAvailability() {
+    const availability = await accountAvailability();
+    setOpen(availability === "open");
+    if (availability === "maintenance") setProblem("Сервер на обслуживании.");
+    else if (availability === "disabled") setProblem("Личный кабинет отключён администратором.");
+    else if (availability === "unavailable")
+      setProblem("Не удалось проверить доступность кабинета. Повторите попытку.");
+    else setProblem("");
+  }
   useEffect(() => {
     if (!("BroadcastChannel" in window)) return;
     const sessions = new BroadcastChannel("passmanager-web-session");
     channel.current = sessions;
-    sessions.onmessage = () => location.reload();
+    sessions.onmessage = reload;
     return () => sessions.close();
-  }, []);
+  }, [reload]);
   useEffect(() => {
     async function load() {
       if (!window.isSecureContext) {
@@ -93,14 +43,14 @@ function AccountPage() {
       }
       try {
         const data = await overview();
-        void registrationOpen().then(setOpen);
+        void accountAvailability().then((value) => setOpen(value === "open"));
         // Нельзя показывать шифротексты как имена после перезагрузки вкладки.
         for (const entry of [...data.devices, ...data.vaults]) entry.name = "";
         history.replaceState(null, "", "/account/");
         setRestored(true);
         setAccount(data);
       } catch (e) {
-        if (e instanceof ApiError && e.status === 401) setOpen(await registrationOpen());
+        if (e instanceof ApiError && e.status === 401) await loadAvailability();
         else setProblem(e instanceof ApiError ? e.message : "Не удалось связаться с сервером.");
       } finally {
         setLoading(false);
@@ -108,28 +58,57 @@ function AccountPage() {
     }
     void load();
     const restore = (event: PageTransitionEvent) => {
-      if (event.persisted) window.location.reload();
+      if (event.persisted) reload();
     };
     window.addEventListener("pageshow", restore);
     return () => window.removeEventListener("pageshow", restore);
-  }, []);
+  }, [reload]);
   useEffect(() => {
     if (!account) return;
+    const email = account.email;
     const end = Date.now() + account.expiresIn * 1000;
-    const lock = () => {
+    let disposed = false;
+    let checking = false;
+    const lock = (message = "Сессия истекла. Войдите снова.") => {
       setAccount(null);
-      setNotice("Сессия истекла. Войдите снова.");
+      setNotice(message);
     };
-    const timer = setTimeout(lock, account.expiresIn * 1000);
-    const check = () => {
-      if (Date.now() >= end) lock();
+    const timer = setTimeout(() => lock(), account.expiresIn * 1000);
+    async function check() {
+      if (Date.now() >= end) {
+        lock();
+        return;
+      }
+      if (checking || document.visibilityState === "hidden") return;
+      checking = true;
+      try {
+        const fresh = await overview();
+        if (!disposed && fresh.email !== email) reload();
+      } catch (e) {
+        if (!disposed && e instanceof ApiError && (e.status === 401 || e.status === 403)) {
+          lock("Сессия завершена. Войдите снова.");
+          void loadAvailability();
+        }
+      } finally {
+        checking = false;
+      }
+    }
+    // Проверяем аннулирование сессии из другого браузера при возврате к окну
+    // и пока пользователь смотрит на кабинет. Названия остаются расшифрованными.
+    const heartbeat = setInterval(() => void check(), 30000);
+    const onFocus = () => {
+      if (!disposed) void check();
     };
-    document.addEventListener("visibilitychange", check);
+    document.addEventListener("visibilitychange", onFocus);
+    window.addEventListener("focus", onFocus);
     return () => {
+      disposed = true;
       clearTimeout(timer);
-      document.removeEventListener("visibilitychange", check);
+      clearInterval(heartbeat);
+      document.removeEventListener("visibilitychange", onFocus);
+      window.removeEventListener("focus", onFocus);
     };
-  }, [account]);
+  }, [account, reload]);
   async function logout() {
     setLeaving(true);
     setAccount(null);
@@ -137,9 +116,8 @@ function AccountPage() {
     try {
       await api("/account/api/logout", {});
       channel.current?.postMessage("logout");
-      setOpen(await registrationOpen());
+      await loadAvailability();
       setNotice("Вы вышли из аккаунта.");
-      setProblem("");
     } catch {
       setRetryLogout(true);
       setProblem("Сервер не подтвердил выход. Проверьте соединение и повторите попытку.");
@@ -170,12 +148,27 @@ function AccountPage() {
         ) : problem ? (
           <div className="login-box">
             <p role="alert">{problem}</p>
-            <button className="btn quiet" onClick={retryLogout ? logout : () => location.reload()}>
+            <button className="btn quiet" onClick={retryLogout ? logout : reload}>
               Повторить
             </button>
           </div>
         ) : account ? (
-          <Dashboard account={account} restored={restored} />
+          <Dashboard
+            account={account}
+            restored={restored}
+            onUpdated={(data) => {
+              channel.current?.postMessage("devices");
+              setRestored(false);
+              setAccount(data);
+            }}
+            onRefresh={reload}
+            onSignedOut={() => {
+              channel.current?.postMessage("logout");
+              setAccount(null);
+              setNotice("Все веб-сессии завершены.");
+              void loadAvailability();
+            }}
+          />
         ) : (
           <AuthForm
             registrationOpen={open}
@@ -191,4 +184,5 @@ function AccountPage() {
     </div>
   );
 }
-createRoot(document.getElementById("root")!).render(<AccountPage />);
+const root = document.getElementById("root");
+if (root) createRoot(root).render(<AccountPage />);

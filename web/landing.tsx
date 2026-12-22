@@ -21,7 +21,8 @@ import {
   EyeOff,
 } from "lucide-react";
 import { Brand } from "./Brand";
-import { registrationOpen } from "./account/api";
+import { accountAvailability, type AccountAvailability } from "./account/api";
+import { AvailabilityNotice, SignupLink } from "./account/Availability";
 
 const examples = [
   {
@@ -162,19 +163,11 @@ const questions = [
   ],
   [
     "Как подключить компьютер к облаку?",
-    "В приложении откройте «Облако», укажите адрес этого сайта и войдите с почтой и паролем аккаунта. Выберите базу для синхронизации. На втором компьютере войдите в тот же аккаунт и скачайте базу.",
+    "Откройте «Облако» и сверьте адрес с личным кабинетом. Если адрес другой, выберите «Собственный сервер» и вставьте адрес из кабинета. Войдите с почтой и паролем аккаунта. Выберите базу для синхронизации. На втором компьютере войдите в тот же аккаунт и скачайте базу.",
   ],
 ];
 
-function SignupLink({ open }: { open: boolean }) {
-  return (
-    <a className="btn primary" href={open ? "/account/?register" : "/account/"}>
-      {open ? "Создать аккаунт" : "Войти в кабинет"} <ArrowRight size={18} />
-    </a>
-  );
-}
-
-function AccountPreview({ open }: { open: boolean }) {
+function AccountPreview({ availability }: { availability: AccountAvailability | null }) {
   return (
     <section id="account" className="wrap benefits">
       <div>
@@ -183,16 +176,20 @@ function AccountPreview({ open }: { open: boolean }) {
         </div>
         <h2>Что уже в облаке?</h2>
         <p>Проверьте, когда обновилась каждая база, какая версия хранится в облаке и сколько места она занимает.</p>
-        <p>В списке устройств видно, какие компьютеры подключены к аккаунту и когда каждый из них был активен.</p>
+        <p>
+          Посмотрите последние входы и подключённые компьютеры. Если потеряете ноутбук, отзовите его доступ к облаку и
+          завершите все веб-сессии.
+        </p>
         <p>Пароли и ключи открываются только в приложении. Для просмотра кабинета мастер-пароль не нужен.</p>
         <div className="actions">
-          <SignupLink open={open} />
-          {open && (
+          <SignupLink availability={availability} />
+          {availability === "open" && (
             <a className="link" href="/account/">
               Уже есть аккаунт? Войти
             </a>
           )}
         </div>
+        <AvailabilityNotice availability={availability} />
       </div>
       <div className="sample" role="group" aria-label="Пример личного кабинета с вымышленными данными">
         <div className="between sample-head">
@@ -226,10 +223,11 @@ function AccountPreview({ open }: { open: boolean }) {
 }
 
 function Landing() {
-  const [open, setOpen] = useState(true);
+  const [availability, setAvailability] = useState<AccountAvailability | null>(null);
   useEffect(() => {
-    void registrationOpen().then(setOpen);
+    void accountAvailability().then(setAvailability);
   }, []);
+  const canLogin = availability === "open" || availability === "closed";
   return (
     <>
       <header className="wrap between">
@@ -239,8 +237,8 @@ function Landing() {
           <a href="#account">Личный кабинет</a>
           <a href="#security">Безопасность</a>
         </nav>
-        <a className="btn quiet" href="/account/">
-          Войти <ArrowRight size={17} />
+        <a className="btn quiet" href={canLogin ? "/account/" : "#account"}>
+          {canLogin ? "Войти" : "Личный кабинет"} <ArrowRight size={17} />
         </a>
       </header>
       <main>
@@ -258,11 +256,12 @@ function Landing() {
               Храните доступы к сайтам, серверам и сетевым устройствам в зашифрованной базе KeePass на своём компьютере.
             </p>
             <div className="actions">
-              <SignupLink open={open} />
+              <SignupLink availability={availability} />
               <a className="link" href="#account">
                 Что даёт кабинет <ArrowDown size={16} />
               </a>
             </div>
+            <AvailabilityNotice availability={availability} />
           </div>
           <Preview />
         </div>
@@ -278,7 +277,7 @@ function Landing() {
             ))}
           </div>
         </section>
-        <AccountPreview open={open} />
+        <AccountPreview availability={availability} />
         <section id="security" className="wrap security">
           <div>
             <Fingerprint size={34} className="accent" />
@@ -291,7 +290,7 @@ function Landing() {
               <CircleCheck size={18} /> Формат KeePass KDBX
             </p>
             <p>
-              <CircleCheck size={18} /> Автоблокировка через 10 минут
+              <CircleCheck size={18} /> Автоблокировка по таймеру
             </p>
           </div>
           <div>
@@ -309,7 +308,7 @@ function Landing() {
       </main>
       <footer className="wrap between">
         <Brand />
-        <a href="/account/" className="link">
+        <a href={canLogin ? "/account/" : "#account"} className="link">
           Личный кабинет <ArrowRight size={16} />
         </a>
       </footer>

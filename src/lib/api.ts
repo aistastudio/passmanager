@@ -13,6 +13,7 @@ import type {
   RemoteVault,
   SearchHit,
   SyncConfigInfo,
+  SyncServerConfig,
   TotpCode,
   VaultInfo,
   VaultSnapshot,
@@ -25,9 +26,9 @@ export interface Api {
   createVault(path: string, password: string, name: string): Promise<VaultSnapshot>;
   removeVault(id: string): Promise<VaultInfo[]>;
   unlockVault(id: string, password: string): Promise<VaultSnapshot>;
-  lockVault(id: string): Promise<VaultInfo>;
+  lockVault(id: string, discardChanges?: boolean): Promise<VaultInfo>;
   idleLock(editorId?: string, editor?: string): Promise<VaultInfo[]>;
-  lockAllVaults(): Promise<VaultInfo[]>;
+  lockAllVaults(discardChanges?: boolean): Promise<VaultInfo[]>;
   vaultSnapshot(id: string): Promise<VaultSnapshot>;
   entryDetail(vaultId: string, entryId: string): Promise<EntryDetail>;
   createEntry(vaultId: string, groupId: string, input: EntryInput): Promise<EntryDetail>;
@@ -37,6 +38,7 @@ export interface Api {
   restoreEntry(vaultId: string, entryId: string, index: number): Promise<EntryDetail>;
   createGroup(vaultId: string, parentId: string, name: string): Promise<VaultSnapshot>;
   renameGroup(vaultId: string, groupId: string, name: string): Promise<VaultSnapshot>;
+  restoreGroup(vaultId: string, groupId: string, parentId: string): Promise<VaultSnapshot>;
   deleteGroup(vaultId: string, groupId: string): Promise<VaultSnapshot>;
   saveVault(id: string, allowUpgrade: boolean): Promise<VaultInfo>;
   saveVaultAs(id: string, path: string): Promise<VaultInfo>;
@@ -53,6 +55,7 @@ export interface Api {
   quit(): Promise<void>;
   syncConfig(): Promise<SyncConfigInfo>;
   syncSetServer(url: string): Promise<SyncConfigInfo>;
+  syncServerConfig(): Promise<SyncServerConfig>;
   syncRegister(email: string, password: string): Promise<AuthStatus>;
   syncLogin(email: string, password: string): Promise<AuthStatus>;
   syncLogout(): Promise<void>;
@@ -71,6 +74,14 @@ export interface Api {
   syncRemoteVaults(): Promise<RemoteVault[]>;
   syncUnlink(vaultId: string, deleteRemote: boolean): Promise<void>;
   syncNow(vaultId: string): Promise<VaultSyncStatus>;
+  syncCheckUpdates(serverUrl: string, userId: string): Promise<VaultSyncStatus[]>;
+  syncBackground(
+    vaultId: string,
+    serverUrl: string,
+    userId: string,
+    remoteId: string,
+    revision: number,
+  ): Promise<VaultSyncStatus | null>;
   syncAll(): Promise<VaultSyncStatus[]>;
   syncRevisions(vaultId: string): Promise<RemoteRevision[]>;
   syncRestore(vaultId: string, revision: number): Promise<VaultSyncStatus>;
@@ -82,9 +93,9 @@ const tauriApi: Api = {
   createVault: (path, password, name) => invoke<VaultSnapshot>("create_vault", { path, password, name }),
   removeVault: (id) => invoke<VaultInfo[]>("remove_vault", { id }),
   unlockVault: (id, password) => invoke<VaultSnapshot>("unlock_vault", { id, password }),
-  lockVault: (id) => invoke<VaultInfo>("lock_vault", { id }),
+  lockVault: (id, discardChanges = false) => invoke<VaultInfo>("lock_vault", { id, discardChanges }),
   idleLock: (editorId, editor) => invoke<VaultInfo[]>("idle_lock", { editorId, editor }),
-  lockAllVaults: () => invoke<VaultInfo[]>("lock_all_vaults"),
+  lockAllVaults: (discardChanges = false) => invoke<VaultInfo[]>("lock_all_vaults", { discardChanges }),
   vaultSnapshot: (id) => invoke<VaultSnapshot>("vault_snapshot", { id }),
   entryDetail: (vaultId, entryId) => invoke<EntryDetail>("entry_detail", { vaultId, entryId }),
   createEntry: (vaultId, groupId, input) => invoke<EntryDetail>("create_entry", { vaultId, groupId, input }),
@@ -95,6 +106,7 @@ const tauriApi: Api = {
   restoreEntry: (vaultId, entryId, index) => invoke<EntryDetail>("restore_entry", { vaultId, entryId, index }),
   createGroup: (vaultId, parentId, name) => invoke<VaultSnapshot>("create_group", { vaultId, parentId, name }),
   renameGroup: (vaultId, groupId, name) => invoke<VaultSnapshot>("rename_group", { vaultId, groupId, name }),
+  restoreGroup: (vaultId, groupId, parentId) => invoke<VaultSnapshot>("restore_group", { vaultId, groupId, parentId }),
   deleteGroup: (vaultId, groupId) => invoke<VaultSnapshot>("delete_group", { vaultId, groupId }),
   saveVault: (id, allowUpgrade) => invoke<VaultInfo>("save_vault", { id, allowUpgrade }),
   saveVaultAs: (id, path) => invoke<VaultInfo>("save_vault_as", { id, path }),
@@ -112,6 +124,7 @@ const tauriApi: Api = {
   quit: () => invoke<void>("quit_app"),
   syncConfig: () => invoke<SyncConfigInfo>("sync_config"),
   syncSetServer: (url) => invoke<SyncConfigInfo>("sync_set_server", { url }),
+  syncServerConfig: () => invoke<SyncServerConfig>("sync_server_config"),
   syncRegister: (email, password) => invoke<AuthStatus>("sync_register", { email, password }),
   syncLogin: (email, password) => invoke<AuthStatus>("sync_login", { email, password }),
   syncLogout: () => invoke<void>("sync_logout"),
@@ -130,6 +143,9 @@ const tauriApi: Api = {
   syncRemoteVaults: () => invoke<RemoteVault[]>("sync_remote_vaults"),
   syncUnlink: (vaultId, deleteRemote) => invoke<void>("sync_unlink", { vaultId, deleteRemote }),
   syncNow: (vaultId) => invoke<VaultSyncStatus>("sync_now", { vaultId }),
+  syncCheckUpdates: (serverUrl, userId) => invoke<VaultSyncStatus[]>("sync_check_updates", { serverUrl, userId }),
+  syncBackground: (vaultId, serverUrl, userId, remoteId, revision) =>
+    invoke<VaultSyncStatus | null>("sync_background", { vaultId, serverUrl, userId, remoteId, revision }),
   syncAll: () => invoke<VaultSyncStatus[]>("sync_all"),
   syncRevisions: (vaultId) => invoke<RemoteRevision[]>("sync_revisions", { vaultId }),
   syncRestore: (vaultId, revision) => invoke<VaultSyncStatus>("sync_restore", { vaultId, revision }),

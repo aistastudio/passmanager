@@ -1,3 +1,4 @@
+import { useDisclosure } from "../hooks/useDisclosure";
 import { useEffect, useState, type FormEvent } from "react";
 import { Eye, EyeOff } from "lucide-react";
 
@@ -18,7 +19,7 @@ export function NewVaultDialog({ open, onClose, onCreate }: NewVaultDialogProps)
   const [name, setName] = useState("");
   const [password, setPassword] = useState("");
   const [confirm, setConfirm] = useState("");
-  const [revealed, setRevealed] = useState(false);
+  const [revealed, setRevealed] = useDisclosure();
   const [errors, setErrors] = useState<{ name?: string; password?: string; confirm?: string; form?: string }>({});
   const [busy, setBusy] = useState(false);
 
@@ -57,7 +58,9 @@ export function NewVaultDialog({ open, onClose, onCreate }: NewVaultDialogProps)
   return (
     <Dialog
       open={open}
-      onClose={onClose}
+      onClose={() => {
+        if (!busy) onClose();
+      }}
       title="Новая база"
       description="Будет создан файл KDBX 4.1 с шифрованием AES-256 и защитой пароля Argon2id."
       footer={
@@ -115,7 +118,11 @@ export function NewVaultDialog({ open, onClose, onCreate }: NewVaultDialogProps)
               aria-label={revealed ? "Скрыть пароль" : "Показать пароль"}
               className="absolute top-1/2 right-1.5 -translate-y-1/2 rounded-sm p-1.5 text-muted-foreground transition-colors duration-100 hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
-              {revealed ? <EyeOff className="h-4 w-4" aria-hidden="true" /> : <Eye className="h-4 w-4" aria-hidden="true" />}
+              {revealed ? (
+                <EyeOff className="h-4 w-4" aria-hidden="true" />
+              ) : (
+                <Eye className="h-4 w-4" aria-hidden="true" />
+              )}
             </button>
           </div>
         </Field>

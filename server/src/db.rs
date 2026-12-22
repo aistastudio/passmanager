@@ -387,6 +387,9 @@ pub async fn delete_expired_tokens(pool: &PgPool) -> DbResult<()> {
     sqlx::query("DELETE FROM web_sessions WHERE expires_at < now()")
         .execute(pool)
         .await?;
+    sqlx::query("DELETE FROM web_security_challenges WHERE expires_at < now()")
+        .execute(pool)
+        .await?;
     sqlx::query("DELETE FROM login_sessions WHERE expires_at < now()")
         .execute(pool)
         .await?;

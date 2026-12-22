@@ -363,8 +363,7 @@ export function createMockApi(): Api {
   });
 
   const snapshot = (vault: MockVault): VaultSnapshot => {
-    const binIds = new Set(vault.groups.filter((group) => group.isRecycleBin).map((group) => group.id));
-    vault.info.entryCount = vault.entries.filter((entry) => !binIds.has(entry.groupId)).length;
+    vault.info.entryCount = vault.entries.filter((entry) => !inBin(vault, entry.groupId)).length;
     vault.info.groupCount = vault.groups.length;
     const [root] = buildTree(vault, null);
     const bin = root.children.find((child) => child.isRecycleBin);
@@ -458,23 +457,29 @@ export function createMockApi(): Api {
       return { ...snapshot(vault), editorDraft };
     },
 
-    lockVault: async (id) => {
+    lockVault: async (id, discardChanges) => {
       const vault = find(id);
+      if (!vault.info.locked && vault.info.dirty && !discardChanges) fail("dirty", "Сначала сохраните изменения базы");
+      if (!vault.info.locked) vault.info.dirty = false;
       vault.info.locked = true;
-      vault.info.dirty = false;
       return copy(vault.info);
     },
 
     idleLock: async (id, editor) => {
-      if (id && editor) drafts.set(id, editor);
+      if (id && editor) {
+        drafts.set(id, editor);
+        find(id).info.dirty = true;
+      }
       for (const vault of vaults) vault.info.locked = true;
       return vaults.map((vault) => copy(vault.info));
     },
 
-    lockAllVaults: async () => {
+    lockAllVaults: async (discardChanges) => {
+      if (!discardChanges && vaults.some((v) => v.info.dirty && !v.info.locked))
+        fail("dirty", "Сначала сохраните изменения баз");
       for (const vault of vaults) {
+        if (!vault.info.locked) vault.info.dirty = false;
         vault.info.locked = true;
-        vault.info.dirty = false;
       }
       return vaults.map((vault) => copy(vault.info));
     },
@@ -486,6 +491,7 @@ export function createMockApi(): Api {
     createEntry: async (vaultId, groupId, input) => {
       const vault = unlocked(vaultId);
       if (!vault.groups.some((group) => group.id === groupId)) fail("not_found", "Не найдено: группа");
+      if (inBin(vault, groupId)) fail("invalid", "Выберите группу вне корзины");
       const entry: MockEntry = {
         id: uid("e"),
         groupId,
@@ -513,6 +519,7 @@ export function createMockApi(): Api {
       const entry = entryOf(vault, entryId);
       if (groupId) {
         if (!vault.groups.some((group) => group.id === groupId)) fail("not_found", "Не найдено: группа");
+        if (inBin(vault, groupId)) fail("invalid", "Выберите группу вне корзины");
         entry.groupId = groupId;
       }
       entry.history.unshift({
@@ -542,6 +549,7 @@ export function createMockApi(): Api {
       const vault = unlocked(vaultId);
       const entry = entryOf(vault, entryId);
       if (!vault.groups.some((group) => group.id === groupId)) fail("not_found", "Не найдено: группа");
+      if (inBin(vault, groupId)) fail("invalid", "Выберите группу вне корзины");
       entry.groupId = groupId;
       touch(vault);
       return detail(vault, entry);
@@ -558,6 +566,7 @@ export function createMockApi(): Api {
 
     createGroup: async (vaultId, parentId, name) => {
       const vault = unlocked(vaultId);
+      if (inBin(vault, parentId)) fail("invalid", "Выберите группу вне корзины");
       vault.groups.push({ id: uid("g"), name, parentId, isRecycleBin: false });
       touch(vault);
       return snapshot(vault);
@@ -572,12 +581,24 @@ export function createMockApi(): Api {
       return snapshot(vault);
     },
 
+    restoreGroup: async (vaultId, groupId, parentId) => {
+      const vault = unlocked(vaultId);
+      const group = vault.groups.find((item) => item.id === groupId);
+      if (!group || group.isRecycleBin || !inBin(vault, groupId)) fail("invalid", "Выберите удалённую группу");
+      if (inBin(vault, parentId) || !vault.groups.some((g) => g.id === parentId))
+        fail("invalid", "Выберите группу вне корзины");
+      group.parentId = parentId;
+      touch(vault);
+      return snapshot(vault);
+    },
+
     deleteGroup: async (vaultId, groupId) => {
       const vault = unlocked(vaultId);
       const bin = vault.groups.find((group) => group.isRecycleBin);
       const group = vault.groups.find((item) => item.id === groupId);
       if (!group) fail("not_found", "Не найдено: группа");
-      if (bin && !group.isRecycleBin && !inBin(vault, groupId)) {
+      if (group.isRecycleBin) fail("invalid", "Саму корзину удалить нельзя");
+      if (bin && !inBin(vault, groupId)) {
         group.parentId = bin.id;
       } else {
         const removeIds = new Set<string>([groupId]);
@@ -730,6 +751,13 @@ export function createMockApi(): Api {
     // Облачной синхронизации в демо-режиме нет: настоящего сервера и файлов здесь не существует.
     syncConfig: async () => ({ serverUrl: null, account: null, deviceId: "mock-device", vaults: [] }),
     syncSetServer: async () => fail("sync_network", "Облачная синхронизация доступна только в приложении"),
+    syncServerConfig: async () => ({
+      apiVersion: 1,
+      registration: "open",
+      emailVerification: false,
+      plansEnabled: false,
+      maintenance: false,
+    }),
     syncRegister: async () => fail("sync_network", "Облачная синхронизация доступна только в приложении"),
     syncLogin: async () => fail("sync_network", "Облачная синхронизация доступна только в приложении"),
     syncLogout: async () => {
@@ -760,6 +788,8 @@ export function createMockApi(): Api {
       // Нечего отвязывать.
     },
     syncNow: async () => fail("sync_not_configured", "Облачная синхронизация доступна только в приложении"),
+    syncCheckUpdates: async () => [],
+    syncBackground: async () => null,
     syncAll: async () => [],
     syncRevisions: async () => [],
     syncRestore: async () => fail("sync_not_configured", "Облачная синхронизация доступна только в приложении"),

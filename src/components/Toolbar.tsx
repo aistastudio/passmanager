@@ -1,5 +1,5 @@
 import type { RefObject } from "react";
-import { Cloud, FolderPlus, KeyRound, Lock, Moon, Plus, Search, Sun, Timer, X } from "lucide-react";
+import { Cloud, FolderPlus, KeyRound, Lock, Moon, Settings, Plus, Search, Sun, Timer, X } from "lucide-react";
 
 import { Button } from "./ui/Button";
 import type { Theme } from "../hooks/useTheme";
@@ -13,6 +13,7 @@ interface ToolbarProps {
   onCreateVault: () => void;
   onOpenTotp: () => void;
   onOpenCloud: () => void;
+  onOpenSettings: () => void;
   onLockAll: () => void;
   canLockAll: boolean;
   theme: Theme;
@@ -34,6 +35,7 @@ export function Toolbar({
   onCreateVault,
   onOpenTotp,
   onOpenCloud,
+  onOpenSettings,
   onLockAll,
   canLockAll,
   theme,
@@ -78,7 +80,7 @@ export function Toolbar({
           </button>
         ) : (
           <kbd className="pointer-events-none absolute top-1/2 right-2 hidden -translate-y-1/2 rounded-sm border border-border px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground md:inline-block">
-            ⌘F
+            {/Mac/.test(navigator.platform) ? "⌘F" : "Ctrl+F"}
           </kbd>
         )}
         <span className="sr-only" aria-live="polite">
@@ -108,10 +110,15 @@ export function Toolbar({
           size="icon"
           onClick={onLockAll}
           disabled={!canLockAll}
-          title="Заблокировать все базы (⇧⌘L)"
+          title={
+            /Mac/.test(navigator.platform) ? "Заблокировать все базы (⇧⌘L)" : "Заблокировать все базы (Ctrl+Shift+L)"
+          }
           aria-label="Заблокировать все базы"
         >
           <Lock className="h-4 w-4" aria-hidden="true" />
+        </Button>
+        <Button variant="ghost" size="icon" onClick={onOpenSettings} aria-label="Настройки" title="Настройки">
+          <Settings className="h-4 w-4" aria-hidden="true" />
         </Button>
         <Button
           variant="ghost"

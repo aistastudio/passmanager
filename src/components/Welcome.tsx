@@ -5,6 +5,7 @@ import { Button } from "./ui/Button";
 interface WelcomeProps {
   onAddVaults: () => void;
   onCreateVault: () => void;
+  onOpenCloud: () => void;
 }
 
 const features = [
@@ -21,11 +22,11 @@ const features = [
   {
     icon: Lock,
     title: "Пароли не попадают в буфер надолго",
-    description: "Скопированный секрет очищается из буфера обмена через 20 секунд.",
+    description: "Время очистки буфера обмена можно выбрать в настройках.",
   },
 ];
 
-export function Welcome({ onAddVaults, onCreateVault }: WelcomeProps) {
+export function Welcome({ onAddVaults, onCreateVault, onOpenCloud }: WelcomeProps) {
   return (
     <div className="flex flex-1 items-center justify-center p-8">
       <div className="w-full max-w-lg space-y-6 text-center">
@@ -49,6 +50,9 @@ export function Welcome({ onAddVaults, onCreateVault }: WelcomeProps) {
             Создать новую базу
           </Button>
         </div>
+        <Button variant="ghost" onClick={onOpenCloud}>
+          Подключить базу из облака
+        </Button>
         <ul className="grid gap-3 text-left sm:grid-cols-3">
           {features.map((feature) => {
             const Icon = feature.icon;
