@@ -9,7 +9,8 @@ use zeroize::Zeroize;
 
 use crate::AppState;
 use crate::dto::{
-    EntryDetail, EntryInput, PasswordOptions, SearchFilters, SearchHit, TotpCode, VaultInfo, VaultSnapshot,
+    CopyField, EntryDetail, EntryInput, PasswordIssue, PasswordOptions, SearchAccess, SearchFilters, SearchHit,
+    TotpCode, VaultInfo, VaultSnapshot,
 };
 use crate::error::{AppError, AppResult};
 use crate::password;
@@ -117,6 +118,11 @@ pub fn update_entry(
 }
 
 #[tauri::command(async)]
+pub fn set_favorite(state: State<'_, AppState>, vault_id: String, entry_id: String, favorite: bool) -> AppResult<()> {
+    state.registry().set_favorite(&vault_id, &entry_id, favorite)
+}
+
+#[tauri::command(async)]
 pub fn delete_entry(state: State<'_, AppState>, vault_id: String, entry_id: String) -> AppResult<()> {
     state.registry().delete_entry(&vault_id, &entry_id)
 }
@@ -214,6 +220,11 @@ pub fn search_entries(state: State<'_, AppState>, query: String, filters: Option
 }
 
 #[tauri::command(async)]
+pub fn password_report(state: State<'_, AppState>) -> Vec<PasswordIssue> {
+    state.registry().password_report()
+}
+
+#[tauri::command(async)]
 pub fn totp_code(
     state: State<'_, AppState>,
     vault_id: String,
@@ -294,6 +305,24 @@ pub fn copy_secret<R: tauri::Runtime>(app: AppHandle<R>, text: String, clear_aft
         });
     }
     Ok(())
+}
+
+#[tauri::command(async)]
+pub fn copy_entry_field<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    vault_id: String,
+    entry_id: String,
+    access_id: Option<String>,
+    field: CopyField,
+    clear_after_secs: u64,
+    expected: Option<SearchAccess>,
+) -> AppResult<()> {
+    // Удерживаем блокировку до записи в буфер, чтобы блокировка базы или изменение
+    // нумерации доступов не могли произойти между проверкой и копированием.
+    let registry = state.registry();
+    let text = registry.entry_field_for_copy(&vault_id, &entry_id, access_id.as_deref(), field, expected.as_ref())?;
+    copy_secret(app, text, Some(clear_after_secs)).map_err(|_| AppError::internal("Не удалось скопировать поле"))
 }
 
 #[tauri::command(async)]

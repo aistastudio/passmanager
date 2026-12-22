@@ -20,9 +20,12 @@ import { Button } from "./components/ui/Button";
 import { ConfirmDialog, Dialog } from "./components/ui/Dialog";
 import { Field, Input } from "./components/ui/Input";
 import { ToastProvider, useToast } from "./components/ui/Toast";
+import { PasswordReport } from "./components/PasswordReport";
+import { useRecentEntries } from "./hooks/useRecentEntries";
 import { useTheme } from "./hooks/useTheme";
 import { useVaultStore } from "./hooks/useVaultStore";
 import { api, dialogs, isMock } from "./lib/api";
+import { readDevice } from "./lib/device";
 import { errorMessage } from "./lib/errors";
 import { isAppError } from "./lib/format";
 import type {
@@ -30,6 +33,7 @@ import type {
   EntryInput,
   GroupDto,
   SearchFilters,
+  QuickField,
   SearchHit,
   SyncConfigInfo,
   VaultInfo,
@@ -80,6 +84,26 @@ function recycleBinIds(group: GroupDto): Set<string> {
   };
   visit(group);
   return ids;
+}
+
+function changedAccounts(previous: EntryDetailDto, next: EntryDetailDto) {
+  if (previous.kind !== next.kind) return true;
+  if (next.kind !== "server") return false;
+  const before = readDevice(previous.username, "", previous.customFields).accounts;
+  const after = readDevice(next.username, "", next.customFields).accounts;
+  return (
+    before.length !== after.length ||
+    before.some((account, i) => {
+      const current = after[i];
+      return (
+        account.id !== current.id ||
+        account.username !== current.username ||
+        account.address !== current.address ||
+        account.protocol !== current.protocol ||
+        account.port !== current.port
+      );
+    })
+  );
 }
 
 function byTitle(a: ListItem, b: ListItem): number {
@@ -176,9 +200,15 @@ function AppShell({
   const initialized = useRef(false);
 
   const [view, setView] = useState<View>({ kind: "welcome" });
+  const [reportOpen, setReportOpen] = useState(false);
+  const snapshotsRef = useRef(snapshots);
+  snapshotsRef.current = snapshots;
   const [groupId, setGroupId] = useState<string | null>(null);
   const [selection, setSelection] = useState<{ vaultId: string; entryId: string; accessId?: string } | null>(null);
   const [detail, setDetail] = useState<EntryDetailDto | null>(null);
+  const detailRef = useRef(detail);
+  detailRef.current = detail;
+  const detailRequest = useRef(0);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailVersion, setDetailVersion] = useState(0);
   const selectedRef = useRef(selection);
@@ -187,11 +217,13 @@ function AppShell({
   const [query, setQuery] = useState("");
   const [filters, setFilters] = useState<SearchFilters>({});
   const isSearching = !!query.trim() || Object.values(filters).some(Boolean);
+  const { recent, remember } = useRecentEntries(snapshots, view.kind === "recent" && !isSearching);
   const resetSearch = useCallback(() => {
     setQuery("");
     setFilters({});
   }, []);
   const [hits, setHits] = useState<SearchHit[]>([]);
+  const hitSnapshots = useRef(snapshots);
   const [searching, setSearching] = useState(false);
   const [editor, setEditor] = useState<EditorState | null>(null);
   const [groupDialog, setGroupDialog] = useState<GroupDialogState | null>(null);
@@ -267,19 +299,70 @@ function AppShell({
     void refreshSync();
   }, [refreshSync]);
 
-  /** Перечитывает базы и состояние синхронизации после операций с облаком. */
-  const afterSyncChange = useCallback(
+  // При получении новой версии не сбрасываем всю панель. Блокируем действия
+  // до чтения свежей записи. Чужой выбор, сделанный за время IPC, не трогаем.
+  const afterVaultSync = useCallback(
     async (changed: string[] = []) => {
-      if (changed.length) {
-        setSelection((current) =>
-          current && (changed.includes("*") || changed.includes(current.vaultId)) ? null : current,
-        );
-        await refresh(changed.includes("*") ? undefined : changed);
-        if (changed.length === 1 && changed[0] !== "*") {
-          setView((current) => (current.kind === "welcome" ? { kind: "vault", id: changed[0] } : current));
+      if (!changed.length) return refreshSync();
+      if (changed.includes("*")) {
+        setSelection(null);
+        setDetail(null);
+        try {
+          await refresh();
+        } finally {
+          await refreshSync();
         }
+        return;
       }
-      await refreshSync();
+      const previous = selectedRef.current;
+      const oldDetail = detailRef.current;
+      const affected = previous && changed.includes(previous.vaultId) ? previous : null;
+      if (affected) detailRequest.current++;
+      const clearAffected = () => {
+        if (affected && selectedRef.current === affected) {
+          setSelection(null);
+          setDetail(null);
+          setDetailLoading(false);
+        }
+      };
+      try {
+        // Например, блокировка другой базы может отменить незавершённое
+        // чтение. В этом случае получаем снимок повторно уже с новым списком.
+        const fresh = (await refresh(changed, true)) ?? (await refresh(changed, true));
+        if (changed.length === 1)
+          setView((current) => (current.kind === "welcome" ? { kind: "vault", id: changed[0] } : current));
+        if (affected && selectedRef.current === affected) {
+          const { vaultId, entryId } = affected;
+          const snapshot = fresh?.[vaultId];
+          const entry = snapshot?.entries.find((row) => row.id === entryId);
+          if (
+            !snapshot ||
+            !entry ||
+            recycleBinIds(snapshot.root).has(entry.groupId) !== Boolean(oldDetail?.inRecycleBin)
+          ) {
+            clearAffected();
+          } else {
+            const next = await api.entryDetail(vaultId, entryId);
+            if (selectedRef.current === affected) {
+              if (next.inRecycleBin !== Boolean(oldDetail?.inRecycleBin)) clearAffected();
+              else {
+                // Номера пользователей могут смениться при удалении или сортировке.
+                // При изменении состава не раскрываем реквизиты под прежним номером.
+                if (oldDetail && changedAccounts(oldDetail, next)) {
+                  setSelection({ vaultId, entryId, accessId: "" });
+                }
+                setDetail(next);
+                setDetailLoading(false);
+              }
+            }
+          }
+        }
+      } catch (cause) {
+        clearAffected();
+        throw cause;
+      } finally {
+        await refreshSync();
+      }
     },
     [refresh, refreshSync],
   );
@@ -301,7 +384,9 @@ function AppShell({
       setSyncing(new Set(syncingRef.current));
       try {
         const status = await api.syncNow(id);
-        await afterSyncChange(status.lastAction === "pulled" || status.lastAction === "merged" ? [id] : []);
+        await afterVaultSync(
+          status.lastError || status.lastAction === "pulled" || status.lastAction === "merged" ? [id] : [],
+        );
         toast.push({
           variant: status.lastError
             ? "error"
@@ -312,14 +397,14 @@ function AppShell({
           description: describeSync(status),
         });
       } catch (cause) {
-        await afterSyncChange([id]).catch(() => undefined);
+        await afterVaultSync([id]).catch(() => undefined);
         notifyError("Не удалось синхронизировать базу", cause);
       } finally {
         syncingRef.current.delete(id);
         setSyncing(new Set(syncingRef.current));
       }
     },
-    [afterSyncChange, toast, notifyError],
+    [afterVaultSync, toast, notifyError],
   );
 
   // --- Загрузка и выбор базы -------------------------------------------------
@@ -427,7 +512,10 @@ function AppShell({
       void (async () => {
         try {
           const found = await api.searchEntries(trimmed, filters);
-          if (!stale) setHits(found);
+          if (!stale) {
+            hitSnapshots.current = snapshots;
+            setHits(found);
+          }
         } catch (cause) {
           if (!stale) notifyError("Поиск не удался", cause);
         } finally {
@@ -449,7 +537,7 @@ function AppShell({
       const visible = new Map<string, Set<string>>();
       return hits.filter((hit) => {
         const snapshot = snapshots[hit.vaultId];
-        if (!snapshot) return false;
+        if (!snapshot || snapshot !== hitSnapshots.current[hit.vaultId]) return false;
         if (!visible.has(hit.vaultId)) {
           const bin = recycleBinIds(snapshot.root);
           visible.set(
@@ -471,26 +559,41 @@ function AppShell({
         .map((entry) => ({ vaultId: view.id, vaultName: snapshot.vault.name, entry }))
         .sort(byTitle);
     }
-    if (view.kind === "all") {
-      return Object.values(snapshots)
-        .flatMap((snapshot) => {
-          const bin = recycleBinIds(snapshot.root);
-          return snapshot.entries
-            .filter((entry) => !bin.has(entry.groupId))
-            .map((entry) => ({
-              vaultId: snapshot.vault.id,
-              vaultName: snapshot.vault.name,
-              entry,
-            }));
-        })
-        .sort(byTitle);
+    if (view.kind === "all" || view.kind === "favorites" || view.kind === "recent") {
+      const visible = Object.values(snapshots).flatMap((snapshot) => {
+        const bin = recycleBinIds(snapshot.root);
+        return snapshot.entries
+          .filter((entry) => !bin.has(entry.groupId))
+          .map((entry) => ({
+            vaultId: snapshot.vault.id,
+            vaultName: snapshot.vault.name,
+            entry,
+          }));
+      });
+      if (view.kind === "recent") {
+        return recent.flatMap(
+          ({ vaultId, entryId }) => visible.find((row) => row.vaultId === vaultId && row.entry.id === entryId) ?? [],
+        );
+      }
+      return (view.kind === "favorites" ? visible.filter((row) => row.entry.favorite) : visible).sort(byTitle);
     }
     return [];
-  }, [isSearching, hits, view, snapshots, groupId]);
+  }, [isSearching, hits, view, snapshots, groupId, recent]);
+
+  const missingFavorite =
+    !!selection &&
+    view.kind === "favorites" &&
+    !isSearching &&
+    !items.some((row) => row.vaultId === selection.vaultId && row.entry.id === selection.entryId);
+  useEffect(() => {
+    if (missingFavorite) clearSelection();
+  }, [missingFavorite, clearSelection]);
 
   const scopeTitle = useMemo(() => {
     if (isSearching) return hits.length >= 300 ? "Первые 300 совпадений" : "Результаты поиска";
     if (view.kind === "all") return "Все базы";
+    if (view.kind === "favorites") return "Избранное";
+    if (view.kind === "recent") return "Недавние";
     if (view.kind === "vault") {
       if (!activeSnapshot) return "База";
       if (!groupId) return activeSnapshot.vault.name;
@@ -512,26 +615,30 @@ function AppShell({
       return;
     }
 
+    const request = ++detailRequest.current;
     let cancelled = false;
     setDetailLoading(true);
     void (async () => {
       try {
         const next = await api.entryDetail(selection.vaultId, selection.entryId);
-        if (!cancelled) setDetail(next);
+        if (!cancelled && request === detailRequest.current) {
+          setDetail(next);
+          if (!next.inRecycleBin) remember(selection.vaultId, selection.entryId);
+        }
       } catch (cause) {
-        if (!cancelled) {
+        if (!cancelled && request === detailRequest.current) {
           setDetail(null);
           notifyError("Не удалось загрузить запись", cause);
         }
       } finally {
-        if (!cancelled) setDetailLoading(false);
+        if (!cancelled && request === detailRequest.current) setDetailLoading(false);
       }
     })();
 
     return () => {
       cancelled = true;
     };
-  }, [selection, notifyError]);
+  }, [selection, notifyError, remember]);
 
   useEffect(() => {
     if (isMock) return;
@@ -665,14 +772,16 @@ function AppShell({
     async (id: string, discardChanges = false) => {
       try {
         await lock(id, discardChanges);
-        resetSearch();
-        clearSelection();
+        if (!selectedRef.current || selectedRef.current.vaultId === id) {
+          resetSearch();
+          clearSelection();
+        }
         toast.push({ variant: "info", title: "База заблокирована" });
       } catch (cause) {
         notifyError("Не удалось заблокировать базу", cause);
       }
     },
-    [lock, toast, notifyError],
+    [lock, toast, notifyError, resetSearch, clearSelection],
   );
 
   const blockLock = useCallback(() => {
@@ -889,6 +998,7 @@ function AppShell({
     unlocking ||
       recover ||
       preferencesOpen ||
+      reportOpen ||
       editor ||
       confirm ||
       groupDialog ||
@@ -905,7 +1015,7 @@ function AppShell({
     config: syncConfig,
     vaults,
     paused: changingData || syncing.size > 0 || modalOpen || loading,
-    onChanged: afterSyncChange,
+    onChanged: afterVaultSync,
     enabled: settings.backgroundSync,
   });
   const changing = (id: string) => backgroundRef.current === id || syncingRef.current.has(id);
@@ -1145,6 +1255,61 @@ function AppShell({
     [selection, reload, persistChange],
   );
 
+  async function toggleFavorite() {
+    if (!selection || !detail || detail.inRecycleBin || changingData || mutationBlocked(selection.vaultId)) return;
+    const { vaultId, entryId } = selection;
+    const favorite = !detail.favorite;
+    setUpdatingEntry(true);
+    try {
+      await api.setFavorite(vaultId, entryId, favorite);
+      if (selectedRef.current === selection) {
+        if (view.kind === "favorites" && !isSearching && !favorite) clearSelection();
+        else {
+          setDetail({ ...detail, favorite, history: [] });
+          try {
+            const updated = await api.entryDetail(vaultId, entryId);
+            if (selectedRef.current === selection) setDetail(updated);
+          } catch (cause) {
+            notifyError("Не удалось обновить историю записи", cause);
+          }
+        }
+      }
+      await reload(vaultId);
+      await persistChange(vaultId, favorite ? "Добавлено в избранное" : "Удалено из избранного");
+    } catch (cause) {
+      notifyError("Не удалось изменить избранное", cause);
+    } finally {
+      setUpdatingEntry(false);
+    }
+  }
+
+  async function quickCopy(item: ListItem, field: QuickField) {
+    const { vaultId, entry, access } = item;
+    if (
+      !isSearching ||
+      !items.includes(item) ||
+      !snapshots[vaultId] ||
+      changing(vaultId) ||
+      updatingEntry ||
+      (entry.kind === "server" && !access)
+    )
+      return;
+    const label = { username: "Логин", password: "Пароль", totp: "Код TOTP" }[field];
+    try {
+      const timeout = field === "username" ? 0 : settings.clipboardSeconds;
+      await api.copyEntryField(vaultId, entry.id, access?.id ?? null, field, timeout, access ?? null);
+      if (expiredSession.current || snapshotsRef.current[vaultId] !== snapshots[vaultId]) return;
+      remember(vaultId, entry.id);
+      toast.push({
+        variant: "success",
+        title: label + " скопирован",
+        description: timeout ? "Буфер очистится через " + timeout + " с" : undefined,
+      });
+    } catch (cause) {
+      notifyError("Не удалось скопировать", cause);
+    }
+  }
+
   const copy = useCallback(
     async (value: string, label: string, secret: boolean) => {
       if (!value) return;
@@ -1357,12 +1522,26 @@ function AppShell({
   // --- Отрисовка ---------------------------------------------------------------
 
   const showList =
-    isSearching || view.kind === "all" || (view.kind === "vault" && activeVault !== undefined && !activeVault.locked);
+    isSearching ||
+    view.kind === "favorites" ||
+    view.kind === "recent" ||
+    view.kind === "all" ||
+    (view.kind === "vault" && activeVault !== undefined && !activeVault.locked);
 
-  const emptyTitle = isSearching ? "Ничего не найдено" : "Записей пока нет";
+  const emptyTitle = isSearching
+    ? "Ничего не найдено"
+    : view.kind === "favorites"
+      ? "Нет избранных записей"
+      : view.kind === "recent"
+        ? "Нет недавних записей"
+        : "Записей пока нет";
   const emptyDescription = isSearching
     ? "Попробуйте другой запрос или разблокируйте больше баз — поиск идёт только по открытым."
-    : "Создайте первую запись — она появится здесь.";
+    : view.kind === "favorites"
+      ? "Нажмите звезду в карточке записи открытой базы."
+      : view.kind === "recent"
+        ? "Здесь появятся последние 20 открытых записей. При блокировке базы её записи исчезнут."
+        : "Создайте первую запись — она появится здесь.";
 
   const selectedVaultName = selection ? (snapshots[selection.vaultId]?.vault.name ?? "") : "";
 
@@ -1392,6 +1571,17 @@ function AppShell({
         onOpenTotp={() => setTotpOpen(true)}
         onOpenSettings={() => setPreferencesOpen(true)}
         onOpenCloud={openCloud}
+        syncStatus={
+          !settings.backgroundSync || !syncConfig?.account
+            ? null
+            : backgroundVault
+              ? { kind: "receiving", message: "Получаем обновление базы…" }
+              : checking
+                ? { kind: "checking", message: "Проверяем облачные версии…" }
+                : checkError
+                  ? { kind: "error", message: "Не удалось проверить облако. " + checkError }
+                  : null
+        }
         onLockAll={requestLockAll}
         canLockAll={anyUnlocked}
         theme={theme}
@@ -1406,6 +1596,14 @@ function AppShell({
           view={view}
           groupId={groupId}
           onSelectAll={selectAll}
+          onQuickView={(kind) => {
+            clearSelection();
+            resetSearch();
+            setView({ kind });
+            setGroupId(null);
+          }}
+          reportDisabled={!anyUnlocked || changingData || !!backgroundVault || syncing.size > 0}
+          onReport={() => setReportOpen(true)}
           onSelectVault={selectVault}
           onSelectGroup={(id) => {
             clearSelection();
@@ -1448,15 +1646,6 @@ function AppShell({
               >
                 Отменить удаление
               </Button>
-            </div>
-          )}
-          {settings.backgroundSync && syncConfig?.account && (checking || checkError) && (
-            <div role="status" className="border-b border-border px-3 py-1 text-xs text-muted-foreground">
-              {backgroundVault
-                ? "Получаем обновление базы…"
-                : checking
-                  ? "Проверяем облачные версии…"
-                  : "Не удалось проверить облако. " + checkError}
             </div>
           )}
           {vaults
@@ -1564,45 +1753,49 @@ function AppShell({
                   title={scopeTitle}
                   items={items}
                   selected={selection}
-                  onSelect={selectEntry}
+                  onSelect={(item) => {
+                    if (!mutationBlocked(item.vaultId)) selectEntry(item);
+                  }}
                   loading={loading || searching}
-                  showVault={isSearching || view.kind === "all"}
+                  showVault={isSearching || view.kind !== "vault"}
+                  onQuickCopy={quickCopy}
+                  quickCopyDisabled={!!backgroundVault || syncing.size > 0 || loading || updatingEntry}
                   canCreate={canCreate}
                   onCreate={openCreate}
                   emptyTitle={emptyTitle}
                   emptyDescription={emptyDescription}
                 />
-                {selection && (backgroundVault === selection.vaultId || syncing.has(selection.vaultId)) ? (
-                  <div className="flex flex-1 items-center justify-center text-sm text-muted-foreground" role="status">
-                    Обновляем базу…
-                  </div>
-                ) : (
-                  <EntryDetail
-                    key={JSON.stringify([selection?.vaultId, selection?.entryId, selection?.accessId, detailVersion])}
-                    accessId={selection?.accessId}
-                    detail={detail}
-                    loading={detailLoading}
-                    vaultId={selection?.vaultId ?? null}
-                    vaultName={selectedVaultName}
-                    onEdit={openEdit}
-                    onRecover={() => {
-                      if (selection && detail?.inRecycleBin)
-                        setRecover({
-                          kind: "entry",
-                          id: selection.entryId,
-                          name: detail.title,
-                          vaultId: selection.vaultId,
-                        });
-                    }}
-                    onDelete={requestDeleteEntry}
-                    onCopy={(value, label, secret) => void copy(value, label, secret)}
-                    onOpenUrl={(url) => void openUrl(url)}
-                    onAddAttachment={() => void addAttachment()}
-                    onExportAttachment={(name) => void exportAttachment(name)}
-                    onRemoveAttachment={removeAttachment}
-                    onRestore={(index) => void restoreHistory(index)}
-                  />
-                )}
+                <EntryDetail
+                  key={JSON.stringify([selection?.vaultId, selection?.entryId, selection?.accessId, detailVersion])}
+                  accessId={selection?.accessId}
+                  syncing={
+                    !!selection &&
+                    (cloudBusy || backgroundVault === selection.vaultId || syncing.has(selection.vaultId))
+                  }
+                  favoriteBusy={changingData}
+                  onFavorite={() => void toggleFavorite()}
+                  detail={missingFavorite ? null : detail}
+                  loading={detailLoading}
+                  vaultId={selection?.vaultId ?? null}
+                  vaultName={selectedVaultName}
+                  onEdit={openEdit}
+                  onRecover={() => {
+                    if (selection && detail?.inRecycleBin)
+                      setRecover({
+                        kind: "entry",
+                        id: selection.entryId,
+                        name: detail.title,
+                        vaultId: selection.vaultId,
+                      });
+                  }}
+                  onDelete={requestDeleteEntry}
+                  onCopy={(value, label, secret) => void copy(value, label, secret)}
+                  onOpenUrl={(url) => void openUrl(url)}
+                  onAddAttachment={() => void addAttachment()}
+                  onExportAttachment={(name) => void exportAttachment(name)}
+                  onRemoveAttachment={removeAttachment}
+                  onRestore={(index) => void restoreHistory(index)}
+                />
               </>
             ) : null}
           </div>
@@ -1639,6 +1832,19 @@ function AppShell({
       )}
       <NewVaultDialog open={newVaultOpen} onClose={() => setNewVaultOpen(false)} onCreate={createVault} />
 
+      {reportOpen && (
+        <PasswordReport
+          incomplete={vaults.some((v) => !v.locked && !snapshots[v.id])}
+          snapshots={snapshots}
+          onClose={() => setReportOpen(false)}
+          onSelect={(vaultId, entryId, accessId) => {
+            setReportOpen(false);
+            selectVault(vaultId);
+            setSelection({ vaultId, entryId, accessId });
+            setDetailVersion((v) => v + 1);
+          }}
+        />
+      )}
       {cloudOpen && (
         <CloudDialog
           open={cloudOpen}
@@ -1646,7 +1852,7 @@ function AppShell({
           vaults={vaults}
           config={syncConfig}
           onBusyChange={setCloudBusy}
-          onChanged={afterSyncChange}
+          onChanged={afterVaultSync}
         />
       )}
 

@@ -65,6 +65,8 @@ export interface EditorDraft {
   notes: string;
   totp: string;
   tagsText: string;
+  /** undefined означает, что исходный срок не редактировали; пустая строка снимает срок. */
+  expiryDate?: string;
   kind: EntryKind;
   typedValues: Record<string, string>;
   device: Device;
@@ -127,6 +129,19 @@ function flatten(group: GroupDto, keepId?: string, depth = 0, inBin = false, out
     out.push({ id: group.id, label: depth === 0 ? "Корень базы" : `${"\u00A0\u00A0".repeat(depth)}${group.name}` });
   for (const child of group.children) flatten(child, keepId, depth + 1, deleted, out);
   return out;
+}
+
+function localDate(date: Date): string {
+  if (Number.isNaN(date.getTime())) return "";
+  const year = String(date.getFullYear()).padStart(4, "0");
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+function expiryDateFor(state: EditorState): string {
+  const expiresAt = state.mode === "edit" ? state.entry.expiresAt : null;
+  return expiresAt == null ? "" : localDate(new Date(expiresAt * 1000));
 }
 
 function initialDraft(state: EditorState): EditorDraft {
@@ -198,11 +213,13 @@ export function draftChanged(draft: EditorDraft | null): boolean {
   const comparable = ({
     state: _state,
     activeAccount: _activeAccount,
+    expiryDate,
     device,
     typedValues,
     ...fields
   }: EditorDraft) => ({
     ...fields,
+    expiryDate,
     typedValues: Object.fromEntries(
       Object.entries(typedValues)
         .filter(([, value]) => value)
@@ -239,6 +256,7 @@ export function EntryEditor({
   const [notes, setNotes] = useState("");
   const [totp, setTotp] = useState("");
   const [tagsText, setTagsText] = useState("");
+  const [expiryDate, setExpiryDate] = useState<string>();
   const [kind, setKind] = useState<EntryKind>("login");
   const [device, setDevice] = useState<Device>(() => readDevice("", "", []));
   const [activeAccount, setActiveAccount] = useState("1");
@@ -258,6 +276,7 @@ export function EntryEditor({
   const submitting = useRef(false);
   const [discardPrompt, setDiscardPrompt] = useState(false);
   const titleRef = useRef<HTMLInputElement>(null);
+  const expiryRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (!state) return;
@@ -278,6 +297,7 @@ export function EntryEditor({
     setNotes(initial.notes);
     setTotp(initial.totp);
     setTagsText(initial.tagsText);
+    setExpiryDate(initial.expiryDate);
     setDevice(completeDevice(initial.device, restored ? initialDraft(state).device : undefined));
     setActiveAccount(initial.activeAccount);
     setTypedValues(initial.typedValues);
@@ -298,6 +318,7 @@ export function EntryEditor({
           notes,
           totp,
           tagsText,
+          expiryDate,
           kind,
           typedValues,
           customFields,
@@ -315,6 +336,8 @@ export function EntryEditor({
 
   const options = groups ? flatten(groups, state.mode === "edit" ? state.entry.groupId : undefined) : [];
   const isEdit = state.mode === "edit";
+  const originalExpiryDate = expiryDateFor(state);
+  const changeExpiryDate = (date: string) => setExpiryDate(date === originalExpiryDate ? undefined : date);
   const typedFieldsForKind = fieldsForKind(kind);
   const seedWords = (typedValues[SEED_PHRASE_KEY] ?? "").split(/\s+/).filter(Boolean).length;
   const requestClose = () => {
@@ -351,6 +374,24 @@ export function EntryEditor({
     setDiscardPrompt(false);
 
     const nextErrors: Record<string, string> = {};
+    // Сохраняем исходное время KeePass, если пользователь не изменил дату.
+    let expiresAt: number | null | undefined;
+    if (expiryRef.current?.validity.badInput) {
+      nextErrors.expiry = "Укажите допустимую дату";
+    } else if (expiryDate !== undefined) {
+      if (!expiryDate) expiresAt = null;
+      else {
+        const nextDay = new Date(`${expiryDate}T00:00:00`);
+        if (!/^(?!0000)\d{4}-\d{2}-\d{2}$/.test(expiryDate) || localDate(nextDay) !== expiryDate) {
+          nextErrors.expiry = "Укажите допустимую дату";
+        } else {
+          // Местные сутки могут иметь разную длительность при переводе часов.
+          nextDay.setDate(nextDay.getDate() + 1);
+          nextDay.setHours(0, 0, 0, 0);
+          expiresAt = Math.floor(nextDay.getTime() / 1000) - 1;
+        }
+      }
+    }
     const previousSeed =
       state.mode === "edit" && state.entry.customFields.find((f) => f.key === SEED_PHRASE_KEY)?.value;
     if (previousSeed && previousSeed !== typedValues[SEED_PHRASE_KEY] && !confirmSeed) {
@@ -434,6 +475,7 @@ export function EntryEditor({
     if (Object.keys(nextErrors).length > 0) {
       setErrors(nextErrors);
       if (nextErrors.title) titleRef.current?.focus();
+      else if (nextErrors.expiry) expiryRef.current?.focus();
       else if (nextErrors.host || nextErrors.addresses || nextErrors.access || nextErrors.form) {
         const panel = event.currentTarget;
         requestAnimationFrame(() => panel.querySelector('[role="alert"]')?.scrollIntoView?.({ block: "nearest" }));
@@ -452,6 +494,7 @@ export function EntryEditor({
           password: kind === "server" ? device.accounts[0].password : password,
           url: kind === "server" ? url.trim() : url,
           notes,
+          ...(expiresAt !== undefined ? { expiresAt } : {}),
           totp: trimmedTotp || null,
           kind,
           tags: tagsText
@@ -850,6 +893,39 @@ export function EntryEditor({
         )}
         <Field label="Заметки" htmlFor="entry-notes">
           <Textarea id="entry-notes" value={notes} onChange={(event) => setNotes(event.target.value)} rows={4} />
+        </Field>
+
+        <Field
+          label="Срок действия записи"
+          htmlFor="entry-expiry"
+          error={errors.expiry}
+          hint="Без даты срок не ограничен. При смене даты срок истекает в конце выбранного дня по местному времени."
+        >
+          <div className="flex items-center gap-2">
+            <Input
+              id="entry-expiry"
+              ref={expiryRef}
+              type="date"
+              min="0001-01-01"
+              max="9999-12-31"
+              value={expiryDate ?? originalExpiryDate}
+              onChange={(event) => {
+                // Неполная дата может иметь пустое value. Сохраняем последнюю допустимую дату в черновике.
+                if (!event.currentTarget.validity.badInput) changeExpiryDate(event.currentTarget.value);
+              }}
+              className="min-w-0 flex-1"
+              aria-invalid={errors.expiry ? "true" : undefined}
+              aria-describedby={errors.expiry ? "entry-expiry-error" : undefined}
+            />
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={!(expiryDate ?? originalExpiryDate)}
+              onClick={() => changeExpiryDate("")}
+            >
+              Убрать срок
+            </Button>
+          </div>
         </Field>
 
         <div className="grid gap-4 sm:grid-cols-2">

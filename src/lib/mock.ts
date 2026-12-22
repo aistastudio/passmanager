@@ -2,7 +2,7 @@
  * Мок-бэкенд для разработки интерфейса в браузере (vite dev без Tauri).
  * Данные хранятся в памяти и повторяют поведение настоящих команд.
  */
-import { accessTotpId, isDeviceField, isDeviceSecret, readDevice } from "./device";
+import { type Account, accessTotpId, isDeviceField, isDeviceSecret, readDevice } from "./device";
 import type { Api } from "./api";
 import type {
   AccessMatch,
@@ -13,6 +13,7 @@ import type {
   GroupDto,
   HistoryItem,
   PasswordOptions,
+  PasswordFinding,
   SearchHit,
   TotpCode,
   VaultInfo,
@@ -27,6 +28,7 @@ interface MockGroup {
 }
 
 interface MockEntry {
+  favorite?: boolean;
   id: string;
   groupId: string;
   title: string;
@@ -267,6 +269,21 @@ function initialVaults(): MockVault[] {
   return [personal, work];
 }
 
+function projectAccess(user: Account, entry: MockEntry, protectedAddresses: Set<string>) {
+  const safe = (key: string, value: string) => (user.protectedFields?.includes(key) ? "" : value);
+  return {
+    hasTotp: !!user.totp,
+    hasPassword: !!user.password,
+    id: user.id,
+    username: safe("Username", user.username),
+    protocol: safe("Protocol", user.protocol),
+    port: safe("Port", user.port),
+    role: safe("Role", user.role),
+    environment: safe("Environment", user.environment),
+    address: protectedAddresses.has(user.address) ? "" : safe("Address", user.address || entry.url),
+  };
+}
+
 export function createMockApi(): Api {
   const vaults = initialVaults();
 
@@ -326,6 +343,7 @@ export function createMockApi(): Api {
 
   const summary = (vault: MockVault, entry: MockEntry): EntrySummary => ({
     id: entry.id,
+    favorite: entry.favorite ?? false,
     kind: entry.kind ?? "login",
     groupId: entry.groupId,
     groupPath: groupPath(vault, entry.groupId),
@@ -333,6 +351,7 @@ export function createMockApi(): Api {
     username: entry.username,
     url: entry.url,
     tags: entry.tags,
+    hasPassword: !!entry.password,
     hasTotp:
       entry.totp !== null ||
       (entry.kind === "server" && entry.custom.some((f) => accessTotpId(f.key) && f.value.trim())),
@@ -345,6 +364,7 @@ export function createMockApi(): Api {
 
   const detail = (vault: MockVault, entry: MockEntry): EntryDetail => ({
     id: entry.id,
+    favorite: entry.favorite ?? false,
     kind: entry.kind ?? "login",
     groupId: entry.groupId,
     groupPath: groupPath(vault, entry.groupId),
@@ -388,6 +408,7 @@ export function createMockApi(): Api {
   };
 
   const apply = (entry: MockEntry, input: EntryInput) => {
+    if (input.expiresAt !== undefined) entry.expiresAt = input.expiresAt ?? undefined;
     entry.title = input.title;
     entry.username = input.username;
     entry.password = input.password;
@@ -409,7 +430,79 @@ export function createMockApi(): Api {
   const drafts = new Map<string, string>();
   const copy = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
 
-  return {
+  const mock: Api = {
+    passwordReport: async () => {
+      const rows: (PasswordFinding & { password: string })[] = [];
+      const counts = new Map<string, number>();
+      for (const vault of vaults) {
+        if (vault.info.locked) continue;
+        for (const entry of vault.entries) {
+          if (inBin(vault, entry.groupId)) continue;
+          const expired = entry.expiresAt !== undefined && entry.expiresAt < Math.floor(Date.now() / 1000);
+          const accounts: { id: string | null; password: string }[] =
+            entry.kind === "server"
+              ? readDevice(entry.username, entry.password, entry.custom).accounts.filter((a) => a.password)
+              : [];
+          if (!accounts.length) accounts.push({ id: null, password: entry.password });
+          for (const { id, password } of accounts) {
+            if (password) counts.set(password, (counts.get(password) ?? 0) + 1);
+            rows.push({
+              vaultId: vault.info.id,
+              entryId: entry.id,
+              accessId: id,
+              password,
+              weak: !!password && [...password].length < 12,
+              reused: false,
+              expired,
+            });
+          }
+        }
+      }
+      return rows
+        .map(({ password, ...row }) => ({ ...row, reused: (counts.get(password) ?? 0) > 1 }))
+        .filter((row) => row.weak || row.reused || row.expired);
+    },
+    setFavorite: async (vaultId, entryId, favorite) => {
+      const vault = unlocked(vaultId);
+      const entry = entryOf(vault, entryId);
+      if (inBin(vault, entry.groupId)) fail("invalid_input", "Запись в корзине");
+      if (Boolean(entry.favorite) === favorite) return;
+      entry.favorite = favorite;
+      entry.history = [{ index: 0, modified: entry.modified, title: entry.title }, ...entry.history].map(
+        (item, index) => ({ ...item, index }),
+      );
+      entry.modified = Math.floor(Date.now() / 1000);
+      touch(vault);
+    },
+    copyEntryField: async (vaultId, entryId, accessId, field, seconds, expected) => {
+      const vault = unlocked(vaultId);
+      const entry = entryOf(vault, entryId);
+      if (inBin(vault, entry.groupId)) fail("invalid_input", "Запись в корзине");
+      let user: Account | MockEntry = entry;
+      if (accessId) {
+        const device = readDevice(entry.username, entry.password, entry.custom);
+        const addresses = new Set(device.protectedAddresses?.map((i) => device.addresses[i]));
+        const current = device.accounts.find((a) => a.id === accessId);
+        if (!current || !expected || entry.kind !== "server") return fail("stale", "Обновите результаты поиска");
+        const identity = (a: AccessMatch) => [a.username, a.protocol, a.port, a.address, a.role, a.environment];
+        const same = (a: AccessMatch, b: AccessMatch) => identity(a).every((v, i) => v === identity(b)[i]);
+        const actual = projectAccess(current, entry, addresses);
+        if (
+          expected.id !== accessId ||
+          !same(actual, expected) ||
+          actual.hasPassword !== expected.hasPassword ||
+          actual.hasTotp !== expected.hasTotp ||
+          device.accounts.some((a) => a.id !== accessId && same(projectAccess(a, entry, addresses), actual))
+        ) {
+          return fail("stale", "Обновите результаты поиска");
+        }
+        user = current;
+      }
+      const value =
+        field === "totp" ? (await mock.totpCode(vaultId, entryId, accessId ?? undefined)).code : user[field];
+      if (!value) return fail("not_found", "Поле не заполнено");
+      return mock.copySecret(value, seconds);
+    },
     listVaults: async () => vaults.map((vault) => copy(vault.info)),
 
     addVault: async (path) => {
@@ -661,7 +754,7 @@ export function createMockApi(): Api {
           if (filters.expiry === "valid" && (expiry === undefined || expiry < now)) continue;
           if (filters.expiry === "soon" && (expiry === undefined || expiry < now || expiry > now + 30 * DAY)) continue;
           if (filters.expiry === "none" && expiry !== undefined) continue;
-          const device = entry.kind === "server" ? readDevice(entry.username, "", entry.custom) : null;
+          const device = entry.kind === "server" ? readDevice(entry.username, entry.password, entry.custom) : null;
           if (filters.protocol && !device) continue;
           const common = [entry.title, entry.url, entry.notes, ...entry.tags];
           if (!device) common.push(entry.username);
@@ -694,16 +787,7 @@ export function createMockApi(): Api {
             }
             const sharedMatch = common.some(includes);
             for (const user of device.accounts) {
-              const safe = (key: string, value: string) => (user.protectedFields?.includes(key) ? "" : value);
-              const access = {
-                id: user.id,
-                username: safe("Username", user.username),
-                protocol: safe("Protocol", user.protocol),
-                port: safe("Port", user.port),
-                role: safe("Role", user.role),
-                environment: safe("Environment", user.environment),
-                address: protectedAddresses.has(user.address) ? "" : safe("Address", user.address || entry.url),
-              };
+              const access = projectAccess(user, entry, protectedAddresses);
               if (filters.protocol && access.protocol.toLowerCase() !== filters.protocol.toLowerCase()) continue;
               if (
                 (filters.protocol && sharedMatch) ||
@@ -863,4 +947,5 @@ export function createMockApi(): Api {
     syncRevisions: async () => [],
     syncRestore: async () => fail("sync_not_configured", "Облачная синхронизация доступна только в приложении"),
   };
+  return mock;
 }

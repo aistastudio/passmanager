@@ -27,6 +27,8 @@ export interface GroupDto {
 }
 
 export interface EntrySummary {
+  favorite?: boolean;
+  hasPassword?: boolean;
   id: string;
   /** Тип записи: login, server, card, address, crypto, note. */
   kind: string | null;
@@ -70,6 +72,7 @@ export interface HistoryItem {
 }
 
 export interface EntryDetail {
+  favorite?: boolean;
   id: string;
   kind: string | null;
   groupId: string;
@@ -98,6 +101,8 @@ export interface CustomFieldInput {
 }
 
 export interface EntryInput {
+  /** Unix секунды, null снимает срок, пропуск сохраняет исходный. */
+  expiresAt?: number | null;
   title: string;
   username: string;
   password: string;
@@ -108,6 +113,16 @@ export interface EntryInput {
   totp: string | null;
   tags: string[];
   customFields: CustomFieldInput[];
+}
+
+export type QuickField = "username" | "password" | "totp";
+export interface PasswordFinding {
+  vaultId: string;
+  entryId: string;
+  accessId: string | null;
+  weak: boolean;
+  reused: boolean;
+  expired: boolean;
 }
 
 export interface TotpCode {
@@ -126,6 +141,8 @@ export interface SearchFilters {
 
 /** Только открытые реквизиты. id — номер доступа в текущей версии KDBX. */
 export interface AccessMatch {
+  hasTotp?: boolean;
+  hasPassword?: boolean;
   id: string;
   username: string;
   protocol: string;

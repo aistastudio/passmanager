@@ -1,10 +1,28 @@
-import { Cloud, Undo2, Folder, Layers, Lock, LockOpen, Plus, Pencil, Trash2, X } from "lucide-react";
+import {
+  Star,
+  Clock3,
+  ShieldCheck,
+  Cloud,
+  Undo2,
+  Folder,
+  Layers,
+  Lock,
+  LockOpen,
+  Plus,
+  Pencil,
+  Trash2,
+  X,
+} from "lucide-react";
 
 import { cn } from "../lib/cn";
 import type { GroupDto, VaultInfo, VaultSnapshot, VaultSyncStatus } from "../lib/types";
 import { Button } from "./ui/Button";
 
-export type View = { kind: "all" } | { kind: "vault"; id: string } | { kind: "welcome" };
+export type View =
+  | { kind: "all" }
+  | { kind: "vault"; id: string }
+  | { kind: "welcome" }
+  | { kind: "favorites" | "recent" };
 
 interface SidebarProps {
   vaults: VaultInfo[];
@@ -14,6 +32,9 @@ interface SidebarProps {
   view: View;
   groupId: string | null;
   onSelectAll: () => void;
+  onQuickView: (kind: "favorites" | "recent") => void;
+  onReport: () => void;
+  reportDisabled: boolean;
   onSelectVault: (id: string) => void;
   onSelectGroup: (id: string | null) => void;
   onRemoveVault: (id: string) => void;
@@ -50,6 +71,9 @@ export function Sidebar({
   view,
   groupId,
   onSelectAll,
+  onQuickView,
+  onReport,
+  reportDisabled,
   onSelectVault,
   onSelectGroup,
   onRemoveVault,
@@ -80,6 +104,28 @@ export function Sidebar({
           <span className="font-mono text-xs text-muted-foreground tabular-nums">{totalEntries}</span>
         </button>
 
+        {(
+          [
+            ["favorites", "Избранное", Star],
+            ["recent", "Недавние", Clock3],
+            ["report", "Проверка паролей", ShieldCheck],
+          ] as const
+        ).map(([kind, label, Icon]) => (
+          <button
+            type="button"
+            key={kind}
+            aria-current={view.kind === kind ? "true" : undefined}
+            disabled={kind === "report" && reportDisabled}
+            onClick={() => (kind === "report" ? onReport() : onQuickView(kind))}
+            className={cn(
+              "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm transition-colors focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50",
+              view.kind === kind ? "bg-accent font-medium text-accent-foreground" : "hover:bg-accent/60",
+            )}
+          >
+            <Icon className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+            {label}
+          </button>
+        ))}
         <div className="mt-4 mb-1 flex items-center justify-between px-2">
           <h2 className="text-[11px] font-semibold tracking-wider text-muted-foreground uppercase">Базы</h2>
         </div>

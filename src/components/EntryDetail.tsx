@@ -1,5 +1,5 @@
-import { useDisclosure } from "../hooks/useDisclosure";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { SecretsPaused, useDisclosure } from "../hooks/useDisclosure";
+import { useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import {
   AlertTriangle,
   Check,
@@ -11,6 +11,7 @@ import {
   History,
   KeyRound,
   Server,
+  Star,
   ChevronDown,
   FileKey,
   Paperclip,
@@ -42,6 +43,9 @@ interface EntryDetailProps {
   vaultId: string | null;
   vaultName: string;
   accessId?: string;
+  syncing?: boolean;
+  onFavorite?: () => void;
+  favoriteBusy?: boolean;
   onEdit: (accessId?: string) => void;
   onDelete: () => void;
   onRecover: () => void;
@@ -53,12 +57,23 @@ interface EntryDetailProps {
   onRestore: (index: number) => void;
 }
 
-export function EntryDetail({
+export function EntryDetail(props: EntryDetailProps) {
+  return (
+    <SecretsPaused.Provider value={Boolean(props.syncing)}>
+      <EntryBody {...props} />
+    </SecretsPaused.Provider>
+  );
+}
+
+function EntryBody({
   detail,
   loading,
   vaultId,
   vaultName,
   accessId,
+  syncing,
+  onFavorite,
+  favoriteBusy,
   onEdit,
   onDelete,
   onRecover,
@@ -110,7 +125,7 @@ export function EntryDetail({
   const walletFields = cryptoFields.filter((field) => field.key !== SEED_PHRASE_KEY);
 
   return (
-    <article className="flex-1 overflow-y-auto">
+    <article aria-busy={syncing} inert={syncing} className="min-w-0 flex-1 overflow-y-auto">
       <div className="mx-auto max-w-2xl px-6 py-5">
         <header className="flex items-start gap-3">
           <div className="min-w-0 flex-1">
@@ -132,6 +147,19 @@ export function EntryDetail({
             ) : null}
           </div>
           <div className="flex shrink-0 items-center gap-1">
+            {onFavorite && !detail.inRecycleBin && (
+              <Button
+                variant="ghost"
+                size="icon"
+                disabled={favoriteBusy}
+                aria-label={detail.favorite ? "Убрать из избранного" : "Добавить в избранное"}
+                title={detail.favorite ? "Убрать из избранного" : "Добавить в избранное"}
+                aria-pressed={Boolean(detail.favorite)}
+                onClick={onFavorite}
+              >
+                <Star className={cn("size-4", detail.favorite && "fill-current text-amber-500")} aria-hidden />
+              </Button>
+            )}
             <Button variant="secondary" size="sm" onClick={() => onEdit(device ? active || undefined : undefined)}>
               <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
               Изменить
@@ -144,7 +172,8 @@ export function EntryDetail({
 
         {detail.expired ? (
           <Banner tone="warning" icon={<AlertTriangle className="h-4 w-4" aria-hidden="true" />}>
-            Срок действия записи истёк {detail.expiresAt ? formatDate(detail.expiresAt) : ""}. Пароль стоит обновить.
+            Срок действия записи истёк {detail.expiresAt !== null ? formatDate(detail.expiresAt) : ""}. Пароль стоит
+            обновить.
           </Banner>
         ) : null}
         {detail.inRecycleBin ? (
@@ -291,7 +320,7 @@ export function EntryDetail({
         <section className="mt-5 grid grid-cols-2 gap-3 text-xs sm:grid-cols-3">
           <Meta label="Создана" value={formatDate(detail.created)} />
           <Meta label="Изменена" value={formatDate(detail.modified)} />
-          {detail.expiresAt ? <Meta label="Истекает" value={formatDate(detail.expiresAt)} /> : null}
+          {detail.expiresAt !== null ? <Meta label="Истекает" value={formatDate(detail.expiresAt)} /> : null}
         </section>
 
         {detail.history.length > 0 ? (
@@ -758,7 +787,8 @@ function TotpRow({
   enabled: boolean;
   onCopy: (value: string, label: string, secret: boolean) => void;
 }) {
-  const { code, error } = useTotp(vaultId, entryId, enabled, accessId);
+  const paused = useContext(SecretsPaused);
+  const { code, error } = useTotp(vaultId, entryId, enabled && !paused, accessId);
 
   if (!enabled) return null;
 
@@ -766,7 +796,9 @@ function TotpRow({
     <div className="flex items-center gap-3 bg-primary/5 px-3 py-2.5">
       <dt className="w-28 shrink-0 text-xs font-medium text-muted-foreground">{accessId ? "TOTP доступа" : "TOTP"}</dt>
       <dd className="min-w-0 flex-1">
-        {error ? (
+        {paused ? (
+          <Skeleton className="h-7 w-24" />
+        ) : error ? (
           <span className="text-sm text-destructive">{error}</span>
         ) : code ? (
           <span className="flex items-center gap-2">
@@ -782,7 +814,7 @@ function TotpRow({
         variant="ghost"
         size="icon"
         onClick={() => code && onCopy(code.code, "Код TOTP", true)}
-        disabled={!code}
+        disabled={!code || paused}
         aria-label={accessId ? "Скопировать код TOTP доступа" : "Скопировать код TOTP"}
         title="Скопировать"
       >

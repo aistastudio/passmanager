@@ -4,6 +4,9 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 import { createMockApi } from "./mock";
 import type {
   AccountInfo,
+  AccessMatch,
+  PasswordFinding,
+  QuickField,
   AuthStatus,
   ConflictPreview,
   DeviceInfo,
@@ -32,6 +35,16 @@ export interface Api {
   idleLock(editorId?: string, editor?: string): Promise<VaultInfo[]>;
   lockAllVaults(discardChanges?: boolean): Promise<VaultInfo[]>;
   vaultSnapshot(id: string): Promise<VaultSnapshot>;
+  passwordReport(): Promise<PasswordFinding[]>;
+  setFavorite(vaultId: string, entryId: string, favorite: boolean): Promise<void>;
+  copyEntryField(
+    vaultId: string,
+    entryId: string,
+    accessId: string | null,
+    field: QuickField,
+    clearAfterSecs: number,
+    expected: AccessMatch | null,
+  ): Promise<void>;
   entryDetail(vaultId: string, entryId: string): Promise<EntryDetail>;
   createEntry(vaultId: string, groupId: string, input: EntryInput): Promise<EntryDetail>;
   updateEntry(vaultId: string, entryId: string, input: EntryInput, groupId?: string): Promise<EntryDetail>;
@@ -101,6 +114,10 @@ const tauriApi: Api = {
   idleLock: (editorId, editor) => invoke<VaultInfo[]>("idle_lock", { editorId, editor }),
   lockAllVaults: (discardChanges = false) => invoke<VaultInfo[]>("lock_all_vaults", { discardChanges }),
   vaultSnapshot: (id) => invoke<VaultSnapshot>("vault_snapshot", { id }),
+  passwordReport: () => invoke<PasswordFinding[]>("password_report"),
+  setFavorite: (vaultId, entryId, favorite) => invoke<void>("set_favorite", { vaultId, entryId, favorite }),
+  copyEntryField: (vaultId, entryId, accessId, field, clearAfterSecs, expected) =>
+    invoke<void>("copy_entry_field", { vaultId, entryId, accessId, field, clearAfterSecs, expected }),
   entryDetail: (vaultId, entryId) => invoke<EntryDetail>("entry_detail", { vaultId, entryId }),
   createEntry: (vaultId, groupId, input) => invoke<EntryDetail>("create_entry", { vaultId, groupId, input }),
   updateEntry: (vaultId, entryId, input, groupId) =>

@@ -484,7 +484,8 @@ fn server_accounts_survive_save_and_only_non_secrets_are_searchable() {
         hits[0]["access"],
         json!({
             "id":"2","username":"backup-user","protocol":"SSH","port":"2222",
-            "address":"vlan.example","role":"maintenance","environment":"staging"
+            "address":"vlan.example","role":"maintenance","environment":"staging",
+            "hasTotp":true,"hasPassword":true
         })
     );
     let hits = call(&ui, "search_entries", json!({"query":"Edge"})).unwrap();
@@ -550,4 +551,113 @@ fn server_accounts_survive_save_and_only_non_secrets_are_searchable() {
         call(&ui, "entry_detail", json!({"vaultId":id,"entryId":record["id"]})).unwrap(),
         detail
     );
+}
+
+#[test]
+fn metadata_report_and_copy_validate_over_ipc() {
+    let ui = setup();
+    let dir = tempfile::tempdir().unwrap();
+    let snapshot = call(
+        &ui,
+        "create_vault",
+        json!({"path":dir.path().join("entry.kdbx"),"password":"sample password","name":"metadata"}),
+    )
+    .unwrap();
+    let vault = &snapshot["vault"]["id"];
+    let root = &snapshot["root"]["id"];
+    let mut input = json!({
+        "kind":"server","title":"Target","username":"primary","password":"short","expiresAt":0,
+        "customFields":[
+            {"key":"Passmanager.Access.3.Username","value":"secondary-user"},
+            {"key":"Passmanager.Access.3.Password","value":"short"}
+        ]
+    });
+    let created = call(
+        &ui,
+        "create_entry",
+        json!({"vaultId":vault,"groupId":root,"input":input}),
+    )
+    .unwrap();
+    let entry = &created["id"];
+    assert_eq!(created["expiresAt"], 0);
+    assert_eq!(created["expired"], true);
+    assert_eq!(created["favorite"], false);
+    assert_eq!(
+        call(
+            &ui,
+            "set_favorite",
+            json!({"vaultId":vault,"entryId":entry,"favorite":true})
+        )
+        .unwrap(),
+        Value::Null
+    );
+    let detail = call(&ui, "entry_detail", json!({"vaultId":vault,"entryId":entry})).unwrap();
+    assert_eq!(detail["favorite"], true);
+    assert_eq!(detail["password"], "short");
+    let hits = call(&ui, "search_entries", json!({"query":"secondary-user"})).unwrap();
+    let access = &hits[0]["access"];
+    assert_eq!(hits[0]["entry"]["favorite"], true);
+    assert_eq!(hits[0]["entry"]["hasPassword"], true);
+    assert_eq!(access["hasPassword"], true);
+    assert_eq!(access["hasTotp"], false);
+    let report = call(&ui, "password_report", json!({})).unwrap();
+    assert_eq!(report.as_array().unwrap().len(), 2);
+    for id in ["1", "3"] {
+        assert!(report.as_array().unwrap().contains(&json!({
+            "vaultId":vault,"entryId":entry,"accessId":id,"weak":true,"reused":true,"expired":true
+        })));
+    }
+
+    // У тестового приложения нет плагина системного буфера обмена.
+    // Проверяем IPC и отказы до вызова плагина, успешное извлечение поля — в Registry-тесте.
+    let mut args = json!({
+        "vaultId":vault,"entryId":entry,"accessId":"3","expected":access,
+        "field":"totp","clearAfterSecs":60
+    });
+    assert_eq!(
+        call(&ui, "copy_entry_field", args.clone()).unwrap_err()["code"],
+        "no_totp"
+    );
+    args["field"] = json!("password");
+    args["expected"] = Value::Null;
+    assert_eq!(
+        call(&ui, "copy_entry_field", args.clone()).unwrap_err()["code"],
+        "access_changed"
+    );
+    args["expected"] = access.clone();
+    input["customFields"][0]["value"] = json!("new user");
+    input.as_object_mut().unwrap().remove("expiresAt");
+    let updated = call(
+        &ui,
+        "update_entry",
+        json!({"vaultId":vault,"entryId":entry,"input":input}),
+    )
+    .unwrap();
+    assert_eq!(updated["expiresAt"], 0);
+    assert_eq!(updated["favorite"], true);
+    let error = call(&ui, "copy_entry_field", args.clone()).unwrap_err();
+    assert_eq!(error["code"], "access_changed");
+    assert!(!error.to_string().contains("short"));
+    input["expiresAt"] = Value::Null;
+    let updated = call(
+        &ui,
+        "update_entry",
+        json!({"vaultId":vault,"entryId":entry,"input":input}),
+    )
+    .unwrap();
+    assert_eq!(updated["expiresAt"], Value::Null);
+    assert_eq!(updated["expired"], false);
+    call(&ui, "delete_entry", json!({"vaultId":vault,"entryId":entry})).unwrap();
+    assert!(call(&ui, "copy_entry_field", args.clone()).is_err());
+    assert!(
+        call(
+            &ui,
+            "set_favorite",
+            json!({"vaultId":vault,"entryId":entry,"favorite":false})
+        )
+        .is_err()
+    );
+    assert_eq!(call(&ui, "password_report", json!({})).unwrap(), json!([]));
+    call(&ui, "lock_vault", json!({"id":vault,"discardChanges":true})).unwrap();
+    assert_eq!(call(&ui, "copy_entry_field", args).unwrap_err()["code"], "locked");
 }

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { ArrowLeft, LogOut } from "lucide-react";
 import { Brand } from "../Brand";
@@ -63,7 +63,8 @@ export function AccountPage({ reload = reloadPage }: { reload?: () => void } = {
     window.addEventListener("pageshow", restore);
     return () => window.removeEventListener("pageshow", restore);
   }, [reload]);
-  useEffect(() => {
+  // Проверка при возврате должна быть подключена уже к первому показу кабинета.
+  useLayoutEffect(() => {
     if (!account) return;
     const email = account.email;
     const end = Date.now() + account.expiresIn * 1000;

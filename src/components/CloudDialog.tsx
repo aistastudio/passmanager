@@ -408,7 +408,7 @@ export function CloudDialog({ open, onClose, vaults, config, onChanged, onBusyCh
         title: `${localName(vaultId)}: синхронизация`,
         description: describeSync(status),
       });
-      return status.lastAction === "pulled" || status.lastAction === "merged" ? [vaultId] : [];
+      return status.lastError || status.lastAction === "pulled" || status.lastAction === "merged" ? [vaultId] : [];
     });
 
   const syncEverything = () =>
@@ -425,7 +425,9 @@ export function CloudDialog({ open, onClose, vaults, config, onChanged, onBusyCh
         title: `Синхронизировано баз — ${done} из ${statuses.length}`,
         description: `Ошибок — ${errors} · Пропущено — ${skipped} · Конфликтов — ${conflicts}`,
       });
-      return statuses.filter((s) => s.lastAction === "pulled" || s.lastAction === "merged").map((s) => s.vaultId);
+      return statuses
+        .filter((s) => s.lastError || s.lastAction === "pulled" || s.lastAction === "merged")
+        .map((s) => s.vaultId);
     });
 
   const download = (vault: RemoteVault) =>

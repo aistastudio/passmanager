@@ -43,11 +43,13 @@ pub struct EntrySummary {
     pub url: String,
     pub tags: Vec<String>,
     pub has_totp: bool,
+    pub has_password: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub access_count: Option<usize>,
     pub attachment_count: usize,
     pub modified: Option<i64>,
     pub expired: bool,
+    pub favorite: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -108,6 +110,7 @@ pub struct EntryDetail {
     pub modified: Option<i64>,
     pub expires_at: Option<i64>,
     pub expired: bool,
+    pub favorite: bool,
     pub history: Vec<HistoryItem>,
 }
 
@@ -144,6 +147,16 @@ pub struct EntryInput {
     pub tags: Vec<String>,
     #[serde(default)]
     pub custom_fields: Vec<CustomFieldInput>,
+    /// Отсутствие значения сохраняет срок, null отключает его.
+    #[serde(default, deserialize_with = "deserialize_expiry")]
+    pub expires_at: Option<Option<i64>>,
+}
+
+fn deserialize_expiry<'de, D>(deserializer: D) -> Result<Option<Option<i64>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<i64>::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -164,7 +177,7 @@ pub struct SearchHit {
     pub access: Option<SearchAccess>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchAccess {
     pub id: String,
@@ -174,6 +187,27 @@ pub struct SearchAccess {
     pub address: String,
     pub role: String,
     pub environment: String,
+    pub has_totp: bool,
+    pub has_password: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PasswordIssue {
+    pub vault_id: String,
+    pub entry_id: String,
+    pub access_id: Option<String>,
+    pub weak: bool,
+    pub reused: bool,
+    pub expired: bool,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CopyField {
+    Username,
+    Password,
+    Totp,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

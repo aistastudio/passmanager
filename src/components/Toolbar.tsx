@@ -1,5 +1,20 @@
 import type { RefObject } from "react";
-import { Cloud, FolderPlus, KeyRound, Lock, Moon, Settings, Plus, Search, Sun, Timer, X } from "lucide-react";
+import {
+  Cloud,
+  CloudDownload,
+  CloudExclamationPoint,
+  CloudSync,
+  FolderPlus,
+  KeyRound,
+  Lock,
+  Moon,
+  Settings,
+  Plus,
+  Search,
+  Sun,
+  Timer,
+  X,
+} from "lucide-react";
 
 import { Button } from "./ui/Button";
 import type { Theme } from "../hooks/useTheme";
@@ -19,6 +34,7 @@ interface ToolbarProps {
   onCreateVault: () => void;
   onOpenTotp: () => void;
   onOpenCloud: () => void;
+  syncStatus?: { kind: "checking" | "receiving" | "error"; message: string } | null;
   onOpenSettings: () => void;
   onLockAll: () => void;
   canLockAll: boolean;
@@ -30,6 +46,13 @@ const themeLabel: Record<Theme, string> = {
   system: "Тема: как в системе",
   light: "Тема: светлая",
   dark: "Тема: тёмная",
+};
+
+const cloudStatus = {
+  idle: { Icon: Cloud, label: "Облако", color: "" },
+  checking: { Icon: CloudSync, label: "Проверяем…", color: "text-primary" },
+  receiving: { Icon: CloudDownload, label: "Получаем…", color: "text-primary" },
+  error: { Icon: CloudExclamationPoint, label: "Ошибка", color: "text-destructive" },
 };
 
 export function Toolbar({
@@ -45,12 +68,16 @@ export function Toolbar({
   onCreateVault,
   onOpenTotp,
   onOpenCloud,
+  syncStatus,
   onOpenSettings,
   onLockAll,
   canLockAll,
   theme,
   onCycleTheme,
 }: ToolbarProps) {
+  const { Icon: CloudIcon, label: cloudLabel, color: cloudColor } = cloudStatus[syncStatus?.kind ?? "idle"];
+  const cloudTitle = syncStatus ? `Облачная синхронизация. ${syncStatus.message}` : "Облачная синхронизация";
+
   return (
     <>
       <header
@@ -115,10 +142,20 @@ export function Toolbar({
             <Timer className="h-4 w-4" aria-hidden="true" />
             <span className="hidden lg:inline">TOTP</span>
           </Button>
-          <Button variant="ghost" size="sm" onClick={onOpenCloud} title="Облачная синхронизация">
-            <Cloud className="h-4 w-4" aria-hidden="true" />
-            <span className="hidden xl:inline">Облако</span>
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={onOpenCloud}
+            title={cloudTitle}
+            aria-label={syncStatus ? `${cloudLabel} · ${cloudTitle}` : cloudLabel}
+            className="w-9 xl:w-32 xl:justify-start"
+          >
+            <CloudIcon className={`h-4 w-4 shrink-0 ${cloudColor}`} aria-hidden="true" />
+            <span className={`hidden truncate xl:inline ${cloudColor}`}>{cloudLabel}</span>
           </Button>
+          <span className="sr-only" role="status" aria-live="polite">
+            {syncStatus?.message ?? ""}
+          </span>
           <Button
             variant="ghost"
             size="icon"

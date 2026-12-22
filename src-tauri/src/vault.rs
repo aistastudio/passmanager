@@ -3,7 +3,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 
-use chrono::{Duration, NaiveDateTime};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use chrono::{DateTime, Datelike, Duration, NaiveDateTime};
 use keepass::config::{CompressionConfig, DatabaseConfig, InnerCipherConfig, KdfConfig, OuterCipherConfig};
 use keepass::db::{
     CustomDataItem, CustomDataValue, Database, Entry, EntryId, EntryMut, EntryRef, GroupId, GroupRef, TOTP, Times,
@@ -13,8 +14,8 @@ use keepass::{CURRENT_TARGET_DATABASE_VERSION, DatabaseKey, DatabaseVersion};
 use uuid::Uuid;
 
 use crate::dto::{
-    AttachmentInfo, CustomField, EntryDetail, EntryInput, EntrySummary, ExpiryFilter, GroupDto, HistoryItem,
-    SearchAccess, SearchFilters, SearchHit, TotpCode, VaultInfo, VaultSnapshot,
+    AttachmentInfo, CopyField, CustomField, EntryDetail, EntryInput, EntrySummary, ExpiryFilter, GroupDto, HistoryItem,
+    PasswordIssue, SearchAccess, SearchFilters, SearchHit, TotpCode, VaultInfo, VaultSnapshot,
 };
 use crate::error::{AppError, AppResult};
 
@@ -26,6 +27,30 @@ pub const SEED_PHRASE_FIELD: &str = "Seed phrase";
 /// Ключ пользовательских данных записи, в котором хранится её тип.
 /// В чужих клиентах это не показывается среди полей записи.
 const KIND_CUSTOM_DATA_KEY: &str = "Passmanager.Type";
+const FAVORITE_CUSTOM_DATA_KEY: &str = "Passmanager.Favorite";
+
+fn entry_favorite(entry: &Entry) -> bool {
+    match entry
+        .custom_data
+        .get(FAVORITE_CUSTOM_DATA_KEY)
+        .and_then(|item| item.value.as_ref())
+    {
+        Some(CustomDataValue::String(value)) => value.eq_ignore_ascii_case("true"),
+        // keepass интерпретирует строки CustomData, допустимые в Base64, как двоичные данные.
+        Some(CustomDataValue::Binary(value)) => STANDARD.encode(value).eq_ignore_ascii_case("true"),
+        _ => false,
+    }
+}
+
+fn set_entry_favorite(entry: &mut Entry, favorite: bool, modified: NaiveDateTime) {
+    entry.custom_data.insert(
+        FAVORITE_CUSTOM_DATA_KEY.into(),
+        CustomDataItem {
+            value: Some(CustomDataValue::String(favorite.to_string())),
+            last_modification_time: Some(modified),
+        },
+    );
+}
 
 /// Поля типизированных записей, которые всегда сохраняются защищёнными.
 const PROTECTED_CUSTOM_FIELDS: [&str; 4] = [SEED_PHRASE_FIELD, "Card number", "CVV", "PIN"];
@@ -477,13 +502,13 @@ impl Registry {
         let open = vault.open.as_mut().ok_or_else(AppError::locked)?;
         let group = parse_group_id(group_id)?;
         check_destination(&open.db, group)?;
-        let otp = validate_entry_input(input)?;
+        let validated = validate_entry_input(input)?;
 
         let id = {
             let mut group = open.db.group_mut(group).ok_or_else(|| AppError::not_found("группа"))?;
             let mut entry = group.add_entry();
             entry.set_icon_builtin(0);
-            apply_validated(&mut entry, input, otp);
+            apply_validated(&mut entry, input, validated);
             entry.id()
         };
 
@@ -506,7 +531,7 @@ impl Registry {
         let vault = self.get_mut(vault_id)?;
         let open = vault.open.as_mut().ok_or_else(AppError::locked)?;
         let id = parse_entry_id(entry_id)?;
-        let otp = validate_entry_input(input)?;
+        let validated = validate_entry_input(input)?;
         let target = group_id.map(parse_group_id).transpose()?;
         if let Some(group) = target {
             check_destination(&open.db, group)?;
@@ -518,12 +543,32 @@ impl Registry {
                 result = tracked.move_to(group).map_err(|_| AppError::not_found("группа"));
             }
             if result.is_ok() {
-                apply_validated(&mut tracked.as_mut(), input, otp);
+                apply_validated(&mut tracked.as_mut(), input, validated);
             }
         });
         result?;
         vault.touch();
         self.entry_detail(vault_id, entry_id)
+    }
+
+    pub fn set_favorite(&mut self, vault_id: &str, entry_id: &str, favorite: bool) -> AppResult<()> {
+        let vault = self.get_mut(vault_id)?;
+        let open = vault.open.as_mut().ok_or_else(AppError::locked)?;
+        let id = parse_entry_id(entry_id)?;
+        let entry = active_entry(&open.db, id)?;
+        if entry_favorite(&entry) == favorite {
+            return Ok(());
+        }
+
+        let mut entry = open.db.entry_mut(id).ok_or_else(|| AppError::not_found("запись"))?;
+        entry.edit_tracking(|tracked| {
+            let mut current = tracked.as_mut();
+            let now = Times::now();
+            set_entry_favorite(&mut current, favorite, now);
+            current.times.last_modification = Some(now);
+        });
+        vault.touch();
+        Ok(())
     }
 
     pub fn delete_entry(&mut self, vault_id: &str, entry_id: &str) -> AppResult<()> {
@@ -587,12 +632,17 @@ impl Registry {
         let open = vault.open.as_mut().ok_or_else(AppError::locked)?;
         let id = parse_entry_id(entry_id)?;
 
-        let (old_fields, old_tags) = {
+        let (old_fields, old_tags, old_times, old_favorite) = {
             let entry = open.db.entry(id).ok_or_else(|| AppError::not_found("запись"))?;
             let old = entry
                 .historical(index)
                 .ok_or_else(|| AppError::not_found("версия истории"))?;
-            (old.fields.clone(), old.tags.clone())
+            (
+                old.fields.clone(),
+                old.tags.clone(),
+                old.times.clone(),
+                entry_favorite(&old),
+            )
         };
 
         let mut entry = open.db.entry_mut(id).ok_or_else(|| AppError::not_found("запись"))?;
@@ -600,7 +650,13 @@ impl Registry {
             let mut current = tracked.as_mut();
             current.fields = old_fields;
             current.tags = old_tags;
-            current.times.last_modification = Some(Times::now());
+            current.times.expiry = old_times.expiry;
+            current.times.expires = old_times.expires;
+            let now = Times::now();
+            if entry_favorite(&current) != old_favorite {
+                set_entry_favorite(&mut current, old_favorite, now);
+            }
+            current.times.last_modification = Some(now);
         });
 
         let detail = entry_detail(&open.db, id)?;
@@ -939,6 +995,114 @@ impl Registry {
         hits
     }
 
+    /// Проверка паролей открытых баз. Значения используются только внутри этой функции.
+    pub fn password_report(&self) -> Vec<PasswordIssue> {
+        let now = Times::now();
+        let mut candidates = Vec::new();
+        let mut uses: HashMap<&str, usize> = HashMap::new();
+        let mut entries = Vec::new();
+        for vault in &self.vaults {
+            let Some(open) = &vault.open else { continue };
+            let bin = recycle_bin_id(&open.db);
+            for entry in open.db.iter_all_entries() {
+                if in_recycle_bin(&open.db, entry.parent().id(), bin) {
+                    continue;
+                }
+                entries.push((vault, entry));
+            }
+        }
+        for (vault, entry) in &entries {
+            let expired = expiry_matches(&entry.times, ExpiryFilter::Expired, now);
+            let entry_id = entry.id().uuid().to_string();
+            let ids = if resolved_kind(&entry) == "server" {
+                access_ids(&entry).into_iter().map(Some).collect()
+            } else {
+                vec![None]
+            };
+            let start = candidates.len();
+            for id in ids {
+                let Some(password) = account_field(&entry, id, fields::PASSWORD).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                *uses.entry(password).or_default() += 1;
+                candidates.push((
+                    Some(password),
+                    PasswordIssue {
+                        vault_id: vault.id.clone(),
+                        entry_id: entry_id.clone(),
+                        access_id: id.map(str::to_string),
+                        weak: password.chars().count() < 12,
+                        reused: false,
+                        expired,
+                    },
+                ));
+            }
+            if expired && candidates.len() == start {
+                candidates.push((
+                    None,
+                    PasswordIssue {
+                        vault_id: vault.id.clone(),
+                        entry_id,
+                        access_id: None,
+                        weak: false,
+                        reused: false,
+                        expired: true,
+                    },
+                ));
+            }
+        }
+        candidates
+            .into_iter()
+            .filter_map(|(password, mut issue)| {
+                issue.reused = password.is_some_and(|p| uses[p] > 1);
+                (issue.weak || issue.reused || issue.expired).then_some(issue)
+            })
+            .collect()
+    }
+
+    pub fn entry_field_for_copy(
+        &self,
+        vault_id: &str,
+        entry_id: &str,
+        access_id: Option<&str>,
+        field: CopyField,
+        expected: Option<&SearchAccess>,
+    ) -> AppResult<String> {
+        let vault = self.get(vault_id)?;
+        let open = vault.open.as_ref().ok_or_else(AppError::locked)?;
+        let entry = active_entry(&open.db, parse_entry_id(entry_id)?)?;
+        let changed = || AppError::new("access_changed", "Доступ изменился. Обновите результаты поиска");
+        if let Some(id) = access_id {
+            let expected = expected.ok_or_else(changed)?;
+            if resolved_kind(&entry) != "server" || !access_ids(&entry).contains(&id) {
+                return Err(changed());
+            }
+            let addresses = protected_addresses(&entry);
+            let access = access_summary(&entry, id, &addresses);
+            if access != *expected
+                || access_ids(&entry)
+                    .into_iter()
+                    .filter(|other| *other != id)
+                    .any(|other| same_access_identity(&access, &access_summary(&entry, other, &addresses)))
+            {
+                return Err(changed());
+            }
+        } else if expected.is_some() {
+            return Err(changed());
+        }
+        let key = match field {
+            CopyField::Username => fields::USERNAME,
+            CopyField::Password => fields::PASSWORD,
+            CopyField::Totp => {
+                return totp_code_from_uri(&entry_totp_uri(&entry, access_id)?).map(|result| result.code);
+            }
+        };
+        account_field(&entry, access_id, key)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| AppError::new("empty_field", "Поле не заполнено"))
+    }
+
     pub fn totp(&self, vault_id: &str, entry_id: &str) -> AppResult<TotpCode> {
         self.totp_for_access(vault_id, entry_id, None)
     }
@@ -951,28 +1115,7 @@ impl Registry {
             .entry(parse_entry_id(entry_id)?)
             .ok_or_else(|| AppError::not_found("запись"))?;
 
-        let uri = if let Some(id) = access_id {
-            if !is_field_number(id) {
-                return Err(AppError::invalid("Некорректный идентификатор доступа"));
-            }
-            let key = format!("Passmanager.Access.{id}.Totp");
-            let raw = entry
-                .get(&key)
-                .or_else(|| {
-                    entry
-                        .fields
-                        .iter()
-                        .find(|(name, _)| name.eq_ignore_ascii_case(&key))
-                        .map(|(_, value)| value.get().as_str())
-                })
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .ok_or_else(|| AppError::new("no_totp", "У доступа нет TOTP"))?;
-            normalize_totp(raw, entry.get_title().unwrap_or("TOTP"))?
-        } else {
-            totp_uri(&entry).ok_or_else(|| AppError::new("no_totp", "У записи нет TOTP"))?
-        };
-        totp_code_from_uri(&uri)
+        totp_code_from_uri(&entry_totp_uri(&entry, access_id)?)
     }
 
     pub fn add_attachment(&mut self, vault_id: &str, entry_id: &str, path: &Path) -> AppResult<EntryDetail> {
@@ -1221,6 +1364,14 @@ fn check_destination(db: &Database, group: GroupId) -> AppResult<()> {
     Ok(())
 }
 
+fn active_entry(db: &Database, id: EntryId) -> AppResult<EntryRef<'_>> {
+    let entry = db.entry(id).ok_or_else(|| AppError::not_found("запись"))?;
+    if in_recycle_bin(db, entry.parent().id(), recycle_bin_id(db)) {
+        return Err(AppError::invalid("Запись находится в корзине"));
+    }
+    Ok(entry)
+}
+
 fn in_recycle_bin(db: &Database, group: GroupId, bin: Option<GroupId>) -> bool {
     let Some(bin) = bin else { return false };
     let mut current = Some(group);
@@ -1305,9 +1456,11 @@ fn entry_summary(entry: &EntryRef<'_>, path: Vec<String>) -> EntrySummary {
                     .fields
                     .iter()
                     .any(|(key, value)| is_access_totp_key(key) && !value.get().trim().is_empty())),
+        has_password: entry.get_password().is_some_and(|value| !value.is_empty()),
         attachment_count: entry.attachments_named().count(),
         modified: ts(entry.times.last_modification),
         expired: is_expired(&entry.times),
+        favorite: entry_favorite(entry),
     }
 }
 
@@ -1363,6 +1516,7 @@ fn entry_detail(db: &Database, id: EntryId) -> AppResult<EntryDetail> {
             None
         },
         expired: is_expired(&entry.times),
+        favorite: entry_favorite(&entry),
         history,
     })
 }
@@ -1460,6 +1614,44 @@ fn access_ids(entry: &Entry) -> Vec<&str> {
     ids.sort_unstable_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
     ids.dedup();
     ids
+}
+
+/// Первый доступ хранит логин и пароль в стандартных полях KeePass.
+fn account_field<'a>(entry: &'a Entry, access_id: Option<&str>, key: &str) -> Option<&'a str> {
+    match access_id {
+        None | Some("1") => entry.get(key),
+        Some(id) => {
+            let name = if key == fields::USERNAME { "Username" } else { key };
+            entry.get(&format!("Passmanager.Access.{id}.{name}"))
+        }
+    }
+}
+
+fn access_totp<'a>(entry: &'a Entry, id: &str) -> Option<&'a str> {
+    let key = format!("Passmanager.Access.{id}.Totp");
+    entry
+        .get(&key)
+        .or_else(|| {
+            entry
+                .fields
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(&key))
+                .map(|(_, value)| value.get().as_str())
+        })
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+fn entry_totp_uri(entry: &Entry, access_id: Option<&str>) -> AppResult<String> {
+    if let Some(id) = access_id {
+        if !is_field_number(id) {
+            return Err(AppError::invalid("Некорректный идентификатор доступа"));
+        }
+        let raw = access_totp(entry, id).ok_or_else(|| AppError::new("no_totp", "У доступа нет TOTP"))?;
+        normalize_totp(raw, entry.get_title().unwrap_or("TOTP"))
+    } else {
+        totp_uri(entry).ok_or_else(|| AppError::new("no_totp", "У записи нет TOTP"))
+    }
 }
 
 fn is_extra_address(key: &str) -> bool {
@@ -1577,7 +1769,27 @@ fn access_summary(entry: &Entry, id: &str, protected_addresses: &[&str]) -> Sear
         },
         role: get("Role").into(),
         environment: get("Environment").into(),
+        has_password: account_field(entry, Some(id), fields::PASSWORD).is_some_and(|value| !value.is_empty()),
+        has_totp: access_totp(entry, id).is_some(),
     }
+}
+
+fn same_access_identity(a: &SearchAccess, b: &SearchAccess) -> bool {
+    a.username == b.username
+        && a.protocol == b.protocol
+        && a.port == b.port
+        && a.address == b.address
+        && a.role == b.role
+        && a.environment == b.environment
+}
+
+fn protected_addresses(entry: &Entry) -> Vec<&str> {
+    entry
+        .fields
+        .iter()
+        .filter(|(key, value)| (is_extra_address(key) || key.as_str() == fields::URL) && !searchable_field(key, value))
+        .map(|(_, value)| value.get().as_str())
+        .collect()
 }
 
 fn contains_query(value: &str, needle: &str) -> bool {
@@ -1611,12 +1823,7 @@ fn search_access_matches(entry: &Entry, kind: &str, needle: &str, protocol: Opti
         };
     }
 
-    let protected_addresses: Vec<_> = entry
-        .fields
-        .iter()
-        .filter(|(key, value)| (is_extra_address(key) || key.as_str() == fields::URL) && !searchable_field(key, value))
-        .map(|(_, value)| value.get().as_str())
-        .collect();
+    let protected_addresses = protected_addresses(entry);
     let accesses: Vec<_> = access_ids(entry)
         .into_iter()
         .map(|id| access_summary(entry, id, &protected_addresses))
@@ -1741,7 +1948,12 @@ fn apply_entry(entry: &mut EntryMut<'_>, input: &EntryInput) -> AppResult<()> {
     Ok(())
 }
 
-fn validate_entry_input(input: &EntryInput) -> AppResult<Option<String>> {
+struct ValidatedInput {
+    otp: Option<String>,
+    expiry: Option<Option<NaiveDateTime>>,
+}
+
+fn validate_entry_input(input: &EntryInput) -> AppResult<ValidatedInput> {
     // Проверяем до edit_tracking, чтобы не потерять значение при записи в один ключ.
     let mut keys = HashSet::new();
     for field in &input.custom_fields {
@@ -1756,16 +1968,30 @@ fn validate_entry_input(input: &EntryInput) -> AppResult<Option<String>> {
             normalize_totp(&field.value, &input.title)?;
         }
     }
-    input
+    let otp = input
         .totp
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|raw| normalize_totp(raw, &input.title))
-        .transpose()
+        .transpose()?;
+    let expiry = input
+        .expires_at
+        .map(|value| {
+            value
+                .map(|seconds| {
+                    DateTime::from_timestamp(seconds, 0)
+                        .filter(|date| (1..=9999).contains(&date.year()))
+                        .map(|date| date.naive_utc())
+                        .ok_or_else(|| AppError::invalid("Некорректный срок действия записи"))
+                })
+                .transpose()
+        })
+        .transpose()?;
+    Ok(ValidatedInput { otp, expiry })
 }
 
-fn apply_validated(entry: &mut EntryMut<'_>, input: &EntryInput, otp: Option<String>) {
+fn apply_validated(entry: &mut EntryMut<'_>, input: &EntryInput, validated: ValidatedInput) {
     set_text(entry, fields::TITLE, &input.title);
     set_text(entry, fields::USERNAME, &input.username);
     set_text(entry, fields::URL, &input.url);
@@ -1787,7 +2013,7 @@ fn apply_validated(entry: &mut EntryMut<'_>, input: &EntryInput, otp: Option<Str
     for key in old_totp_keys {
         entry.fields.remove(&key);
     }
-    if let Some(uri) = otp {
+    if let Some(uri) = validated.otp {
         entry.set_protected(fields::OTP, uri);
     }
 
@@ -1819,6 +2045,13 @@ fn apply_validated(entry: &mut EntryMut<'_>, input: &EntryInput, otp: Option<Str
     entry.tags = tags;
 
     set_entry_kind(entry, input.kind.as_deref());
+
+    if let Some(expiry) = validated.expiry {
+        entry.times.expires = Some(expiry.is_some());
+        if let Some(expiry) = expiry {
+            entry.times.expiry = expiry;
+        }
+    }
 
     entry.times.last_modification = Some(Times::now());
 }

@@ -98,7 +98,7 @@ export function useBackgroundSync(options: Options) {
               status.remoteId,
               status.revision,
             );
-            if (result?.lastAction !== "pulled") changed = [];
+            if (!result?.lastError && result?.lastAction !== "pulled") changed = [];
           } catch (cause) {
             if (!disposed) setError(errorMessage(cause));
           }

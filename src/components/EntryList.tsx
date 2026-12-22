@@ -1,7 +1,8 @@
-import { useRef, type KeyboardEvent } from "react";
+import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
 import {
   AlertTriangle,
   CreditCard,
+  Ellipsis,
   FileText,
   Inbox,
   KeyRound,
@@ -10,12 +11,13 @@ import {
   Server,
   Plus,
   ShieldCheck,
+  Star,
   Wallet,
 } from "lucide-react";
 
 import { cn } from "../lib/cn";
 import { groupPathLabel, pluralize } from "../lib/format";
-import type { SearchHit } from "../lib/types";
+import type { QuickField, SearchHit } from "../lib/types";
 import { Button } from "./ui/Button";
 import { Skeleton } from "./ui/Skeleton";
 
@@ -35,6 +37,8 @@ interface EntryListProps {
   onCreate: () => void;
   emptyTitle: string;
   emptyDescription: string;
+  onQuickCopy?: (item: ListItem, field: QuickField) => void;
+  quickCopyDisabled?: boolean;
 }
 
 /** Иконка типа записи. */
@@ -64,6 +68,190 @@ function isSelectedItem(item: ListItem, selected: Selection | null) {
   );
 }
 
+const quickCopyLabels: Record<QuickField, string> = {
+  username: "Копировать логин",
+  password: "Копировать пароль",
+  totp: "Копировать TOTP",
+};
+
+function quickCopyFields(item: ListItem): QuickField[] {
+  const { entry, access } = item;
+  if (entry.kind === "server" && !access) return [];
+
+  const fields: QuickField[] = [];
+  const source = access ?? entry;
+  if (source.username) fields.push("username");
+  if (source.hasPassword !== false) fields.push("password");
+  if (source.hasTotp) fields.push("totp");
+  return fields;
+}
+
+function QuickCopyMenu({
+  item,
+  fields,
+  disabled,
+  onCopy,
+}: {
+  item: ListItem;
+  fields: QuickField[];
+  disabled: boolean;
+  onCopy: (item: ListItem, field: QuickField) => void;
+}) {
+  const [position, setPosition] = useState<{ top: number; right: number; above: boolean } | null>(null);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const labelId = useId();
+  const sourceId = useId();
+  const menuId = useId();
+  const { entry, access } = item;
+  const entryTitle = entry.title || "Без названия";
+  const accessLabel =
+    access &&
+    [
+      access.username || "без логина",
+      [access.protocol, access.port].filter(Boolean).join(" "),
+      access.address ?? entry.url,
+      access.role,
+      access.environment,
+    ]
+      .filter(Boolean)
+      .join(" · ");
+  const source = [entryTitle, accessLabel, item.vaultName].filter(Boolean).join(" · ");
+  const open = position !== null && !disabled;
+
+  const close = () => {
+    setPosition(null);
+    triggerRef.current?.focus({ preventScroll: true });
+  };
+
+  useEffect(() => {
+    if (disabled) setPosition(null);
+  }, [disabled]);
+
+  useEffect(() => {
+    if (!open) return;
+    menuRef.current?.querySelector<HTMLButtonElement>("[role=menuitem]")?.focus({ preventScroll: true });
+
+    const dismissOutside = (event: Event) => {
+      if (event.target instanceof Node && !rootRef.current?.contains(event.target)) setPosition(null);
+    };
+    const dismissOnScroll = (event: Event) => {
+      if (event.target instanceof Node && !menuRef.current?.contains(event.target)) setPosition(null);
+    };
+    const dismiss = () => setPosition(null);
+    document.addEventListener("pointerdown", dismissOutside);
+    document.addEventListener("focusin", dismissOutside);
+    document.addEventListener("scroll", dismissOnScroll, true);
+    window.addEventListener("resize", dismiss);
+    return () => {
+      document.removeEventListener("pointerdown", dismissOutside);
+      document.removeEventListener("focusin", dismissOutside);
+      document.removeEventListener("scroll", dismissOnScroll, true);
+      window.removeEventListener("resize", dismiss);
+    };
+  }, [open]);
+
+  const showMenu = () => {
+    const rect = triggerRef.current?.getBoundingClientRect();
+    if (!rect || disabled) return;
+    const above = rect.bottom > window.innerHeight / 2;
+    setPosition({
+      above,
+      top: above ? rect.top - 4 : rect.bottom + 4,
+      right: Math.max(8, window.innerWidth - rect.right),
+    });
+  };
+
+  const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.key === "Escape" && open) {
+      event.preventDefault();
+      event.stopPropagation();
+      close();
+      return;
+    }
+    if (event.key === "Tab" && open) {
+      close();
+      return;
+    }
+    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (!open) {
+      showMenu();
+      return;
+    }
+    const options = Array.from(menuRef.current?.querySelectorAll<HTMLButtonElement>("[role=menuitem]") ?? []);
+    const current = options.findIndex((option) => option === document.activeElement);
+    const next =
+      event.key === "Home"
+        ? 0
+        : event.key === "End"
+          ? options.length - 1
+          : event.key === "ArrowUp"
+            ? (current + options.length - 1) % options.length
+            : (current + 1) % options.length;
+    options[next]?.focus({ preventScroll: true });
+  };
+
+  return (
+    <div ref={rootRef} className="absolute top-1 right-1" onKeyDown={onKeyDown}>
+      <span id={sourceId} className="sr-only">
+        {source}
+      </span>
+      <Button
+        ref={triggerRef}
+        variant="ghost"
+        size="icon"
+        aria-label="Быстрое копирование"
+        aria-describedby={sourceId}
+        title={`Быстрое копирование · ${source}`}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        aria-controls={open ? menuId : undefined}
+        disabled={disabled}
+        onClick={() => (open ? close() : showMenu())}
+      >
+        <Ellipsis className="h-4 w-4" aria-hidden="true" />
+      </Button>
+      {open && (
+        <div
+          id={menuId}
+          ref={menuRef}
+          role="menu"
+          aria-labelledby={labelId}
+          className={cn(
+            "fixed z-30 w-56 max-w-[calc(100vw-1rem)] rounded-md border border-border bg-popover p-1 shadow-lg",
+            position.above && "-translate-y-full",
+          )}
+          style={{ top: position.top, right: position.right }}
+        >
+          <div id={labelId} className="border-b border-border px-2 py-1.5 text-xs text-muted-foreground" title={source}>
+            <p className="truncate font-medium text-foreground">{entryTitle}</p>
+            {accessLabel && <p className="truncate">{accessLabel}</p>}
+            <p className="truncate">{item.vaultName}</p>
+          </div>
+          {fields.map((field) => (
+            <button
+              key={field}
+              type="button"
+              role="menuitem"
+              tabIndex={-1}
+              className="block w-full rounded-sm px-2 py-1.5 text-left text-xs hover:bg-accent focus-visible:bg-accent focus-visible:outline-none"
+              onClick={() => {
+                close();
+                onCopy(item, field);
+              }}
+            >
+              {quickCopyLabels[field]}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function EntryList({
   title,
   items,
@@ -76,11 +264,18 @@ export function EntryList({
   onCreate,
   emptyTitle,
   emptyDescription,
+  onQuickCopy,
+  quickCopyDisabled = false,
 }: EntryListProps) {
   const listRef = useRef<HTMLUListElement>(null);
 
   const onKeyDown = (event: KeyboardEvent<HTMLUListElement>) => {
     if (items.length === 0) return;
+    if (
+      event.target !== event.currentTarget &&
+      (!(event.target instanceof HTMLButtonElement) || !event.target.hasAttribute("data-entry-select"))
+    )
+      return;
 
     const current = selected ? items.findIndex((item) => isSelectedItem(item, selected)) : -1;
 
@@ -93,7 +288,7 @@ export function EntryList({
 
     event.preventDefault();
     onSelect(items[next]);
-    listRef.current?.querySelectorAll("button")[next]?.focus();
+    listRef.current?.querySelectorAll<HTMLButtonElement>("button[data-entry-select]")[next]?.focus();
   };
 
   return (
@@ -150,14 +345,17 @@ export function EntryList({
             const { entry, access } = item;
             const isSelected = isSelectedItem(item, selected);
             const KindIcon = kindIcon[entry.kind ?? "login"] ?? KeyRound;
+            const copyFields = isSearch && onQuickCopy ? quickCopyFields(item) : [];
             return (
-              <li key={`${item.vaultId}:${entry.id}:${access?.id ?? ""}`}>
+              <li key={`${item.vaultId}:${entry.id}:${access?.id ?? ""}`} className="relative">
                 <button
                   type="button"
+                  data-entry-select
                   onClick={() => onSelect(item)}
                   aria-current={isSelected ? "true" : undefined}
                   className={cn(
-                    "w-full rounded-md px-2.5 py-2 text-left transition-colors duration-100",
+                    "w-full rounded-md py-2 pl-2.5 text-left transition-colors duration-100",
+                    copyFields.length ? "pr-10" : "pr-2.5",
                     "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                     isSelected ? "bg-accent text-accent-foreground" : "hover:bg-accent/60",
                   )}
@@ -169,6 +367,13 @@ export function EntryList({
                       aria-label={kindLabel[entry.kind ?? "login"] ?? "Запись"}
                     />
                     <span className="flex-1 truncate text-sm font-medium">{entry.title || "Без названия"}</span>
+                    {entry.favorite === true ? (
+                      <Star
+                        className="h-3.5 w-3.5 shrink-0 fill-current text-warning"
+                        role="img"
+                        aria-label="В избранном"
+                      />
+                    ) : null}
                     {entry.expired ? (
                       <AlertTriangle
                         className="h-3.5 w-3.5 shrink-0 text-warning"
@@ -176,7 +381,7 @@ export function EntryList({
                         aria-label="Срок действия истёк"
                       />
                     ) : null}
-                    {entry.hasTotp ? (
+                    {(access ? access.hasTotp : entry.hasTotp) ? (
                       <ShieldCheck
                         className="h-3.5 w-3.5 shrink-0 text-muted-foreground"
                         role="img"
@@ -240,6 +445,9 @@ export function EntryList({
                     </div>
                   )}
                 </button>
+                {onQuickCopy && copyFields.length > 0 && (
+                  <QuickCopyMenu item={item} fields={copyFields} disabled={quickCopyDisabled} onCopy={onQuickCopy} />
+                )}
               </li>
             );
           })}

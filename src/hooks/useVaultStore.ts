@@ -38,9 +38,9 @@ export function useVaultStore() {
     }
   }, []);
 
-  const refresh = useCallback(async (changed?: string[]) => {
+  const refresh = useCallback(async (changed?: string[], silent = false) => {
     const current = ++epoch.current;
-    setLoading(true);
+    if (!silent) setLoading(true);
     try {
       const list = await api.listVaults();
       if (current !== epoch.current) return;
@@ -66,6 +66,7 @@ export function useVaultStore() {
         }
         return result;
       });
+      return fresh;
     } catch (cause) {
       // После замены KDBX нельзя показывать снимок предыдущей ревизии.
       if (current === epoch.current) {
