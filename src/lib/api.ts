@@ -1,3 +1,5 @@
+import { getLanguage } from "../../i18n/language";
+import { t } from "../i18n";
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 
@@ -120,9 +122,9 @@ const tauriApi: Api = {
   removeVault: (id) => invoke<VaultInfo[]>("remove_vault", { id }),
   unlockVault: (id, password) => invoke<VaultSnapshot>("unlock_vault", { id, password }),
   touchIdStatus: (id) => invoke<TouchIdStatus>("touch_id_status", { id }),
-  enableTouchId: (id, password, epoch) => invoke<void>("enable_touch_id", { id, password, epoch }),
+  enableTouchId: (id, password, epoch) => invoke<void>("enable_touch_id", { id, password, epoch, language: getLanguage() }),
   disableTouchId: (id) => invoke<void>("disable_touch_id", { id }),
-  unlockVaultTouchId: (id, epoch) => invoke<VaultSnapshot>("unlock_vault_touch_id", { id, epoch }),
+  unlockVaultTouchId: (id, epoch) => invoke<VaultSnapshot>("unlock_vault_touch_id", { id, epoch, language: getLanguage() }),
   cancelTouchId: () => invoke<void>("cancel_touch_id"),
   lockVault: (id, discardChanges = false) => invoke<VaultInfo>("lock_vault", { id, discardChanges }),
   idleLock: (editorId, editor) => invoke<VaultInfo[]>("idle_lock", { editorId, editor }),
@@ -201,7 +203,7 @@ export const isMock = import.meta.env.DEV && !isTauri;
 
 export const api: Api = isMock ? createMockApi() : tauriApi;
 
-const KDBX_FILTER = [{ name: "База KeePass", extensions: ["kdbx"] }];
+const KDBX_FILTER = [{ get name() { return t("База KeePass"); }, extensions: ["kdbx"] }];
 
 export const dialogs = {
   /** Выбор одного или нескольких файлов .kdbx. */

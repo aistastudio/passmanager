@@ -23,7 +23,7 @@ mod tests;
 
 pub(crate) trait Provider: Send + Sync {
     fn available(&self) -> AppResult<()>;
-    fn prepare(&self) {}
+    fn prepare(&self, _english: bool) {}
     fn cancel(&self) {}
     fn seal(&self, binding: &[u8], password: &str) -> AppResult<Vec<u8>>;
     fn open(&self, binding: &[u8], blob: &[u8]) -> AppResult<Zeroizing<String>>;
@@ -124,7 +124,7 @@ impl TouchId {
         self.active.lock().unwrap_or_else(|e| e.into_inner()).epoch.to_string()
     }
 
-    fn begin(&self, id: &str, epoch: &str) -> AppResult<Attempt<'_>> {
+    fn begin(&self, id: &str, epoch: &str, language: Option<&str>) -> AppResult<Attempt<'_>> {
         let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
         if epoch != active.epoch.to_string() {
             return Err(cancelled());
@@ -132,7 +132,7 @@ impl TouchId {
         if active.current.is_some() {
             return Err(AppError::new("busy", "Дождитесь завершения запроса Touch ID."));
         }
-        self.provider.prepare();
+        self.provider.prepare(language == Some("en"));
         active.current = Some(Active {
             id: id.into(),
             cancelled: false,
@@ -273,10 +273,11 @@ pub(crate) async fn enable_touch_id(
     id: String,
     password: Option<String>,
     epoch: String,
+    language: Option<String>,
 ) -> AppResult<()> {
     let password = password.map(Zeroizing::new);
     let device = state.biometric()?;
-    let attempt = device.begin(&id, &epoch)?;
+    let attempt = device.begin(&id, &epoch, language.as_deref())?;
     let (generation, path, source_hash, key) = {
         let registry = state.registry();
         attempt.while_active(|| Ok(()))?;
@@ -335,9 +336,10 @@ pub(crate) async fn unlock_vault_touch_id(
     state: State<'_, AppState>,
     id: String,
     epoch: String,
+    language: Option<String>,
 ) -> AppResult<VaultSnapshot> {
     let device = state.biometric()?;
-    let attempt = device.begin(&id, &epoch)?;
+    let attempt = device.begin(&id, &epoch, language.as_deref())?;
     let (generation, path, draft, record) = {
         let registry = state.registry();
         attempt.while_active(|| Ok(()))?;

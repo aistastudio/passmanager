@@ -1,3 +1,4 @@
+import { t } from "../i18n";
 import { useDisclosure } from "../hooks/useDisclosure";
 import { useEffect, useState, type FormEvent } from "react";
 import { Eye, EyeOff } from "lucide-react";
@@ -38,11 +39,11 @@ export function NewVaultDialog({ open, onClose, onCreate }: NewVaultDialogProps)
     if (busy) return;
 
     const next: typeof errors = {};
-    if (!name.trim()) next.name = "Укажите название базы";
+    if (!name.trim()) next.name = t("Укажите название базы");
     if (password.length < MIN_PASSWORD_LENGTH) {
-      next.password = `Мастер-пароль должен быть не короче ${MIN_PASSWORD_LENGTH} символов`;
+      next.password = t("Мастер-пароль должен быть не короче {0} символов", MIN_PASSWORD_LENGTH);
     }
-    if (confirm !== password) next.confirm = "Пароли не совпадают";
+    if (confirm !== password) next.confirm = t("Пароли не совпадают");
     if (Object.keys(next).length > 0) {
       setErrors(next);
       return;
@@ -61,16 +62,16 @@ export function NewVaultDialog({ open, onClose, onCreate }: NewVaultDialogProps)
       onClose={() => {
         if (!busy) onClose();
       }}
-      title="Новая база"
-      description="Задайте мастер-пароль для новой базы. Он понадобится для открытия этого файла KDBX."
+      title={t("Новая база")}
+      description={t("Задайте мастер-пароль для новой базы. Он понадобится для открытия этого файла KDBX.")}
       busy={busy}
       footer={
         <>
           <Button variant="ghost" onClick={onClose} disabled={busy}>
-            Отмена
+            {t("Отмена")}
           </Button>
           <Button type="submit" form="new-vault-form" variant="primary" disabled={busy} aria-busy={busy}>
-            {busy ? "Создаём…" : "Выбрать файл и создать"}
+            {busy ? t("Создаём…") : t("Выбрать файл и создать")}
           </Button>
         </>
       }
@@ -82,7 +83,7 @@ export function NewVaultDialog({ open, onClose, onCreate }: NewVaultDialogProps)
           </p>
         ) : null}
 
-        <Field label="Название базы" htmlFor="new-vault-name" error={errors.name}>
+        <Field label={t("Название базы")} htmlFor="new-vault-name" error={errors.name}>
           <Input
             id="new-vault-name"
             value={name}
@@ -91,15 +92,15 @@ export function NewVaultDialog({ open, onClose, onCreate }: NewVaultDialogProps)
             spellCheck={false}
             aria-invalid={errors.name ? "true" : undefined}
             aria-describedby={errors.name ? "new-vault-name-error" : undefined}
-            placeholder="Мои пароли"
+            placeholder={t("Мои пароли")}
           />
         </Field>
 
         <Field
-          label="Мастер-пароль"
+          label={t("Мастер-пароль")}
           htmlFor="new-vault-password"
           error={errors.password}
-          hint={`Минимум ${MIN_PASSWORD_LENGTH} символов. Сохраните пароль в надёжном месте. Восстановить его через облако нельзя.`}
+          hint={t("Минимум {0} символов. Сохраните пароль в надёжном месте. Восстановить его через облако нельзя.", MIN_PASSWORD_LENGTH)}
         >
           <div className="relative">
             <Input
@@ -116,7 +117,7 @@ export function NewVaultDialog({ open, onClose, onCreate }: NewVaultDialogProps)
             <button
               type="button"
               onClick={() => setRevealed((current) => !current)}
-              aria-label={revealed ? "Скрыть пароль" : "Показать пароль"}
+              aria-label={revealed ? t("Скрыть пароль") : t("Показать пароль")}
               className="absolute top-1/2 right-1.5 -translate-y-1/2 rounded-sm p-1.5 text-muted-foreground transition-colors duration-100 hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
               {revealed ? (
@@ -128,7 +129,7 @@ export function NewVaultDialog({ open, onClose, onCreate }: NewVaultDialogProps)
           </div>
         </Field>
 
-        <Field label="Повторите пароль" htmlFor="new-vault-confirm" error={errors.confirm}>
+        <Field label={t("Повторите пароль")} htmlFor="new-vault-confirm" error={errors.confirm}>
           <Input
             id="new-vault-confirm"
             type={revealed ? "text" : "password"}

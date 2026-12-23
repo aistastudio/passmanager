@@ -1,4 +1,5 @@
-import { isEntryKind, type EntryKind } from "../lib/entryTypes";
+import { t } from "../i18n";
+import { loginKindLabel, isEntryKind, type EntryKind } from "../lib/entryTypes";
 import { CreditCard, FileText, KeyRound, MapPin, Server, Wallet } from "lucide-react";
 
 /** Иконка типа записи. */
@@ -12,12 +13,12 @@ export const kindIcon: Record<EntryKind, typeof KeyRound> = {
 };
 
 const kindLabel: Record<EntryKind, string> = {
-  login: "Логин",
-  server: "Сервер или сетевое устройство",
-  card: "Банковская карта",
-  address: "Адрес",
-  crypto: "Криптокошелёк",
-  note: "Заметка",
+  get login() { return loginKindLabel(); },
+  get server() { return t("Сервер или сетевое устройство"); },
+  get card() { return t("Банковская карта"); },
+  get address() { return t("Адрес"); },
+  get crypto() { return t("Криптокошелёк"); },
+  get note() { return t("Заметка"); },
 };
 
 interface EntrySymbolProps {

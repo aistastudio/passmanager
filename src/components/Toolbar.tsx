@@ -1,3 +1,5 @@
+import { LanguageSelect } from "../../i18n/LanguageSelect";
+import { t } from "../i18n";
 import { Mark } from "../../design/Identity";
 import type { RefObject } from "react";
 import {
@@ -43,16 +45,16 @@ interface ToolbarProps {
 }
 
 const themeLabel: Record<Theme, string> = {
-  system: "Тема: как в системе",
-  light: "Тема: светлая",
-  dark: "Тема: тёмная",
+  get system() { return t("Тема: как в системе"); },
+  get light() { return t("Тема: светлая"); },
+  get dark() { return t("Тема: тёмная"); },
 };
 
 const cloudStatus = {
-  idle: { Icon: Cloud, label: "Облако", color: "" },
-  checking: { Icon: CloudSync, label: "Проверяем…", color: "text-primary" },
-  receiving: { Icon: CloudDownload, label: "Получаем…", color: "text-primary" },
-  error: { Icon: CloudExclamationPoint, label: "Ошибка", color: "text-destructive" },
+  idle: { Icon: Cloud, get label() { return t("Облако"); }, color: "" },
+  checking: { Icon: CloudSync, get label() { return t("Проверяем…"); }, color: "text-primary" },
+  receiving: { Icon: CloudDownload, get label() { return t("Получаем…"); }, color: "text-primary" },
+  error: { Icon: CloudExclamationPoint, get label() { return t("Ошибка"); }, color: "text-destructive" },
 };
 
 export function Toolbar({
@@ -76,7 +78,7 @@ export function Toolbar({
   onCycleTheme,
 }: ToolbarProps) {
   const { Icon: CloudIcon, label: cloudLabel, color: cloudColor } = cloudStatus[syncStatus?.kind ?? "idle"];
-  const cloudTitle = syncStatus ? `Облачная синхронизация. ${syncStatus.message}` : "Облачная синхронизация";
+  const cloudTitle = syncStatus ? t("Облачная синхронизация. {0}", syncStatus.message) : t("Облачная синхронизация");
 
   return (
     <>
@@ -101,8 +103,8 @@ export function Toolbar({
               type="search"
               value={query}
               onChange={(event) => onQueryChange(event.target.value)}
-              placeholder="Поиск в открытых базах"
-              aria-label="Поиск по всем открытым базам"
+              placeholder={t("Поиск по базам")}
+              aria-label={t("Поиск по всем открытым базам")}
               spellCheck={false}
               className={`h-9 w-full rounded-md border border-border bg-background pl-8 text-sm text-foreground placeholder:text-muted-foreground transition-colors duration-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-card [&::-webkit-search-cancel-button]:hidden ${query ? "pr-8" : "pr-14"}`}
             />
@@ -110,7 +112,7 @@ export function Toolbar({
               <button
                 type="button"
                 onClick={() => onQueryChange("")}
-                aria-label="Очистить поиск"
+                aria-label={t("Очистить поиск")}
                 className="absolute top-1/2 right-1.5 -translate-y-1/2 rounded-sm p-1 text-muted-foreground transition-colors duration-100 hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
                 <X className="h-3.5 w-3.5" aria-hidden="true" />
@@ -121,22 +123,22 @@ export function Toolbar({
               </kbd>
             )}
             <span className="sr-only" aria-live="polite">
-              {searching ? "Идёт поиск" : ""}
+              {searching ? t("Идёт поиск") : ""}
             </span>
           </div>
           <SearchFilterControl filters={filters} onFiltersChange={onFiltersChange} vaults={vaults} tags={tags} />
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
-          <Button variant="ghost" size="sm" onClick={onCreateVault} title="Создать базу и задать мастер-пароль">
+          <Button variant="ghost" size="sm" onClick={onCreateVault} title={t("Создать базу и задать мастер-пароль")}>
             <Plus className="h-4 w-4" aria-hidden="true" />
-            Создать базу
+            {t("Создать базу")}
           </Button>
-          <Button variant="ghost" size="sm" onClick={onAddVaults} aria-label="Добавить базу" title="Добавить существующий файл .kdbx">
+          <Button variant="ghost" size="sm" onClick={onAddVaults} aria-label={t("Добавить базу")} title={t("Добавить существующий файл .kdbx")}>
             <FolderPlus className="h-4 w-4" aria-hidden="true" />
-            <span className="hidden xl:inline">Добавить базу</span>
+            <span className="hidden xl:inline">{t("Добавить базу")}</span>
           </Button>
-          <Button variant="ghost" size="sm" onClick={onOpenTotp} title="Генератор одноразового кода">
+          <Button variant="ghost" size="sm" onClick={onOpenTotp} title={t("Генератор одноразового кода")}>
             <Timer className="h-4 w-4" aria-hidden="true" />
             <span className="sr-only xl:not-sr-only">TOTP</span>
           </Button>
@@ -160,13 +162,14 @@ export function Toolbar({
             onClick={onLockAll}
             disabled={!canLockAll}
             title={
-              /Mac/.test(navigator.platform) ? "Заблокировать все базы (⇧⌘L)" : "Заблокировать все базы (Ctrl+Shift+L)"
+              /Mac/.test(navigator.platform) ? t("Заблокировать все базы (⇧⌘L)") : t("Заблокировать все базы (Ctrl+Shift+L)")
             }
-            aria-label="Заблокировать все базы"
+            aria-label={t("Заблокировать все базы")}
           >
             <Lock className="h-4 w-4" aria-hidden="true" />
           </Button>
-          <Button variant="ghost" size="icon" onClick={onOpenSettings} aria-label="Настройки" title="Настройки">
+          <LanguageSelect />
+          <Button variant="ghost" size="icon" onClick={onOpenSettings} aria-label={t("Настройки")} title={t("Настройки")}>
             <Settings className="h-4 w-4" aria-hidden="true" />
           </Button>
           <Button

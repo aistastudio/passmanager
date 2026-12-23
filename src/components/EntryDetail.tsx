@@ -1,3 +1,6 @@
+import { deviceTypeLabel, protocolLabel } from "../lib/device";
+import { locale } from "../../i18n/language";
+import { t } from "../i18n";
 import { EntrySymbol } from "./EntrySymbol";
 import { SecretsPaused, useDisclosure } from "../hooks/useDisclosure";
 import { useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
@@ -105,9 +108,9 @@ function EntryBody({
     return (
       <div className="flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center">
         <KeyRound className="h-9 w-9 text-muted-foreground" aria-hidden="true" />
-        <p className="text-sm font-medium">Выберите запись</p>
+        <p className="text-sm font-medium">{t("Выберите запись")}</p>
         <p className="max-w-xs text-xs leading-relaxed text-muted-foreground">
-          Нажмите на запись в списке слева, чтобы увидеть её поля и вложения.
+          {t("Нажмите на запись в списке слева, чтобы увидеть её поля и вложения.")}
         </p>
       </div>
     );
@@ -132,7 +135,7 @@ function EntryBody({
         <header className="entry-title flex items-start gap-3">
           <EntrySymbol kind={detail.kind} title={detail.title} large />
           <div className="min-w-0 flex-1">
-            <h2 className="text-[22px] leading-tight font-semibold tracking-tight break-words">{detail.title || "Без названия"}</h2>
+            <h2 className="text-[22px] leading-tight font-semibold tracking-tight break-words">{detail.title || t("Без названия")}</h2>
             <p className="mt-1 truncate text-xs text-muted-foreground" title={path}>
               {path}
             </p>
@@ -155,8 +158,8 @@ function EntryBody({
                 variant="ghost"
                 size="icon"
                 disabled={favoriteBusy}
-                aria-label={detail.favorite ? "Убрать из избранного" : "Добавить в избранное"}
-                title={detail.favorite ? "Убрать из избранного" : "Добавить в избранное"}
+                aria-label={detail.favorite ? t("Убрать из избранного") : t("Добавить в избранное")}
+                title={detail.favorite ? t("Убрать из избранного") : t("Добавить в избранное")}
                 aria-pressed={Boolean(detail.favorite)}
                 onClick={onFavorite}
               >
@@ -165,9 +168,9 @@ function EntryBody({
             )}
             <Button variant="secondary" size="sm" onClick={() => onEdit(device ? active || undefined : undefined)}>
               <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-              Изменить
+              {t("Изменить")}
             </Button>
-            <Button variant="ghost" size="icon" onClick={onDelete} aria-label="Удалить запись" title="Удалить запись">
+            <Button variant="ghost" size="icon" onClick={onDelete} aria-label={t("Удалить запись")} title={t("Удалить запись")}>
               <Trash2 className="h-4 w-4 text-destructive" aria-hidden="true" />
             </Button>
           </div>
@@ -175,15 +178,14 @@ function EntryBody({
 
         {detail.expired ? (
           <Banner tone="warning" icon={<AlertTriangle className="h-4 w-4" aria-hidden="true" />}>
-            Срок действия записи истёк {detail.expiresAt !== null ? formatDate(detail.expiresAt) : ""}. Пароль стоит
-            обновить.
+            {t("Срок действия записи истёк")} {detail.expiresAt !== null ? formatDate(detail.expiresAt) : ""}{t(". Пароль стоит обновить.")}
           </Banner>
         ) : null}
         {detail.inRecycleBin ? (
           <div className="flex items-center justify-between gap-2 rounded-md bg-muted px-3 py-2 text-sm">
-            <span>Запись в корзине. Удаление отсюда окончательное.</span>
+            <span>{t("Запись в корзине. Удаление отсюда окончательное.")}</span>
             <Button variant="secondary" size="sm" onClick={onRecover}>
-              Восстановить в…
+              {t("Восстановить в…")}
             </Button>
           </div>
         ) : null}
@@ -206,20 +208,20 @@ function EntryBody({
             {!device && (
               <>
                 <FieldRow
-                  label="Логин"
+                  label={t("Логин")}
                   value={detail.username}
-                  onCopy={() => onCopy(detail.username, "Логин", false)}
+                  onCopy={() => onCopy(detail.username, t("Логин"), false)}
                 />
                 <FieldRow
-                  label="Пароль"
+                  label={t("Пароль")}
                   value={detail.password}
                   secret
-                  onCopy={() => onCopy(detail.password, "Пароль", true)}
+                  onCopy={() => onCopy(detail.password, t("Пароль"), true)}
                 />
                 <FieldRow
-                  label="Сайт"
+                  label={t("Сайт")}
                   value={detail.url}
-                  onCopy={() => onCopy(detail.url, "Ссылка", false)}
+                  onCopy={() => onCopy(detail.url, t("Ссылка"), false)}
                   onOpen={detail.url ? () => onOpenUrl(detail.url) : undefined}
                 />
               </>
@@ -240,8 +242,8 @@ function EntryBody({
         {detail.notes ? (
           <section className="mt-5">
             <div className="mb-1.5 flex items-center justify-between">
-              <h3 className="text-xs font-medium text-muted-foreground">Заметки</h3>
-              <CopyButton label="Заметки" onCopy={() => onCopy(detail.notes, "Заметки", true)} />
+              <h3 className="text-xs font-medium text-muted-foreground">{t("Заметки")}</h3>
+              <CopyButton label={t("Заметки")} onCopy={() => onCopy(detail.notes, t("Заметки"), true)} />
             </div>
             {/* В заметках встречаются длинные строки без пробелов — их нужно переносить. */}
             <p className="rounded-lg border border-border bg-card px-3 py-2.5 text-sm leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere]">
@@ -255,12 +257,12 @@ function EntryBody({
         {addressFields.length > 0 ? <AddressSection fields={addressFields} onCopy={onCopy} /> : null}
 
         {seedField ? (
-          <SeedPhraseSection value={seedField.value} onCopy={() => onCopy(seedField.value, "Seed-фраза", true)} />
+          <SeedPhraseSection value={seedField.value} onCopy={() => onCopy(seedField.value, t("Seed-фраза"), true)} />
         ) : null}
 
         {walletFields.length > 0 ? (
           <section className="mt-5">
-            <h3 className="mb-1.5 text-xs font-medium text-muted-foreground">Кошелёк</h3>
+            <h3 className="mb-1.5 text-xs font-medium text-muted-foreground">{t("Кошелёк")}</h3>
             <dl className="divide-y divide-border rounded-lg border border-border">
               {walletFields.map((field) => (
                 <FieldRow
@@ -277,15 +279,15 @@ function EntryBody({
 
         <section className="mt-5">
           <div className="mb-1.5 flex items-center justify-between">
-            <h3 className="text-xs font-medium text-muted-foreground">Вложения</h3>
+            <h3 className="text-xs font-medium text-muted-foreground">{t("Вложения")}</h3>
             <Button variant="ghost" size="sm" onClick={onAddAttachment}>
               <Upload className="h-3.5 w-3.5" aria-hidden="true" />
-              Добавить файл
+              {t("Добавить файл")}
             </Button>
           </div>
           {detail.attachments.length === 0 ? (
             <p className="rounded-lg border border-dashed border-border px-3 py-4 text-center text-xs text-muted-foreground">
-              Файлов нет. Сюда можно положить резервные коды, ключи и документы — они хранятся внутри базы.
+              {t("Файлов нет. Сюда можно положить резервные коды, ключи и документы — они хранятся внутри базы.")}
             </p>
           ) : (
             <ul className="divide-y divide-border rounded-lg border border-border">
@@ -300,8 +302,8 @@ function EntryBody({
                     variant="ghost"
                     size="icon"
                     onClick={() => onExportAttachment(attachment.name)}
-                    aria-label={`Сохранить «${attachment.name}» на диск`}
-                    title="Сохранить на диск"
+                    aria-label={t("Сохранить «{0}» на диск", attachment.name)}
+                    title={t("Сохранить на диск")}
                   >
                     <Download className="h-4 w-4" aria-hidden="true" />
                   </Button>
@@ -309,8 +311,8 @@ function EntryBody({
                     variant="ghost"
                     size="icon"
                     onClick={() => onRemoveAttachment(attachment.name)}
-                    aria-label={`Удалить вложение «${attachment.name}»`}
-                    title="Удалить вложение"
+                    aria-label={t("Удалить вложение «{0}»", attachment.name)}
+                    title={t("Удалить вложение")}
                   >
                     <Trash2 className="h-4 w-4 text-destructive" aria-hidden="true" />
                   </Button>
@@ -321,25 +323,25 @@ function EntryBody({
         </section>
 
         <section className="mt-5 grid grid-cols-2 gap-3 text-xs sm:grid-cols-3">
-          <Meta label="Создана" value={formatDate(detail.created)} />
-          <Meta label="Изменена" value={formatDate(detail.modified)} />
-          {detail.expiresAt !== null ? <Meta label="Истекает" value={formatDate(detail.expiresAt)} /> : null}
+          <Meta label={t("Создана")} value={formatDate(detail.created)} />
+          <Meta label={t("Изменена")} value={formatDate(detail.modified)} />
+          {detail.expiresAt !== null ? <Meta label={t("Истекает")} value={formatDate(detail.expiresAt)} /> : null}
         </section>
 
         {detail.history.length > 0 ? (
           <details className="mt-5 rounded-lg border border-border">
             <summary className="flex cursor-pointer items-center gap-2 px-3 py-2 text-xs font-medium text-muted-foreground select-none">
               <History className="h-3.5 w-3.5" aria-hidden="true" />
-              История изменений ({detail.history.length})
+              {t("История изменений (")}{detail.history.length})
             </summary>
             <ul className="divide-y divide-border border-t border-border">
               {detail.history.map((version) => (
                 <li key={version.index} className="flex items-center gap-2 px-3 py-2 text-xs">
                   <span className="min-w-0 flex-1 truncate">
-                    {formatDate(version.modified)} — {version.title || "Без названия"}
+                    {formatDate(version.modified)} — {version.title || t("Без названия")}
                   </span>
                   <Button variant="ghost" size="sm" onClick={() => onRestore(version.index)}>
-                    Восстановить
+                    {t("Восстановить")}
                   </Button>
                 </li>
               ))}
@@ -383,29 +385,29 @@ function DeviceSection({ device, host, onCopy, active, onActive, match, vaultId,
   }, [match]);
   const protectedAddresses = new Set(device.protectedAddresses?.map((index) => device.addresses[index]));
   return (
-    <section className="mt-5 space-y-3" aria-label="Доступы к устройству">
+    <section className="mt-5 space-y-3" aria-label={t("Доступы к устройству")}>
       <div className="flex items-center gap-3 rounded-lg border border-border bg-muted/40 px-3 py-2">
         <Server className="size-5 shrink-0 text-muted-foreground" aria-hidden />
         <div className="min-w-0 flex-1">
-          <p className="text-xs text-muted-foreground">{device.protectedType ? "Устройство" : device.type}</p>
+          <p className="text-xs text-muted-foreground">{device.protectedType ? t("Устройство") : deviceTypeLabel(device.type)}</p>
           <p className="break-all font-mono text-sm">{host}</p>
         </div>
-        <CopyButton label="Адрес устройства" onCopy={() => onCopy(host, "Адрес устройства", false)} />
+        <CopyButton label={t("Адрес устройства")} onCopy={() => onCopy(host, t("Адрес устройства"), false)} />
       </div>
       {device.addresses.length > 0 && (
         <dl className="divide-y divide-border rounded-lg border border-border">
           {device.addresses.map((address, index) => (
             <FieldRow
               key={index}
-              label={`Адрес ${index + 2}`}
+              label={t("Адрес {0}", index + 2)}
               value={address}
               secret={protectedAddresses.has(address)}
-              onCopy={() => onCopy(address, "Адрес", protectedAddresses.has(address))}
+              onCopy={() => onCopy(address, t("Адрес"), protectedAddresses.has(address))}
             />
           ))}
         </dl>
       )}
-      <h3 className="text-xs font-medium text-muted-foreground">Пользователи · {device.accounts.length}</h3>
+      <h3 className="text-xs font-medium text-muted-foreground">{t("Пользователи ·")} {device.accounts.length}</h3>
       <div className="divide-y divide-border overflow-hidden rounded-lg border border-border">
         {device.accounts.map((user) => {
           const open = active === user.id;
@@ -415,7 +417,7 @@ function DeviceSection({ device, host, onCopy, active, onActive, match, vaultId,
           const context = [!hidden("Role") && user.role, !hidden("Environment") && user.environment]
             .filter(Boolean)
             .join(" · ");
-          const protocol = [!hidden("Protocol") && user.protocol, !hidden("Port") && user.port]
+          const protocol = [!hidden("Protocol") && protocolLabel(user.protocol), !hidden("Port") && user.port]
             .filter(Boolean)
             .join(" · ");
           const rotation = user.rotateAt && !hidden("RotateAt") ? new Date(user.rotateAt + "T00:00:00") : null;
@@ -437,13 +439,13 @@ function DeviceSection({ device, host, onCopy, active, onActive, match, vaultId,
                 />
                 <span className="min-w-0 flex-1">
                   <span className="block truncate text-sm font-medium">
-                    {hidden("Username") ? "••••••" : user.username || "Без логина"}
+                    {hidden("Username") ? "••••••" : user.username || t("Без логина")}
                   </span>
                   <span className="block truncate text-xs text-muted-foreground">
                     {accessLabel(user)}
                     {context && " · " + context}
                   </span>
-                  {due && <span className="block text-xs text-warning">Пора обновить доступ</span>}
+                  {due && <span className="block text-xs text-warning">{t("Пора обновить доступ")}</span>}
                 </span>
                 {protocol && (
                   <span className="max-w-[42%] truncate rounded border border-border bg-background px-2 py-1 font-mono text-xs">
@@ -455,17 +457,17 @@ function DeviceSection({ device, host, onCopy, active, onActive, match, vaultId,
                 <dl className="divide-y divide-border border-t border-border">
                   {(
                     [
-                      ["Username", "Логин", user.username],
-                      ["Address", "Адрес доступа", address],
-                      ["Protocol", "Протокол", hidden("Protocol") ? user.protocol : ""],
-                      ["Port", "Порт", user.port],
-                      ["Role", "Роль", user.role],
-                      ["Environment", "Окружение", user.environment],
+                      ["Username", t("Логин"), user.username],
+                      ["Address", t("Адрес доступа"), address],
+                      ["Protocol", t("Протокол"), hidden("Protocol") ? user.protocol : ""],
+                      ["Port", t("Порт"), user.port],
+                      ["Role", t("Роль"), user.role],
+                      ["Environment", t("Окружение"), user.environment],
                       [
                         "RotateAt",
-                        "Дата ротации",
+                        t("Дата ротации"),
                         rotation && !Number.isNaN(rotation.getTime())
-                          ? rotation.toLocaleDateString("ru-RU")
+                          ? rotation.toLocaleDateString(locale())
                           : user.rotateAt,
                       ],
                     ] as const
@@ -482,26 +484,26 @@ function DeviceSection({ device, host, onCopy, active, onActive, match, vaultId,
                     <TotpRow vaultId={vaultId} entryId={entryId} accessId={user.id} enabled onCopy={onCopy} />
                   )}
                   <FieldRow
-                    label="Пароль"
+                    label={t("Пароль")}
                     value={user.password}
                     secret
-                    onCopy={() => onCopy(user.password, "Пароль", true)}
+                    onCopy={() => onCopy(user.password, t("Пароль"), true)}
                   />
                   {user.privateKey && (
                     <div className="flex items-center gap-3 px-3 py-2">
-                      <dt className="w-28 shrink-0 text-xs text-muted-foreground">SSH-ключ</dt>
+                      <dt className="w-28 shrink-0 text-xs text-muted-foreground">{t("SSH-ключ")}</dt>
                       <dd className="flex min-w-0 flex-1 items-center gap-1.5 text-xs">
                         <FileKey className="size-4" aria-hidden />
-                        Приватный
+                        {t("Приватный")}
                       </dd>
-                      <CopyButton label="SSH-ключ" onCopy={() => onCopy(user.privateKey, "SSH-ключ", true)} />
+                      <CopyButton label={t("SSH-ключ")} onCopy={() => onCopy(user.privateKey, t("SSH-ключ"), true)} />
                     </div>
                   )}
                   <FieldRow
-                    label="Парольная фраза"
+                    label={t("Парольная фраза")}
                     value={user.passphrase}
                     secret
-                    onCopy={() => onCopy(user.passphrase, "Парольная фраза", true)}
+                    onCopy={() => onCopy(user.passphrase, t("Парольная фраза"), true)}
                   />
                 </dl>
               )}
@@ -559,8 +561,8 @@ function FieldRow({ label, value, secret = false, onCopy, onOpen }: FieldRowProp
             variant="ghost"
             size="icon"
             onClick={() => setRevealed((current) => !current)}
-            aria-label={revealed ? "Скрыть значение" : "Показать значение"}
-            title={revealed ? "Скрыть" : "Показать"}
+            aria-label={revealed ? t("Скрыть значение") : t("Показать значение")}
+            title={revealed ? t("Скрыть") : t("Показать")}
           >
             {revealed ? (
               <EyeOff className="h-4 w-4" aria-hidden="true" />
@@ -574,8 +576,8 @@ function FieldRow({ label, value, secret = false, onCopy, onOpen }: FieldRowProp
             variant="ghost"
             size="icon"
             onClick={onOpen}
-            aria-label="Открыть в браузере"
-            title="Открыть в браузере"
+            aria-label={t("Открыть в браузере")}
+            title={t("Открыть в браузере")}
           >
             <ExternalLink className="h-4 w-4" aria-hidden="true" />
           </Button>
@@ -604,8 +606,8 @@ function CopyButton({ label, onCopy }: { label: string; onCopy: () => void }) {
         onCopy();
         setCopied(true);
       }}
-      aria-label={`Скопировать: ${label}`}
-      title="Скопировать"
+      aria-label={t("Скопировать: {0}", label)}
+      title={t("Скопировать")}
     >
       {copied ? (
         <Check className="h-4 w-4 text-success" aria-hidden="true" />
@@ -628,10 +630,10 @@ function CardSection({ fields, onCopy }: { fields: CustomField[]; onCopy: CopyHa
 
   return (
     <section className="mt-5">
-      <h3 className="mb-1.5 text-xs font-medium text-muted-foreground">Банковская карта</h3>
+      <h3 className="mb-1.5 text-xs font-medium text-muted-foreground">{t("Банковская карта")}</h3>
       <dl className="divide-y divide-border rounded-lg border border-border">
         {number ? (
-          <CardNumberRow value={number.value} onCopy={() => onCopy(number.value, "Номер карты", true)} />
+          <CardNumberRow value={number.value} onCopy={() => onCopy(number.value, t("Номер карты"), true)} />
         ) : null}
         {rest.map((field) => (
           <FieldRow
@@ -657,7 +659,7 @@ function CardNumberRow({ value, onCopy }: { value: string; onCopy: () => void })
 
   return (
     <div className="entry-field flex items-center gap-3 px-4 py-2.5">
-      <dt className="w-28 shrink-0 truncate text-xs text-muted-foreground">Номер карты</dt>
+      <dt className="w-28 shrink-0 truncate text-xs text-muted-foreground">{t("Номер карты")}</dt>
       <dd className="min-w-0 flex-1 font-mono text-sm tracking-wider break-all">
         {revealed ? formatCardNumber(value) : maskCardNumber(value)}
       </dd>
@@ -666,8 +668,8 @@ function CardNumberRow({ value, onCopy }: { value: string; onCopy: () => void })
           variant="ghost"
           size="icon"
           onClick={() => setRevealed((current) => !current)}
-          aria-label={revealed ? "Скрыть номер карты" : "Показать номер карты"}
-          title={revealed ? "Скрыть" : "Показать"}
+          aria-label={revealed ? t("Скрыть номер карты") : t("Показать номер карты")}
+          title={revealed ? t("Скрыть") : t("Показать")}
         >
           {revealed ? (
             <EyeOff className="h-4 w-4" aria-hidden="true" />
@@ -675,7 +677,7 @@ function CardNumberRow({ value, onCopy }: { value: string; onCopy: () => void })
             <Eye className="h-4 w-4" aria-hidden="true" />
           )}
         </Button>
-        <CopyButton label="Номер карты" onCopy={onCopy} />
+        <CopyButton label={t("Номер карты")} onCopy={onCopy} />
       </div>
     </div>
   );
@@ -689,20 +691,20 @@ function AddressSection({ fields, onCopy }: { fields: CustomField[]; onCopy: Cop
   return (
     <section className="mt-5">
       <div className="mb-1.5 flex items-center justify-between">
-        <h3 className="text-xs font-medium text-muted-foreground">Адрес</h3>
+        <h3 className="text-xs font-medium text-muted-foreground">{t("Адрес")}</h3>
         <Button
           variant="ghost"
           size="sm"
           onClick={() =>
             onCopy(
               formatted,
-              "Адрес",
+              t("Адрес"),
               fields.some((field) => field.protected),
             )
           }
         >
           <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-          Скопировать адрес
+          {t("Скопировать адрес")}
         </Button>
       </div>
       <dl className="divide-y divide-border rounded-lg border border-border">
@@ -732,24 +734,24 @@ function SeedPhraseSection({ value, onCopy }: { value: string; onCopy: () => voi
   return (
     <section className="mt-5">
       <div className="mb-1.5 flex items-center justify-between">
-        <h3 className="text-xs font-medium text-muted-foreground">Seed-фраза · {words.length} слов</h3>
+        <h3 className="text-xs font-medium text-muted-foreground">{t("Seed-фраза ·")} {words.length} {t("слов")}</h3>
         <div className="flex items-center gap-1">
           <Button
             variant="ghost"
             size="sm"
             onClick={() => setRevealed((current) => !current)}
-            aria-label={revealed ? "Скрыть seed-фразу" : "Показать seed-фразу"}
+            aria-label={revealed ? t("Скрыть seed-фразу") : t("Показать seed-фразу")}
           >
             {revealed ? (
               <EyeOff className="h-3.5 w-3.5" aria-hidden="true" />
             ) : (
               <Eye className="h-3.5 w-3.5" aria-hidden="true" />
             )}
-            {revealed ? "Скрыть" : "Показать"}
+            {revealed ? t("Скрыть") : t("Показать")}
           </Button>
-          <Button variant="ghost" size="sm" onClick={onCopy} aria-label="Скопировать seed-фразу">
+          <Button variant="ghost" size="sm" onClick={onCopy} aria-label={t("Скопировать seed-фразу")}>
             <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-            Скопировать
+            {t("Скопировать")}
           </Button>
         </div>
       </div>
@@ -764,14 +766,14 @@ function SeedPhraseSection({ value, onCopy }: { value: string; onCopy: () => voi
         </ol>
       ) : (
         <p
-          aria-label="Seed-фраза скрыта"
+          aria-label={t("Seed-фраза скрыта")}
           className="rounded-lg border border-border bg-card px-3 py-2.5 font-mono text-sm tracking-widest text-muted-foreground"
         >
           {"•".repeat(Math.min(words.length, 24) * 5)}
         </p>
       )}
       <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">
-        Фраза даёт полный доступ к кошельку. Время очистки буфера задаётся в настройках.
+        {t("Фраза даёт полный доступ к кошельку. Время очистки буфера задаётся в настройках.")}
       </p>
       <WalletAddresses phrase={value} />
     </section>
@@ -798,7 +800,7 @@ function TotpRow({
 
   return (
     <div className="entry-field flex items-center gap-3 bg-primary/5 px-4 py-2.5">
-      <dt className="w-28 shrink-0 text-xs font-medium text-muted-foreground">{accessId ? "TOTP доступа" : "TOTP"}</dt>
+      <dt className="w-28 shrink-0 text-xs font-medium text-muted-foreground">{accessId ? t("TOTP доступа") : "TOTP"}</dt>
       <dd className="min-w-0 flex-1">
         {paused ? (
           <Skeleton className="h-7 w-24" />
@@ -808,7 +810,7 @@ function TotpRow({
           <span className="flex items-center gap-2">
             <span className="font-mono text-lg font-semibold tracking-wider tabular-nums">{formatTotp(code.code)}</span>
             <TotpRing remaining={code.remaining} period={code.period} />
-            <span className="font-mono text-xs text-muted-foreground tabular-nums">{code.remaining} с</span>
+            <span className="font-mono text-xs text-muted-foreground tabular-nums">{code.remaining} {t("с")}</span>
           </span>
         ) : (
           <Skeleton className="h-5 w-24" />
@@ -817,10 +819,10 @@ function TotpRow({
       <Button
         variant="ghost"
         size="icon"
-        onClick={() => code && onCopy(code.code, "Код TOTP", true)}
+        onClick={() => code && onCopy(code.code, t("Код TOTP"), true)}
         disabled={!code || paused}
-        aria-label={accessId ? "Скопировать код TOTP доступа" : "Скопировать код TOTP"}
-        title="Скопировать"
+        aria-label={accessId ? t("Скопировать код TOTP доступа") : t("Скопировать код TOTP")}
+        title={t("Скопировать")}
       >
         <Copy className="h-4 w-4" aria-hidden="true" />
       </Button>

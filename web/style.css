@@ -55,6 +55,8 @@ h1, .features h2, .benefits h2, .security h2 {
 }
 .between, .items-heading { justify-content: space-between; }
 header, footer { min-height: 90px; font-size: 14px; font-weight: 550; }
+header .language-select { margin-inline: auto 18px; }
+header nav { margin-left: auto; }
 header { border-bottom: 1px solid var(--line); }
 .brand { font-size: 21px; letter-spacing: -.045em; font-weight: 690; min-height: 44px; }
 .brand svg, .sample svg, .lists h2 svg, .security svg, .accent, .platform { color: var(--accent); }
@@ -438,10 +440,15 @@ form [role="status"] {
   .items .avatar { display: grid; }
   .center { min-height: calc(100svh - 74px); }
 }
+@media (max-width: 380px) {
+  header .brand svg { display: none; }
+  header .btn { max-width: 38%; text-align: center; }
+}
 @media (max-width: 560px) {
   .brand { font-size: 17px; gap: 6px; }
   .brand svg { width: 28px; }
   header .btn, footer .link, header .link { font-size: 13px; gap: 5px; }
+  header .language-select { margin-right: 6px; }
   header .btn { padding: 8px 12px; }
   header .btn svg, footer .link svg, header .link svg { display: none; }
   .intro .actions { flex-direction: column; gap: 0; margin-top: 22px; }

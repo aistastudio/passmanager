@@ -1,4 +1,7 @@
-const dateFormatter = new Intl.DateTimeFormat("ru-RU", {
+import { getLanguage } from "../../i18n/language";
+import { t } from "../i18n";
+
+const dateFormatter = (language: string) => new Intl.DateTimeFormat(language, {
   day: "numeric",
   month: "short",
   year: "numeric",
@@ -6,19 +9,22 @@ const dateFormatter = new Intl.DateTimeFormat("ru-RU", {
   minute: "2-digit",
 });
 
+const dates = { ru: dateFormatter("ru-RU"), en: dateFormatter("en-US") };
+
 export function formatDate(seconds: number | null): string {
   if (seconds === null) return "—";
-  return dateFormatter.format(new Date(seconds * 1000));
+  return dates[getLanguage()].format(new Date(seconds * 1000));
 }
 
 export function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} Б`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} КБ`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} МБ`;
+  if (bytes < 1024) return t("{0} Б", bytes);
+  if (bytes < 1024 * 1024) return t("{0} КБ", (bytes / 1024).toFixed(1));
+  return t("{0} МБ", (bytes / (1024 * 1024)).toFixed(1));
 }
 
 /** Русское склонение: 1 запись, 2 записи, 5 записей. */
 export function pluralize(count: number, forms: [string, string, string]): string {
+  if (getLanguage() === "en") return Math.abs(count) === 1 ? forms[0] : forms[2];
   const mod100 = Math.abs(count) % 100;
   const mod10 = mod100 % 10;
   if (mod100 > 10 && mod100 < 20) return forms[2];

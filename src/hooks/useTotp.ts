@@ -1,3 +1,5 @@
+import { backendMessage } from "../../i18n/messages";
+import { t } from "../i18n";
 import { useEffect, useState } from "react";
 
 import { api } from "../lib/api";
@@ -26,7 +28,7 @@ export function useTotp(vaultId: string | null, entryId: string | null, enabled:
       } catch (cause) {
         if (!cancelled) {
           setCode(null);
-          setError(cause instanceof Error ? cause.message : "Не удалось получить код");
+          setError(cause instanceof Error ? backendMessage(cause.message) : t("Не удалось получить код"));
         }
       }
     };

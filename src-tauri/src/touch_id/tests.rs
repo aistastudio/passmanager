@@ -270,7 +270,7 @@ fn cancellation_and_disable_win_against_late_success() {
     h.call("idle_lock", json!({"editorId":h.id,"editor":"saved draft"}))
         .unwrap();
     h.during_prompt(|state| {
-        assert!(matches!(state.biometric().unwrap().begin("other", &state.biometric().unwrap().epoch()), Err(e) if e.code=="busy"));
+        assert!(matches!(state.biometric().unwrap().begin("other", &state.biometric().unwrap().epoch(), None), Err(e) if e.code=="busy"));
         cancel_touch_id(state);
     });
     let unlock = || h.call("unlock_vault_touch_id", json!({"id":h.id}));

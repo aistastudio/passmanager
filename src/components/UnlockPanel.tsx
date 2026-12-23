@@ -1,3 +1,5 @@
+import { backendMessage } from "../../i18n/messages";
+import { t } from "../i18n";
 import { useDisclosure } from "../hooks/useDisclosure";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Eye, EyeOff, Fingerprint, Lock, Trash2 } from "lucide-react";
@@ -63,7 +65,7 @@ export function UnlockPanel({ vault, touchId, onUnlock, onUnlockTouchId, onRemov
           </p>
           {vault.dirty && (
             <p className="text-sm text-warning">
-              Есть зашифрованный черновик. Разблокируйте базу и сохраните изменения до выхода.
+              {t("Есть зашифрованный черновик. Разблокируйте базу и сохраните изменения до выхода.")}
             </p>
           )}
           {vault.format ? <p className="font-mono text-[11px] text-muted-foreground">{vault.format}</p> : null}
@@ -72,16 +74,16 @@ export function UnlockPanel({ vault, touchId, onUnlock, onUnlockTouchId, onRemov
         {vault.missing ? (
           <p role="alert" className="rounded-md bg-destructive/10 px-3 py-2 text-xs text-destructive">
             {vault.dirty
-              ? "Файл не найден по этому пути. Разблокируйте черновик и сохраните базу через «Сохранить как…»."
-              : "Файл не найден по этому пути. Подключите его заново или уберите из списка."}
+              ? t("Файл не найден по этому пути. Разблокируйте черновик и сохраните базу через «Сохранить как…».")
+              : t("Файл не найден по этому пути. Подключите его заново или уберите из списка.")}
           </p>
         ) : null}
 
         <Field
-          label="Мастер-пароль"
+          label={t("Мастер-пароль")}
           htmlFor="unlock-password"
-          error={error}
-          hint="Введите пароль, который вы задали при создании этой базы."
+          error={error && backendMessage(error)}
+          hint={t("Введите пароль, который вы задали при создании этой базы.")}
         >
           <div className="relative">
             <Input
@@ -100,7 +102,7 @@ export function UnlockPanel({ vault, touchId, onUnlock, onUnlockTouchId, onRemov
             <button
               type="button"
               onClick={() => setRevealed((current) => !current)}
-              aria-label={revealed ? "Скрыть пароль" : "Показать пароль"}
+              aria-label={revealed ? t("Скрыть пароль") : t("Показать пароль")}
               className="absolute top-1/2 right-1.5 -translate-y-1/2 rounded-sm p-1.5 text-muted-foreground transition-colors duration-100 hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
               {revealed ? (
@@ -119,7 +121,7 @@ export function UnlockPanel({ vault, touchId, onUnlock, onUnlockTouchId, onRemov
           disabled={!!busy || password.length === 0}
           aria-busy={busy === "password"}
         >
-          {busy === "password" ? "Расшифровываем…" : "Разблокировать"}
+          {busy === "password" ? t("Расшифровываем…") : t("Разблокировать")}
         </Button>
 
         {(canUseTouchId || busy === "touchId") && (
@@ -131,7 +133,7 @@ export function UnlockPanel({ vault, touchId, onUnlock, onUnlockTouchId, onRemov
             onClick={() => void unlock("touchId")}
           >
             <Fingerprint className="h-4 w-4" aria-hidden="true" />
-            {busy === "touchId" ? "Ожидаем Touch ID…" : "Разблокировать с Touch ID"}
+            {busy === "touchId" ? t("Ожидаем Touch ID…") : t("Разблокировать с Touch ID")}
           </Button>
         )}
         {touchIdError && (
@@ -143,7 +145,7 @@ export function UnlockPanel({ vault, touchId, onUnlock, onUnlockTouchId, onRemov
         <div className="text-center">
           <Button variant="ghost" size="sm" disabled={!!busy} onClick={onRemove} className="text-muted-foreground">
             <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-            Убрать из списка
+            {t("Убрать из списка")}
           </Button>
         </div>
       </form>

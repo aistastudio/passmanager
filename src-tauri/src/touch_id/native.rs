@@ -4,7 +4,7 @@ use std::{ptr, slice, str};
 use zeroize::Zeroizing;
 
 unsafe extern "C" {
-    fn pm_touch_id_prepare();
+    fn pm_touch_id_prepare(english: i32);
     fn pm_touch_id_cancel();
     fn pm_touch_id_available() -> i32;
     fn pm_touch_id_seal(
@@ -44,8 +44,8 @@ fn check_status(status: i32) -> AppResult<()> {
 pub(super) struct Native;
 
 impl Provider for Native {
-    fn prepare(&self) {
-        unsafe { pm_touch_id_prepare() };
+    fn prepare(&self, english: bool) {
+        unsafe { pm_touch_id_prepare(i32::from(english)) };
     }
 
     fn cancel(&self) {
@@ -110,7 +110,7 @@ mod tests {
     #[test]
     fn rejects_invalid_envelope_and_cancelled_operations_without_prompting() {
         let provider = Native;
-        provider.prepare();
+        provider.prepare(false);
         assert_eq!(
             provider.open(b"binding", b"invalid").unwrap_err().code,
             "touch_id_invalidated"
@@ -124,6 +124,6 @@ mod tests {
             provider.seal(b"binding", "password").unwrap_err().code,
             "touch_id_cancelled"
         );
-        provider.prepare();
+        provider.prepare(false);
     }
 }

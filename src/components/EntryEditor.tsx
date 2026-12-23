@@ -1,3 +1,4 @@
+import { t } from "../i18n";
 import { useDisclosure } from "../hooks/useDisclosure";
 import {
   Fragment,
@@ -128,7 +129,7 @@ interface GroupOption {
 function flatten(group: GroupDto, keepId?: string, depth = 0, inBin = false, out: GroupOption[] = []): GroupOption[] {
   const deleted = inBin || group.isRecycleBin;
   if (!deleted || group.id === keepId)
-    out.push({ id: group.id, label: depth === 0 ? "Корень базы" : `${"\u00A0\u00A0".repeat(depth)}${group.name}` });
+    out.push({ id: group.id, label: depth === 0 ? t("Корень базы") : `${"\u00A0\u00A0".repeat(depth)}${group.name}` });
   for (const child of group.children) flatten(child, keepId, depth + 1, deleted, out);
   return out;
 }
@@ -379,13 +380,13 @@ export function EntryEditor({
     // Сохраняем исходное время KeePass, если пользователь не изменил дату.
     let expiresAt: number | null | undefined;
     if (expiryRef.current?.validity.badInput) {
-      nextErrors.expiry = "Укажите допустимую дату";
+      nextErrors.expiry = t("Укажите допустимую дату");
     } else if (expiryDate !== undefined) {
       if (!expiryDate) expiresAt = null;
       else {
         const nextDay = new Date(`${expiryDate}T00:00:00`);
         if (!/^(?!0000)\d{4}-\d{2}-\d{2}$/.test(expiryDate) || localDate(nextDay) !== expiryDate) {
-          nextErrors.expiry = "Укажите допустимую дату";
+          nextErrors.expiry = t("Укажите допустимую дату");
         } else {
           // Местные сутки могут иметь разную длительность при переводе часов.
           nextDay.setDate(nextDay.getDate() + 1);
@@ -399,20 +400,20 @@ export function EntryEditor({
     if (previousSeed && previousSeed !== typedValues[SEED_PHRASE_KEY] && !confirmSeed) {
       setConfirmSeed(true);
       setErrors({
-        form: "Старая seed-фраза будет заменена. Проверьте резервную копию и нажмите «Сохранить» ещё раз для подтверждения.",
+        form: t("Старая seed-фраза будет заменена. Проверьте резервную копию и нажмите «Сохранить» ещё раз для подтверждения."),
       });
       return;
     }
-    if (!title.trim()) nextErrors.title = "Укажите название записи";
-    if (!options.some((option) => option.id === groupId)) nextErrors.form = "Выберите группу вне корзины";
+    if (!title.trim()) nextErrors.title = t("Укажите название записи");
+    if (!options.some((option) => option.id === groupId)) nextErrors.form = t("Выберите группу вне корзины");
     const customKeys = customFields.map((field) => field.key.trim()).filter(Boolean);
     if (new Set(customKeys).size !== customKeys.length)
-      nextErrors.form = "Названия дополнительных полей должны различаться";
+      nextErrors.form = t("Названия дополнительных полей должны различаться");
     if (customFields.some((field) => !field.key.trim() && field.value))
-      nextErrors.form = "Укажите название дополнительного поля или удалите поле явно";
+      nextErrors.form = t("Укажите название дополнительного поля или удалите поле явно");
     if (customFields.some(isReservedCustomField))
       nextErrors.form =
-        "Стандартные имена KeePass и имена источников TOTP зарезервированы. Выберите другое название дополнительного поля.";
+        t("Стандартные имена KeePass и имена источников TOTP зарезервированы. Выберите другое название дополнительного поля.");
 
     if (kind === "server") {
       const invalidHost = hostError(url);
@@ -426,10 +427,10 @@ export function EntryEditor({
       }
       if (customFields.some((f) => accessTotpId(f.key.trim())))
         nextErrors.form =
-          "Обнаружено дополнительное поле TOTP доступа. Уточните секрет пользователя и переименуйте или удалите дублирующее поле.";
+          t("Обнаружено дополнительное поле TOTP доступа. Уточните секрет пользователя и переименуйте или удалите дублирующее поле.");
       else if (customFields.some((f) => isDeviceField(f.key.trim())))
         nextErrors.form =
-          "Имена Passmanager.Access, Passmanager.Address и Passmanager.DeviceType зарезервированы для устройства. Переименуйте дополнительное поле.";
+          t("Имена Passmanager.Access, Passmanager.Address и Passmanager.DeviceType зарезервированы для устройства. Переименуйте дополнительное поле.");
       if (state.mode === "edit" && state.entry.kind === "server") {
         const previous = readDevice(state.entry.username, state.entry.password, state.entry.customFields);
         const orphaned = customFields.some((field) => {
@@ -443,10 +444,10 @@ export function EntryEditor({
         });
         if (orphaned)
           nextErrors.form =
-            "Дополнительное поле привязано к номеру доступа, который изменится. Переименуйте поле, чтобы сохранить его значение, или удалите его явно.";
+            t("Дополнительное поле привязано к номеру доступа, который изменится. Переименуйте поле, чтобы сохранить его значение, или удалите его явно.");
       }
       if (device.accounts[0].id !== "1" && device.accounts[0].protectedFields?.includes("Username"))
-        nextErrors.form = "Защищённый логин нельзя сохранять как основной логин устройства";
+        nextErrors.form = t("Защищённый логин нельзя сохранять как основной логин устройства");
     }
     const trimmedTotp = totp.trim();
     const invalidTotp = totpError(trimmedTotp);
@@ -472,7 +473,7 @@ export function EntryEditor({
     }
     if (typedFields.some((field) => customKeys.includes(field.key)))
       nextErrors.form =
-        "Название дополнительного поля совпадает с полем типизированной записи. Выберите другое название.";
+        t("Название дополнительного поля совпадает с полем типизированной записи. Выберите другое название.");
 
     if (Object.keys(nextErrors).length > 0) {
       setErrors(nextErrors);
@@ -557,7 +558,7 @@ export function EntryEditor({
   const seedHint = (
     <span className="flex flex-wrap items-center gap-x-2">
       <span>
-        {seedWords > 0 ? `Слов: ${seedWords}.` : "Слова через пробел."} Поле всегда защищено и не участвует в поиске.
+        {seedWords > 0 ? t("Слов: {0}.", seedWords) : t("Слова через пробел.")} {t("Поле всегда защищено и не участвует в поиске.")}
       </span>
     </span>
   );
@@ -568,28 +569,28 @@ export function EntryEditor({
       onClose={requestClose}
       busy={busy || reading}
       size="lg"
-      title={isEdit ? "Изменить запись" : "Новая запись"}
+      title={isEdit ? t("Изменить запись") : t("Новая запись")}
       description={
         discardPrompt
-          ? "В форме есть несохранённые изменения. Сохраните запись, продолжите редактирование или отбросьте правки."
+          ? t("В форме есть несохранённые изменения. Сохраните запись, продолжите редактирование или отбросьте правки.")
           : autoSave && canSave
-            ? "Изменения будут сохранены в файл базы."
-            : "Изменения будут применены в памяти. Сохраните базу на диск отдельно."
+            ? t("Изменения будут сохранены в файл базы.")
+            : t("Изменения будут применены в памяти. Сохраните базу на диск отдельно.")
       }
       footer={
         <>
           {discardPrompt ? (
             <>
               <Button variant="ghost" onClick={() => setDiscardPrompt(false)}>
-                Продолжить редактирование
+                {t("Продолжить редактирование")}
               </Button>
               <Button variant="destructive" onClick={onClose}>
-                Отбросить
+                {t("Отбросить")}
               </Button>
             </>
           ) : (
             <Button variant="ghost" onClick={requestClose} disabled={busy}>
-              Отмена
+              {t("Отмена")}
             </Button>
           )}
           <Button
@@ -599,7 +600,7 @@ export function EntryEditor({
             disabled={busy || reading || Boolean(switchTo)}
             aria-busy={busy || reading}
           >
-            {busy ? "Сохраняем…" : isEdit ? (autoSave && canSave ? "Сохранить" : "Применить") : "Создать"}
+            {busy ? t("Сохраняем…") : isEdit ? (autoSave && canSave ? t("Сохранить") : t("Применить")) : t("Создать")}
           </Button>
         </>
       }
@@ -611,7 +612,7 @@ export function EntryEditor({
           </p>
         ) : null}
 
-        <Field label="Название" htmlFor="entry-title" error={errors.title}>
+        <Field label={t("Название")} htmlFor="entry-title" error={errors.title}>
           <Input
             id="entry-title"
             ref={titleRef}
@@ -621,12 +622,12 @@ export function EntryEditor({
             spellCheck={false}
             aria-invalid={errors.title ? "true" : undefined}
             aria-describedby={errors.title ? "entry-title-error" : undefined}
-            placeholder={kind === "server" ? "Например, роутер офиса" : "Например, GitHub"}
+            placeholder={kind === "server" ? t("Например, роутер офиса") : t("Например, GitHub")}
           />
         </Field>
 
         <fieldset>
-          <legend className="mb-1.5 block text-xs font-medium text-muted-foreground">Тип записи</legend>
+          <legend className="mb-1.5 block text-xs font-medium text-muted-foreground">{t("Тип записи")}</legend>
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
             {ENTRY_KINDS.map((definition) => {
               const Icon = kindIcon[definition.id];
@@ -684,15 +685,14 @@ export function EntryEditor({
         {switchTo && (
           <div role="alert" className="space-y-2 rounded-md border border-warning bg-warning/10 p-3 text-xs">
             <p>
-              При смене типа сохранятся логин и пароль первого пользователя. Остальные доступы, дополнительные адреса,
-              ключи, настройки подключения, TOTP пользователей и сроки ротации будут удалены.
+              {t("При смене типа сохранятся логин и пароль первого пользователя. Остальные доступы, дополнительные адреса, ключи, настройки подключения, TOTP пользователей и сроки ротации будут удалены.")}
             </p>
             <div className="flex gap-2">
               <Button size="sm" onClick={() => setSwitchTo(null)}>
-                Отмена смены типа
+                {t("Отмена смены типа")}
               </Button>
               <Button size="sm" variant="destructive" onClick={() => changeKind(switchTo)}>
-                Сменить тип
+                {t("Сменить тип")}
               </Button>
             </div>
           </div>
@@ -717,7 +717,7 @@ export function EntryEditor({
         {kind === "login" ? (
           <>
             <div className="grid gap-4 sm:grid-cols-2">
-              <Field label="Логин" htmlFor="entry-username">
+              <Field label={t("Логин")} htmlFor="entry-username">
                 <Input
                   id="entry-username"
                   value={username}
@@ -727,7 +727,7 @@ export function EntryEditor({
                   placeholder="octocat"
                 />
               </Field>
-              <Field label="Сайт" htmlFor="entry-url">
+              <Field label={t("Сайт")} htmlFor="entry-url">
                 <Input
                   id="entry-url"
                   type="url"
@@ -742,7 +742,7 @@ export function EntryEditor({
             </div>
 
             <Field
-              label="Пароль"
+              label={t("Пароль")}
               htmlFor="entry-password"
               hint={
                 <button
@@ -750,7 +750,7 @@ export function EntryEditor({
                   onClick={() => setGeneratorOpen((current) => !current)}
                   className="text-primary underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
-                  {generatorOpen ? "Скрыть генератор" : "Сгенерировать пароль"}
+                  {generatorOpen ? t("Скрыть генератор") : t("Сгенерировать пароль")}
                 </button>
               }
             >
@@ -767,7 +767,7 @@ export function EntryEditor({
                 <button
                   type="button"
                   onClick={() => setRevealed((current) => !current)}
-                  aria-label={revealed ? "Скрыть пароль" : "Показать пароль"}
+                  aria-label={revealed ? t("Скрыть пароль") : t("Показать пароль")}
                   className="absolute top-1/2 right-1.5 -translate-y-1/2 rounded-sm p-1.5 text-muted-foreground transition-colors duration-100 hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
                   {revealed ? (
@@ -783,7 +783,7 @@ export function EntryEditor({
               <div className="space-y-3 rounded-md border border-border bg-muted/40 p-3">
                 <div className="flex items-center justify-between gap-3">
                   <label htmlFor="generator-length" className="text-xs font-medium">
-                    Длина: <span className="font-mono tabular-nums">{generator.length}</span>
+                    {t("Длина:")} <span className="font-mono tabular-nums">{generator.length}</span>
                   </label>
                   <input
                     id="generator-length"
@@ -796,14 +796,14 @@ export function EntryEditor({
                   />
                 </div>
                 <fieldset className="flex flex-wrap gap-x-4 gap-y-2">
-                  <legend className="sr-only">Наборы символов</legend>
+                  <legend className="sr-only">{t("Наборы символов")}</legend>
                   {(
                     [
                       ["uppercase", "A–Z"],
                       ["lowercase", "a–z"],
                       ["digits", "0–9"],
-                      ["symbols", "Символы"],
-                      ["excludeAmbiguous", "Без похожих"],
+                      ["symbols", t("Символы")],
+                      ["excludeAmbiguous", t("Без похожих")],
                     ] as const
                   ).map(([key, label]) => (
                     <label key={key} className="flex items-center gap-1.5 text-xs">
@@ -819,7 +819,7 @@ export function EntryEditor({
                 </fieldset>
                 <Button variant="secondary" size="sm" onClick={() => void generatePassword()}>
                   <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-                  Сгенерировать
+                  {t("Сгенерировать")}
                 </Button>
               </div>
             ) : null}
@@ -828,7 +828,7 @@ export function EntryEditor({
               label="TOTP"
               htmlFor="entry-totp"
               error={errors.totp}
-              hint="otpauth://-ссылка или секрет Base32. Код появится в карточке записи."
+              hint={t("otpauth://-ссылка или секрет Base32. Код появится в карточке записи.")}
             >
               <Input
                 id="entry-totp"
@@ -847,10 +847,10 @@ export function EntryEditor({
               />
               <Button variant="ghost" size="sm" onClick={() => void generateSecret()}>
                 {confirmTotp
-                  ? "Подтвердить замену секрета TOTP"
+                  ? t("Подтвердить замену секрета TOTP")
                   : totp
-                    ? "Заменить секрет TOTP"
-                    : "Сгенерировать секрет TOTP"}
+                    ? t("Заменить секрет TOTP")
+                    : t("Сгенерировать секрет TOTP")}
               </Button>
             </Field>
           </>
@@ -882,7 +882,7 @@ export function EntryEditor({
         ) : null}
 
         {kind === "server" && (
-          <Field label="TOTP устройства" htmlFor="device-totp" error={errors.totp}>
+          <Field label={t("TOTP устройства")} htmlFor="device-totp" error={errors.totp}>
             <Input
               id="device-totp"
               type="password"
@@ -895,21 +895,21 @@ export function EntryEditor({
         {kind !== "note" && kind !== "server" && (
           <Button size="sm" variant="ghost" onClick={() => setShowSecrets((shown) => !shown)}>
             {showSecrets
-              ? "Скрыть защищённые поля"
+              ? t("Скрыть защищённые поля")
               : kind === "login"
-                ? "Показать секрет TOTP"
-                : "Показать защищённые поля"}
+                ? t("Показать секрет TOTP")
+                : t("Показать защищённые поля")}
           </Button>
         )}
-        <Field label="Заметки" htmlFor="entry-notes">
+        <Field label={t("Заметки")} htmlFor="entry-notes">
           <Textarea id="entry-notes" value={notes} onChange={(event) => setNotes(event.target.value)} rows={4} />
         </Field>
 
         <Field
-          label="Срок действия записи"
+          label={t("Срок действия записи")}
           htmlFor="entry-expiry"
           error={errors.expiry}
-          hint="Без даты срок не ограничен. При смене даты срок истекает в конце выбранного дня по местному времени."
+          hint={t("Без даты срок не ограничен. При смене даты срок истекает в конце выбранного дня по местному времени.")}
         >
           <div className="flex items-center gap-2">
             <Input
@@ -933,13 +933,13 @@ export function EntryEditor({
               disabled={!(expiryDate ?? originalExpiryDate)}
               onClick={() => changeExpiryDate("")}
             >
-              Убрать срок
+              {t("Убрать срок")}
             </Button>
           </div>
         </Field>
 
         <div className="grid gap-4 sm:grid-cols-2">
-          <Field label="Теги" htmlFor="entry-tags" hint="Через запятую">
+          <Field label={t("Теги")} htmlFor="entry-tags" hint={t("Через запятую")}>
             <Input
               id="entry-tags"
               value={tagsText}
@@ -948,7 +948,7 @@ export function EntryEditor({
               placeholder="dev, work"
             />
           </Field>
-          <Field label="Группа" htmlFor="entry-group">
+          <Field label={t("Группа")} htmlFor="entry-group">
             <select
               id="entry-group"
               value={groupId}
@@ -965,29 +965,29 @@ export function EntryEditor({
         </div>
 
         <fieldset className="space-y-2">
-          <legend className="text-xs font-medium text-muted-foreground">Дополнительные поля</legend>
+          <legend className="text-xs font-medium text-muted-foreground">{t("Дополнительные поля")}</legend>
           {customFields.length > 0 ? (
             // Сетка с фиксированными колонками: название, значение, признак скрытого поля.
             <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,1.5fr)_auto_auto] items-center gap-x-2 gap-y-2">
-              <span className="text-xs text-muted-foreground">Название</span>
-              <span className="text-xs text-muted-foreground">Значение</span>
-              <span className="text-xs text-muted-foreground">Скрытое</span>
+              <span className="text-xs text-muted-foreground">{t("Название")}</span>
+              <span className="text-xs text-muted-foreground">{t("Значение")}</span>
+              <span className="text-xs text-muted-foreground">{t("Скрытое")}</span>
               <span aria-hidden="true" />
               {customFields.map((field, index) => (
                 <Fragment key={index}>
                   <Input
                     value={field.key}
                     onChange={(event) => updateField(index, { key: event.target.value })}
-                    aria-label={`Название поля ${index + 1}`}
-                    placeholder="Например: Счёт"
+                    aria-label={t("Название поля {0}", index + 1)}
+                    placeholder={t("Например: Счёт")}
                     spellCheck={false}
                   />
                   <Input
                     value={field.value}
                     onChange={(event) => updateField(index, { value: event.target.value })}
                     type={field.protected || isDeviceSecret(field.key.trim()) ? "password" : "text"}
-                    aria-label={`Значение поля ${index + 1}`}
-                    placeholder="Значение"
+                    aria-label={t("Значение поля {0}", index + 1)}
+                    placeholder={t("Значение")}
                     spellCheck={false}
                   />
                   <label className="flex items-center justify-center px-1">
@@ -996,7 +996,7 @@ export function EntryEditor({
                       checked={field.protected || isDeviceSecret(field.key.trim())}
                       disabled={isDeviceSecret(field.key.trim())}
                       onChange={(event) => updateField(index, { protected: event.target.checked })}
-                      aria-label={`Скрытое поле ${index + 1}`}
+                      aria-label={t("Скрытое поле {0}", index + 1)}
                       className="h-4 w-4 rounded-sm accent-primary"
                     />
                   </label>
@@ -1004,7 +1004,7 @@ export function EntryEditor({
                     variant="ghost"
                     size="icon"
                     onClick={() => setCustomFields((current) => current.filter((_, i) => i !== index))}
-                    aria-label={`Удалить поле ${index + 1}`}
+                    aria-label={t("Удалить поле {0}", index + 1)}
                   >
                     <Trash2 className="h-4 w-4 text-destructive" aria-hidden="true" />
                   </Button>
@@ -1018,7 +1018,7 @@ export function EntryEditor({
             onClick={() => setCustomFields((current) => [...current, { key: "", value: "", protected: false }])}
           >
             <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-            Добавить поле
+            {t("Добавить поле")}
           </Button>
         </fieldset>
       </form>

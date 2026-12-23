@@ -1,0 +1,17 @@
+select.language-select {
+  flex: none;
+  width: auto;
+  min-height: 32px;
+  padding: 3px 2px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 550;
+  border: 0;
+  border-radius: 4px;
+  cursor: pointer;
+}
+select.language-select:hover { background-color: color-mix(in srgb, currentColor 7%, transparent); }
+select.language-select:focus-visible { outline: 2px solid currentColor; outline-offset: 1px; }
+select.language-select option { background: Canvas; color: CanvasText; }

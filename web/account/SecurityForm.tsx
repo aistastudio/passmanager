@@ -1,3 +1,5 @@
+import { accountMessage } from "./message";
+import { t, messageKey } from "../i18n";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import type { Overview, SecurityAction } from "./api";
 
@@ -49,12 +51,12 @@ export function SecurityForm({ email, action, title, onCancel, onUpdated, onSign
         if (data.signedOut) onSignedOut();
         else if (data.refresh) onRefresh();
         else if (data.account) onUpdated(data.account);
-        else if (!data.error) setError("Не удалось подтвердить результат. Обновите страницу.");
+        else if (!data.error) setError(messageKey("Не удалось подтвердить результат. Обновите страницу."));
       };
-      worker.onerror = () => finish("Не удалось подтвердить результат. Проверьте соединение и обновите страницу.");
+      worker.onerror = () => finish(messageKey("Не удалось подтвердить результат. Проверьте соединение и обновите страницу."));
       worker.postMessage({ email, password, register: false, securityAction: action });
     } catch {
-      finish("Не удалось запустить модуль подтверждения. Повторите попытку.");
+      finish(messageKey("Не удалось запустить модуль подтверждения. Повторите попытку."));
     }
   }
 
@@ -63,11 +65,11 @@ export function SecurityForm({ email, action, title, onCancel, onUpdated, onSign
       <h2 id="security-title">{title}</h2>
       <p>
         {action.type === "logoutAll"
-          ? "Вход потребуется заново во всех браузерах, включая этот. Приложения продолжат синхронизацию."
-          : "Отозванные устройства потеряют доступ к облаку. Ранее скачанные файлы останутся на компьютерах."}
+          ? t("Вход потребуется заново во всех браузерах, включая этот. Приложения продолжат синхронизацию.")
+          : t("Отозванные устройства потеряют доступ к облаку. Ранее скачанные файлы останутся на компьютерах.")}
       </p>
       <form method="post" onSubmit={submit} aria-busy={busy}>
-        <label htmlFor="security-password">Подтвердите пароль аккаунта</label>
+        <label htmlFor="security-password">{t("Подтвердите пароль аккаунта")}</label>
         <input
           ref={inputRef}
           required
@@ -79,18 +81,18 @@ export function SecurityForm({ email, action, title, onCancel, onUpdated, onSign
         />
         {error && (
           <>
-            <p role="alert">{error}</p>
+            <p role="alert">{accountMessage(error)}</p>
             <button type="button" className="text-action" onClick={onRefresh}>
-              Обновить страницу
+              {t("Обновить страницу")}
             </button>
           </>
         )}
         <div className="actions">
           <button type="button" className="btn quiet" onClick={onCancel} disabled={busy}>
-            Отмена
+            {t("Отмена")}
           </button>
           <button className="btn danger" disabled={busy}>
-            {busy ? "Подтверждаем…" : "Подтвердить"}
+            {busy ? t("Подтверждаем…") : t("Подтвердить")}
           </button>
         </div>
       </form>

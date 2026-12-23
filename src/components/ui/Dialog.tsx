@@ -1,3 +1,4 @@
+import { t } from "../../i18n";
 import { useEffect, useId, useRef, type ReactNode } from "react";
 import { X } from "lucide-react";
 
@@ -119,7 +120,7 @@ export function Dialog({
             </h2>
             {description ? <p className="mt-1 text-sm text-muted-foreground">{description}</p> : null}
           </div>
-          <Button variant="ghost" size="icon" onClick={requestClose} aria-label="Закрыть" disabled={busy}>
+          <Button variant="ghost" size="icon" onClick={requestClose} aria-label={t("Закрыть")} disabled={busy}>
             <X className="h-4 w-4" aria-hidden="true" />
           </Button>
         </div>
@@ -161,7 +162,7 @@ export function ConfirmDialog({
       footer={
         <>
           <Button variant="ghost" onClick={onClose} disabled={busy}>
-            Отмена
+            {t("Отмена")}
           </Button>
           <Button
             variant={destructive ? "destructive" : "primary"}

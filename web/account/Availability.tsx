@@ -1,3 +1,4 @@
+import { t } from "../i18n";
 import { ArrowRight } from "lucide-react";
 import type { AccountAvailability } from "./api";
 
@@ -7,7 +8,7 @@ export function SignupLink({ availability }: { availability: AccountAvailability
   const open = availability === "open";
   return (
     <a className="btn primary" href={open ? "/account/?register" : "/account/"}>
-      {open ? "Создать аккаунт" : "Войти в кабинет"} <ArrowRight size={18} />
+      {open ? t("Создать аккаунт") : t("Войти в кабинет")} <ArrowRight size={18} />
     </a>
   );
 }
@@ -15,13 +16,13 @@ export function SignupLink({ availability }: { availability: AccountAvailability
 export function AvailabilityNotice({ availability }: { availability: AccountAvailability | null }) {
   const text =
     availability === "closed"
-      ? "Регистрация на этом сервере закрыта. Вход доступен существующим аккаунтам."
+      ? t("Регистрация на этом сервере закрыта. Вход доступен существующим аккаунтам.")
       : availability === "disabled"
-        ? "Личный кабинет отключён администратором."
+        ? t("Личный кабинет отключён администратором.")
         : availability === "maintenance"
-          ? "Сервер на обслуживании. Попробуйте позже."
+          ? t("Сервер на обслуживании. Попробуйте позже.")
           : availability === "unavailable"
-            ? "Не удалось проверить доступность кабинета. Обновите страницу."
+            ? t("Не удалось проверить доступность кабинета. Обновите страницу.")
             : null;
   return text && <p role="status">{text}</p>;
 }

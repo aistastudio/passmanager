@@ -32,6 +32,7 @@ RUN npm install -g pnpm@12.30.1
 COPY package.json pnpm-lock.yaml ./
 COPY admin/package.json admin/pnpm-lock.yaml admin/pnpm-workspace.yaml admin/
 RUN pnpm install --frozen-lockfile && pnpm --dir admin install --frozen-lockfile
+COPY i18n/ i18n/
 COPY admin/ admin/
 RUN pnpm --dir admin build
 COPY tsconfig*.json ./

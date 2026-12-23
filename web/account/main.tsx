@@ -1,3 +1,6 @@
+import { accountMessage } from "./message";
+import { useLanguage, LanguageSelect } from "../../i18n/LanguageSelect";
+import { t, messageKey } from "../i18n";
 import { Engraving } from "../../design/Identity";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
@@ -10,6 +13,7 @@ import { Dashboard } from "./Dashboard";
 const reloadPage = () => window.location.reload();
 
 export function AccountPage({ reload = reloadPage }: { reload?: () => void } = {}) {
+  const language = useLanguage();
   const [account, setAccount] = useState<Overview | null>(null);
   const [open, setOpen] = useState(false);
   const [restored, setRestored] = useState(false);
@@ -18,14 +22,17 @@ export function AccountPage({ reload = reloadPage }: { reload?: () => void } = {
   const [problem, setProblem] = useState("");
   const [leaving, setLeaving] = useState(false);
   const [retryLogout, setRetryLogout] = useState(false);
+  useEffect(() => {
+    if (account || loading || problem || leaving) document.title = t("Личный кабинет — Passmanager");
+  }, [language, account, loading, problem, leaving]);
   const channel = useRef<BroadcastChannel | null>(null);
   async function loadAvailability() {
     const availability = await accountAvailability();
     setOpen(availability === "open");
-    if (availability === "maintenance") setProblem("Сервер на обслуживании.");
-    else if (availability === "disabled") setProblem("Личный кабинет отключён администратором.");
+    if (availability === "maintenance") setProblem(messageKey("Сервер на обслуживании."));
+    else if (availability === "disabled") setProblem(messageKey("Личный кабинет отключён администратором."));
     else if (availability === "unavailable")
-      setProblem("Не удалось проверить доступность кабинета. Повторите попытку.");
+      setProblem(messageKey("Не удалось проверить доступность кабинета. Повторите попытку."));
     else setProblem("");
   }
   useEffect(() => {
@@ -38,7 +45,7 @@ export function AccountPage({ reload = reloadPage }: { reload?: () => void } = {
   useEffect(() => {
     async function load() {
       if (!window.isSecureContext) {
-        setProblem("Для входа откройте сайт через HTTPS.");
+        setProblem(messageKey("Для входа откройте сайт через HTTPS."));
         setLoading(false);
         return;
       }
@@ -52,7 +59,7 @@ export function AccountPage({ reload = reloadPage }: { reload?: () => void } = {
         setAccount(data);
       } catch (e) {
         if (e instanceof ApiError && e.status === 401) await loadAvailability();
-        else setProblem(e instanceof ApiError ? e.message : "Не удалось связаться с сервером.");
+        else setProblem(e instanceof ApiError ? e.message : messageKey("Не удалось связаться с сервером."));
       } finally {
         setLoading(false);
       }
@@ -71,7 +78,7 @@ export function AccountPage({ reload = reloadPage }: { reload?: () => void } = {
     const end = Date.now() + account.expiresIn * 1000;
     let disposed = false;
     let checking = false;
-    const lock = (message = "Сессия истекла. Войдите снова.") => {
+    const lock = (message = messageKey("Сессия истекла. Войдите снова.")) => {
       setAccount(null);
       setNotice(message);
     };
@@ -88,7 +95,7 @@ export function AccountPage({ reload = reloadPage }: { reload?: () => void } = {
         if (!disposed && fresh.email !== email) reload();
       } catch (e) {
         if (!disposed && e instanceof ApiError && (e.status === 401 || e.status === 403)) {
-          lock("Сессия завершена. Войдите снова.");
+          lock(messageKey("Сессия завершена. Войдите снова."));
           void loadAvailability();
         }
       } finally {
@@ -119,10 +126,10 @@ export function AccountPage({ reload = reloadPage }: { reload?: () => void } = {
       await api("/account/api/logout", {});
       channel.current?.postMessage("logout");
       await loadAvailability();
-      setNotice("Вы вышли из аккаунта.");
+      setNotice(messageKey("Вы вышли из аккаунта."));
     } catch {
       setRetryLogout(true);
-      setProblem("Сервер не подтвердил выход. Проверьте соединение и повторите попытку.");
+      setProblem(messageKey("Сервер не подтвердил выход. Проверьте соединение и повторите попытку."));
     } finally {
       setLeaving(false);
     }
@@ -131,14 +138,15 @@ export function AccountPage({ reload = reloadPage }: { reload?: () => void } = {
     <div className="account">
       <header className="wrap between">
         <Brand />
+        <LanguageSelect />
         {account || leaving ? (
           <button disabled={leaving} className="btn quiet" onClick={logout}>
             <LogOut size={17} />
-            Выйти
+            {t("Выйти")}
           </button>
         ) : (
           <a className="link" href="/">
-            <ArrowLeft size={16} /> На главную
+            <ArrowLeft size={16} /> {t("На главную")}
           </a>
         )}
       </header>
@@ -146,13 +154,13 @@ export function AccountPage({ reload = reloadPage }: { reload?: () => void } = {
         {!account && <Engraving />}
         {loading || leaving ? (
           <div role="status" className="login-box skeleton">
-            {leaving ? "Завершаем сеанс…" : "Проверяем сессию…"}
+            {leaving ? t("Завершаем сеанс…") : t("Проверяем сессию…")}
           </div>
         ) : problem ? (
           <div className="login-box">
-            <p role="alert">{problem}</p>
+            <p role="alert">{accountMessage(problem)}</p>
             <button className="btn quiet" onClick={retryLogout ? logout : reload}>
-              Повторить
+              {t("Повторить")}
             </button>
           </div>
         ) : account ? (
@@ -168,7 +176,7 @@ export function AccountPage({ reload = reloadPage }: { reload?: () => void } = {
             onSignedOut={() => {
               channel.current?.postMessage("logout");
               setAccount(null);
-              setNotice("Все веб-сессии завершены.");
+              setNotice(messageKey("Все веб-сессии завершены."));
               void loadAvailability();
             }}
           />

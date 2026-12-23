@@ -1,3 +1,5 @@
+import { backendMessage } from "../../i18n/messages";
+import { t } from "../i18n";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import type { TouchIdStatus, VaultInfo } from "../lib/types";
 import { Button } from "./ui/Button";
@@ -53,7 +55,7 @@ export function PreferencesDialog({
     try {
       localStorage.setItem(key, JSON.stringify(values));
     } catch {
-      setError("Не удалось записать настройки на этом компьютере.");
+      setError(t("Не удалось записать настройки на этом компьютере."));
       return;
     }
     onSave(values);
@@ -62,30 +64,29 @@ export function PreferencesDialog({
   return (
     <Dialog
       open={open}
-      title="Настройки"
-      description="Для всех баз на этом компьютере"
+      title={t("Настройки")}
+      description={t("Для всех баз на этом компьютере")}
       onClose={onClose}
       busy={touchIdBusy}
       footer={
         <>
           <Button variant="ghost" onClick={onClose} disabled={touchIdBusy}>
-            Отмена
+            {t("Отмена")}
           </Button>
           <Button variant="primary" onClick={save} disabled={touchIdBusy}>
-            Применить
+            {t("Применить")}
           </Button>
         </>
       }
     >
       <div className="space-y-5 text-sm">
         <section className="space-y-2 border-b border-border pb-4" aria-labelledby="master-password-heading">
-          <h3 id="master-password-heading" className="font-medium">Мастер-пароль базы</h3>
+          <h3 id="master-password-heading" className="font-medium">{t("Мастер-пароль базы")}</h3>
           <p className="text-xs text-muted-foreground">
-            У каждой базы свой мастер-пароль. Его задают при создании файла. Для существующей базы нужен её текущий
-            пароль. Пароль от личного кабинета используется только для облака.
+            {t("У каждой базы свой мастер-пароль. Его задают при создании файла. Для существующей базы нужен её текущий пароль. Пароль от личного кабинета используется только для облака.")}
           </p>
           <Button size="sm" onClick={onCreateVault} disabled={touchIdBusy}>
-            Создать базу с мастер-паролем
+            {t("Создать базу с мастер-паролем")}
           </Button>
         </section>
         <TouchIdPreferences vaults={vaults} statuses={touchIdStatuses} busy={touchIdBusy} onChange={onChangeTouchId} />
@@ -97,10 +98,9 @@ export function PreferencesDialog({
             onChange={(e) => set({ ...values, autoSave: e.target.checked })}
           />
           <span>
-            Автосохранение на диск
+            {t("Автосохранение на диск")}
             <small className="mt-1 block text-muted-foreground">
-              После подтверждения правки сохраняется вся база KDBX 4.1. Для других версий потребуется отдельное
-              действие.
+              {t("После подтверждения правки сохраняется вся база KDBX 4.1. Для других версий потребуется отдельное действие.")}
             </small>
           </span>
         </label>
@@ -112,17 +112,17 @@ export function PreferencesDialog({
             onChange={(e) => set({ ...values, backgroundSync: e.target.checked })}
           />
           <span>
-            Получать обновления из облака в фоне
+            {t("Получать обновления из облака в фоне")}
             <small className="mt-1 block text-muted-foreground">
-              Только для привязанных баз. После сохранения изменения отправляются в облако и при выключенной опции.
+              {t("Только для привязанных баз. После сохранения изменения отправляются в облако и при выключенной опции.")}
             </small>
           </span>
         </label>
         <div className="space-y-3 border-t border-border pt-4">
           {(
             [
-              ["idleMinutes", "Блокировать при бездействии", idle, "мин"],
-              ["clipboardSeconds", "Очищать скопированный секрет", clipboard, "с"],
+              ["idleMinutes", t("Блокировать при бездействии"), idle, t("мин")],
+              ["clipboardSeconds", t("Очищать скопированный секрет"), clipboard, t("с")],
             ] as const
           ).map(([field, label, choices, unit]) => (
             <label key={field} className="flex items-center justify-between gap-3">
@@ -216,8 +216,7 @@ function TouchIdPreferences({
           Touch ID
         </h3>
         <p className="mt-1 text-xs text-muted-foreground">
-          Для открытой базы достаточно приложить палец. Зашифрованная копия мастер-пароля останется на этом Mac.
-          Включение и отключение вступают в силу сразу.
+          {t("Для открытой базы достаточно приложить палец. Зашифрованная копия мастер-пароля останется на этом Mac. Включение и отключение вступают в силу сразу.")}
         </p>
       </div>
       {supportedVaults.map((vault) => {
@@ -227,18 +226,18 @@ function TouchIdPreferences({
           : vault.name;
         const canEnable = canEnableTouchId(vault, status);
         const state = !status.enabled
-          ? "Выключен"
+          ? t("Выключен")
           : status.available
-            ? "Включён"
-            : "Включён · Touch ID недоступен";
+            ? t("Включён")
+            : t("Включён · Touch ID недоступен");
         const description = !status.available
-          ? status.reason ?? "Touch ID сейчас недоступен."
+          ? backendMessage(status.reason ?? t("Touch ID сейчас недоступен."))
           : !status.enabled && vault.missing
             ? vault.dirty
-              ? "Откройте черновик и сохраните базу через «Сохранить как…»."
-              : "Сначала подключите файл базы заново."
+              ? t("Откройте черновик и сохраните базу через «Сохранить как…».")
+              : t("Сначала подключите файл базы заново.")
             : vault.locked && !status.enabled
-              ? "Введите пароль здесь один раз. База останется заблокированной."
+              ? t("Введите пароль здесь один раз. База останется заблокированной.")
               : null;
         return (
           <div key={vault.id} className="space-y-2 rounded-md border border-border p-3">
@@ -256,20 +255,20 @@ function TouchIdPreferences({
                   type="button"
                   size="sm"
                   disabled={busy}
-                  aria-label={`Отключить Touch ID для ${label}`}
+                  aria-label={t("Отключить Touch ID для {0}", label)}
                   onClick={() => {
                     setConfirming(null);
                     void change(vault.id, { kind: "disable" });
                   }}
                 >
-                  Отключить
+                  {t("Отключить")}
                 </Button>
               ) : (
                 <Button
                   type="button"
                   size="sm"
                   disabled={busy || !canEnable || confirming === vault.id}
-                  aria-label={`Включить Touch ID для ${label}`}
+                  aria-label={t("Включить Touch ID для {0}", label)}
                   onClick={() => {
                     setConfirming(vault.locked ? vault.id : null);
                     setPassword("");
@@ -277,13 +276,13 @@ function TouchIdPreferences({
                     if (!vault.locked) void change(vault.id, { kind: "enable" });
                   }}
                 >
-                  Включить
+                  {t("Включить")}
                 </Button>
               )}
             </div>
             {confirming === vault.id && canConfirm && (
               <form className="space-y-2" onSubmit={confirm}>
-                <Field label="Подтвердите мастер-пароль" htmlFor="touch-id-password">
+                <Field label={t("Подтвердите мастер-пароль")} htmlFor="touch-id-password">
                   <Input
                     id="touch-id-password"
                     type="password"
@@ -306,10 +305,10 @@ function TouchIdPreferences({
                       setPassword("");
                     }}
                   >
-                    Отмена включения
+                    {t("Отмена включения")}
                   </Button>
                   <Button size="sm" type="submit" variant="primary" disabled={busy || !password.length} aria-busy={busy}>
-                    {busy ? "Ожидаем Touch ID…" : "Подтвердить и включить"}
+                    {busy ? t("Ожидаем Touch ID…") : t("Подтвердить и включить")}
                   </Button>
                 </div>
               </form>

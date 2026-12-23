@@ -4,6 +4,9 @@
 !pnpm-lock.yaml
 !tsconfig.json
 !tsconfig.node.json
+!i18n/*.ts
+!i18n/*.tsx
+!i18n/*.css
 !admin/package.json
 !admin/pnpm-lock.yaml
 !admin/pnpm-workspace.yaml
@@ -15,6 +18,7 @@
 !design/*.tsx
 !design/*.css
 !web/*.tsx
+!web/i18n.ts
 !web/*.html
 !web/*.css
 !web/tsconfig.json

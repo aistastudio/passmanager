@@ -1,3 +1,5 @@
+import { protocolLabel } from "../lib/device";
+import { t } from "../i18n";
 import { EntrySymbol } from "./EntrySymbol";
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
 import {
@@ -45,9 +47,9 @@ function isSelectedItem(item: ListItem, selected: Selection | null) {
 }
 
 const quickCopyLabels: Record<QuickField, string> = {
-  username: "Копировать логин",
-  password: "Копировать пароль",
-  totp: "Копировать TOTP",
+  get username() { return t("Копировать логин"); },
+  get password() { return t("Копировать пароль"); },
+  get totp() { return t("Копировать TOTP"); },
 };
 
 function quickCopyFields(item: ListItem): QuickField[] {
@@ -81,12 +83,12 @@ function QuickCopyMenu({
   const sourceId = useId();
   const menuId = useId();
   const { entry, access } = item;
-  const entryTitle = entry.title || "Без названия";
+  const entryTitle = entry.title || t("Без названия");
   const accessLabel =
     access &&
     [
-      access.username || "без логина",
-      [access.protocol, access.port].filter(Boolean).join(" "),
+      access.username || t("без логина"),
+      [protocolLabel(access.protocol), access.port].filter(Boolean).join(" "),
       access.address ?? entry.url,
       access.role,
       access.environment,
@@ -179,9 +181,9 @@ function QuickCopyMenu({
         ref={triggerRef}
         variant="ghost"
         size="icon"
-        aria-label="Быстрое копирование"
+        aria-label={t("Быстрое копирование")}
         aria-describedby={sourceId}
-        title={`Быстрое копирование · ${source}`}
+        title={t("Быстрое копирование · {0}", source)}
         aria-haspopup="menu"
         aria-expanded={open}
         aria-controls={open ? menuId : undefined}
@@ -276,8 +278,8 @@ export function EntryList({
             {loading
               ? "\u00A0"
               : isSearch && items.length >= 300
-                ? "300 результатов · лимит поиска"
-                : `${items.length} ${pluralize(items.length, ["запись", "записи", "записей"])}`}
+                ? t("300 результатов · лимит поиска")
+                : `${items.length} ${pluralize(items.length, [t("запись"), t("записи"), t("записей")])}`}
           </p>
         </div>
         {canCreate ? (
@@ -285,10 +287,10 @@ export function EntryList({
             variant="primary"
             size="sm"
             onClick={onCreate}
-            title={/Mac/.test(navigator.platform) ? "Новая запись (⌘N)" : "Новая запись (Ctrl+N)"}
+            title={/Mac/.test(navigator.platform) ? t("Новая запись (⌘N)") : t("Новая запись (Ctrl+N)")}
           >
             <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-            Новая
+            {t("Новая")}
           </Button>
         ) : null}
       </div>
@@ -311,7 +313,7 @@ export function EntryList({
           </div>
           {canCreate ? (
             <Button variant="secondary" size="sm" onClick={onCreate}>
-              Создать запись
+              {t("Создать запись")}
             </Button>
           ) : null}
         </div>
@@ -339,34 +341,34 @@ export function EntryList({
                   <EntrySymbol kind={entry.kind} title={entry.title} />
                   <div className="flex items-center gap-1.5">
                     <span className="flex-1 truncate text-sm font-semibold" title={entry.title}>
-                      {entry.title || "Без названия"}
+                      {entry.title || t("Без названия")}
                     </span>
                     {entry.favorite === true ? (
                       <Star
                         className="h-3.5 w-3.5 shrink-0 fill-current text-warning"
                         role="img"
-                        aria-label="В избранном"
+                        aria-label={t("В избранном")}
                       />
                     ) : null}
                     {entry.expired ? (
                       <AlertTriangle
                         className="h-3.5 w-3.5 shrink-0 text-warning"
                         role="img"
-                        aria-label="Срок действия истёк"
+                        aria-label={t("Срок действия истёк")}
                       />
                     ) : null}
                     {(access ? access.hasTotp : entry.hasTotp) ? (
                       <ShieldCheck
                         className="h-3.5 w-3.5 shrink-0 text-muted-foreground"
                         role="img"
-                        aria-label="Есть TOTP"
+                        aria-label={t("Есть TOTP")}
                       />
                     ) : null}
                     {entry.attachmentCount > 0 ? (
                       <Paperclip
                         className="h-3.5 w-3.5 shrink-0 text-muted-foreground"
                         role="img"
-                        aria-label="Есть вложения"
+                        aria-label={t("Есть вложения")}
                       />
                     ) : null}
                   </div>
@@ -377,19 +379,19 @@ export function EntryList({
                           className="min-w-0 flex-1 truncate font-medium"
                           title={[access.username, access.role, access.environment].filter(Boolean).join(" · ")}
                         >
-                          {access.username || "без логина"}
+                          {access.username || t("без логина")}
                         </span>
                         <span
                           className="max-w-1/2 shrink-0 truncate rounded-sm bg-background/80 px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground"
-                          title={`${access.protocol} ${access.port}`}
+                          title={`${protocolLabel(access.protocol)} ${access.port}`}
                         >
-                          {access.protocol}
+                          {protocolLabel(access.protocol)}
                           {access.port && ` · ${access.port}`}
                         </span>
                       </div>
                       <div className="mt-0.5 flex items-center gap-1.5 text-xs text-muted-foreground">
                         <span className="max-w-3/5 truncate font-mono" title={access.address ?? entry.url}>
-                          {(access.address ?? entry.url) || "адрес скрыт"}
+                          {(access.address ?? entry.url) || t("адрес скрыт")}
                         </span>
                         <span aria-hidden="true">·</span>
                         <span className="flex-1 truncate" title={item.vaultName}>
@@ -401,17 +403,17 @@ export function EntryList({
                     <div className="mt-0.5 flex items-center gap-1.5 text-xs text-muted-foreground">
                       {entry.kind === "server" ? (
                         <span className="max-w-3/5 truncate font-mono" title={entry.url}>
-                          {entry.url || "без адреса"}
+                          {entry.url || t("без адреса")}
                         </span>
                       ) : (
                         <span className="min-w-0 truncate" title={entry.username}>
-                          {entry.username || "без логина"}
+                          {entry.username || t("без логина")}
                         </span>
                       )}
                       {entry.kind === "server" && (
                         <span className="shrink-0">
                           {entry.accessCount ?? 1}{" "}
-                          {pluralize(entry.accessCount ?? 1, ["доступ", "доступа", "доступов"])}
+                          {pluralize(entry.accessCount ?? 1, [t("доступ"), t("доступа"), t("доступов")])}
                         </span>
                       )}
                       {locationLabel && (

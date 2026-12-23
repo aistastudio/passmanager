@@ -6,6 +6,10 @@ import Foundation
 @main
 struct TouchIDTests {
     static func main() throws {
+        precondition(touchIDReason(english: false, enrolling: true) == "включить Touch ID для базы паролей")
+        precondition(touchIDReason(english: true, enrolling: true) == "enable Touch ID for this vault")
+        precondition(touchIDReason(english: false, enrolling: false) == "открыть базу паролей")
+        precondition(touchIDReason(english: true, enrolling: false) == "unlock your vault")
         let binding = Data("vault identifier".utf8)
         let password = Data("пароль 🔒".utf8)
         let recipient = P256.KeyAgreement.PrivateKey()

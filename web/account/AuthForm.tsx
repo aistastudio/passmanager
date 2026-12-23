@@ -1,3 +1,5 @@
+import { accountMessage } from "./message";
+import { t, messageKey } from "../i18n";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { ArrowRight, Eye, EyeOff, LockKeyhole, Mail, UserPlus } from "lucide-react";
 import { api, ApiError, type Overview } from "./api";
@@ -16,7 +18,7 @@ export function AuthForm({ onSuccess, notice, registrationOpen }: Props) {
   const [email, setEmail] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [info, setInfo] = useState(requested && !registrationOpen ? "Регистрация на этом сервере закрыта." : notice);
+  const [info, setInfo] = useState(requested && !registrationOpen ? messageKey("Регистрация на этом сервере закрыта.") : notice);
   const [visible, show] = useState(false);
   const task = useRef<Worker | null>(null);
   const codeInput = useRef<HTMLInputElement>(null);
@@ -24,13 +26,15 @@ export function AuthForm({ onSuccess, notice, registrationOpen }: Props) {
   const register = mode === "register";
   const verify = mode === "verify";
   const Icon = verify ? Mail : register ? UserPlus : LockKeyhole;
-  const title = verify ? "Подтвердите почту" : register ? "Создать аккаунт" : "Личный кабинет";
+  const title = verify ? t("Подтвердите почту") : register ? t("Создать аккаунт") : t("Личный кабинет");
 
   useEffect(() => () => task.current?.terminate(), []);
   useEffect(() => {
     document.title = title + " — Passmanager";
+  }, [title]);
+  useEffect(() => {
     if (verify) codeInput.current?.focus();
-  }, [title, verify]);
+  }, [verify]);
 
   function change(next: Mode, message = "") {
     setMode(next);
@@ -48,13 +52,13 @@ export function AuthForm({ onSuccess, notice, registrationOpen }: Props) {
       if (code === undefined) {
         await api("/v1/auth/verify/resend", { email });
         if (codeInput.current) codeInput.current.value = "";
-        setInfo("Новый код отправлен. Используйте последнее письмо.");
+        setInfo(messageKey("Новый код отправлен. Используйте последнее письмо."));
       } else {
         await api("/v1/auth/verify", { email, code });
-        change("login", "Почта подтверждена. Войдите с паролем аккаунта.");
+        change("login", messageKey("Почта подтверждена. Войдите с паролем аккаунта."));
       }
     } catch (e) {
-      setError(e instanceof ApiError ? e.message : "Проверьте соединение и повторите попытку.");
+      setError(e instanceof ApiError ? e.message : messageKey("Проверьте соединение и повторите попытку."));
     } finally {
       setBusy(false);
       requestAnimationFrame(() => (codeInput.current ?? passwordInput.current)?.focus());
@@ -71,7 +75,7 @@ export function AuthForm({ onSuccess, notice, registrationOpen }: Props) {
     }
     const input = field("password");
     if (register && input.value !== field("confirm").value) {
-      setError("Пароли не совпадают. Повторите пароль аккаунта.");
+      setError(messageKey("Пароли не совпадают. Повторите пароль аккаунта."));
       field("confirm").select();
       return;
     }
@@ -97,14 +101,14 @@ export function AuthForm({ onSuccess, notice, registrationOpen }: Props) {
         if (data.verify) change("verify");
         if (data.account) {
           history.replaceState(null, "", "/account/");
-          document.title = "Личный кабинет — Passmanager";
+          document.title = t("Личный кабинет — Passmanager");
           onSuccess(data.account);
         }
       };
-      worker.onerror = () => finish("Не удалось загрузить модуль входа. Обновите страницу.");
+      worker.onerror = () => finish(messageKey("Не удалось загрузить модуль входа. Обновите страницу."));
       worker.postMessage({ email: address, password: input.value, register });
     } catch {
-      finish("Не удалось запустить модуль входа. Обновите страницу.");
+      finish(messageKey("Не удалось запустить модуль входа. Обновите страницу."));
     } finally {
       input.value = "";
       if (register) field("confirm").value = "";
@@ -120,18 +124,18 @@ export function AuthForm({ onSuccess, notice, registrationOpen }: Props) {
       <p>
         {verify ? (
           <>
-            Введите шестизначный код из письма на <strong>{email}</strong>. Код действует 15 минут.
+            {t("Введите шестизначный код из письма на")} <strong>{email}</strong>{t(". Код действует 15 минут.")}
           </>
         ) : register ? (
-          "Придумайте отдельный пароль для облака. Мастер-пароль базы оставьте только в приложении."
+          t("Придумайте отдельный пароль для облака. Мастер-пароль базы оставьте только в приложении.")
         ) : (
-          "Войдите с паролем облачного аккаунта. Мастер-пароль базы здесь не нужен."
+          t("Войдите с паролем облачного аккаунта. Мастер-пароль базы здесь не нужен.")
         )}
       </p>
       <form key={mode} onSubmit={submit} method="post" aria-busy={busy}>
         {verify ? (
           <>
-            <label htmlFor="code">Код из письма</label>
+            <label htmlFor="code">{t("Код из письма")}</label>
             <input
               required
               disabled={busy}
@@ -147,7 +151,7 @@ export function AuthForm({ onSuccess, notice, registrationOpen }: Props) {
           </>
         ) : (
           <>
-            <label htmlFor="email">Электронная почта</label>
+            <label htmlFor="email">{t("Электронная почта")}</label>
             <input
               required
               disabled={busy}
@@ -161,7 +165,7 @@ export function AuthForm({ onSuccess, notice, registrationOpen }: Props) {
               maxLength={254}
               placeholder="name@example.com"
             />
-            <label htmlFor="password">Пароль аккаунта</label>
+            <label htmlFor="password">{t("Пароль аккаунта")}</label>
             <div className="password">
               <input
                 required
@@ -180,15 +184,15 @@ export function AuthForm({ onSuccess, notice, registrationOpen }: Props) {
                 type="button"
                 disabled={busy}
                 onClick={() => show(!visible)}
-                aria-label={visible ? "Скрыть пароль" : "Показать пароль"}
+                aria-label={visible ? t("Скрыть пароль") : t("Показать пароль")}
               >
                 {visible ? <EyeOff size={19} /> : <Eye size={19} />}
               </button>
             </div>
             {register && (
               <>
-                <small id="length">Не менее 12 символов</small>
-                <label htmlFor="confirm">Повторите пароль</label>
+                <small id="length">{t("Не менее 12 символов")}</small>
+                <label htmlFor="confirm">{t("Повторите пароль")}</label>
                 <input
                   required
                   disabled={busy}
@@ -201,36 +205,36 @@ export function AuthForm({ onSuccess, notice, registrationOpen }: Props) {
             )}
           </>
         )}
-        {error ? <p role="alert">{error}</p> : info && <p role="status">{info}</p>}
+        {error ? <p role="alert">{accountMessage(error)}</p> : info && <p role="status">{accountMessage(info)}</p>}
         <button className="btn primary" disabled={busy}>
           {busy ? (
             register ? (
-              "Создаём аккаунт…"
+              t("Создаём аккаунт…")
             ) : (
-              "Проверяем данные…"
+              t("Проверяем данные…")
             )
           ) : (
             <>
-              {verify ? "Подтвердить" : register ? "Создать аккаунт" : "Войти"} <ArrowRight size={17} />
+              {verify ? t("Подтвердить") : register ? t("Создать аккаунт") : t("Войти")} <ArrowRight size={17} />
             </>
           )}
         </button>
         {verify && (
           <button className="btn quiet" type="button" disabled={busy} onClick={() => void checkCode()}>
-            Отправить код ещё раз
+            {t("Отправить код ещё раз")}
           </button>
         )}
       </form>
       {verify || register || registrationOpen ? (
         <p className="tip">
-          {verify ? "" : register ? "Уже есть аккаунт? " : "Нет аккаунта? "}
+          {verify ? "" : register ? t("Уже есть аккаунт? ") : t("Нет аккаунта? ")}
           <button
             className="text-action"
             type="button"
             disabled={busy}
             onClick={() => change(verify || register ? "login" : "register")}
           >
-            {verify ? "Вернуться ко входу" : register ? "Войти" : "Создать аккаунт"}
+            {verify ? t("Вернуться ко входу") : register ? t("Войти") : t("Создать аккаунт")}
           </button>
         </p>
       ) : null}

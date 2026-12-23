@@ -1,3 +1,5 @@
+import { getLanguage } from "../../i18n/language";
+import { t } from "../i18n";
 import { SEED_PHRASE_KEY } from "./types";
 
 /**
@@ -32,34 +34,34 @@ export interface EntryKindDefinition {
 const CARD_FIELDS: TypedField[] = [
   {
     key: "Card number",
-    label: "Номер карты",
+    get label() { return t("Номер карты"); },
     placeholder: "4276 3800 0000 0000",
     protected: true,
     format: "cardNumber",
     wide: true,
   },
-  { key: "Expiry", label: "Срок действия", placeholder: "MM/YY", format: "expiry" },
+  { key: "Expiry", get label() { return t("Срок действия"); }, placeholder: "MM/YY", format: "expiry" },
   { key: "CVV", label: "CVV", placeholder: "123", protected: true, format: "cvv" },
-  { key: "Cardholder", label: "Имя владельца", placeholder: "IVAN IVANOV" },
-  { key: "Bank", label: "Банк", placeholder: "Т-Банк" },
+  { key: "Cardholder", get label() { return t("Имя владельца"); }, placeholder: "IVAN IVANOV" },
+  { key: "Bank", get label() { return t("Банк"); }, get placeholder() { return t("Т-Банк"); } },
   { key: "PIN", label: "PIN", placeholder: "1234", protected: true, format: "pin" },
 ];
 
 const ADDRESS_FIELDS: TypedField[] = [
-  { key: "Full name", label: "Имя и фамилия", placeholder: "Иван Иванов", wide: true },
-  { key: "Address line 1", label: "Адрес, строка 1", placeholder: "ул. Тверская, д. 1", wide: true },
-  { key: "Address line 2", label: "Адрес, строка 2", placeholder: "кв. 10", wide: true },
-  { key: "City", label: "Город", placeholder: "Москва" },
-  { key: "State/Region", label: "Область / штат", placeholder: "Московская область" },
-  { key: "Postal code", label: "Почтовый индекс", placeholder: "125009" },
-  { key: "Country", label: "Страна", placeholder: "Россия" },
-  { key: "Phone", label: "Телефон", placeholder: "+7 900 000-00-00" },
+  { key: "Full name", get label() { return t("Имя и фамилия"); }, get placeholder() { return t("Иван Иванов"); }, wide: true },
+  { key: "Address line 1", get label() { return t("Адрес, строка 1"); }, get placeholder() { return t("ул. Тверская, д. 1"); }, wide: true },
+  { key: "Address line 2", get label() { return t("Адрес, строка 2"); }, get placeholder() { return t("кв. 10"); }, wide: true },
+  { key: "City", get label() { return t("Город"); }, get placeholder() { return t("Москва"); } },
+  { key: "State/Region", get label() { return t("Область / штат"); }, get placeholder() { return t("Московская область"); } },
+  { key: "Postal code", get label() { return t("Почтовый индекс"); }, placeholder: "125009" },
+  { key: "Country", get label() { return t("Страна"); }, get placeholder() { return t("Россия"); } },
+  { key: "Phone", get label() { return t("Телефон"); }, placeholder: "+7 900 000-00-00" },
 ];
 
 const CRYPTO_FIELDS: TypedField[] = [
   {
     key: SEED_PHRASE_KEY,
-    label: "Seed-фраза",
+    get label() { return t("Seed-фраза"); },
     placeholder: "witch collapse practice feed shame open despair creek road again ice least",
     protected: true,
     multiline: true,
@@ -68,11 +70,11 @@ const CRYPTO_FIELDS: TypedField[] = [
   },
   {
     key: "Wallet address",
-    label: "Адрес кошелька",
+    get label() { return t("Адрес кошелька"); },
     placeholder: "7EcDhSYGxXyscszYEp35KHN8vvw3svAuLKTzXwCFLtV",
     wide: true,
   },
-  { key: "Derivation path", label: "Путь деривации", placeholder: "m/44'/501'/0'/0'" },
+  { key: "Derivation path", get label() { return t("Путь деривации"); }, placeholder: "m/44'/501'/0'/0'" },
 ];
 
 export const KIND_FIELDS: Record<EntryKind, TypedField[]> = {
@@ -84,13 +86,17 @@ export const KIND_FIELDS: Record<EntryKind, TypedField[]> = {
   note: [],
 };
 
+export function loginKindLabel() {
+  return getLanguage() === "en" ? "Login" : t("Логин");
+}
+
 export const ENTRY_KINDS: EntryKindDefinition[] = [
-  { id: "login", label: "Логин", description: "Сайт, логин, пароль, TOTP", fields: [] },
-  { id: "server", label: "Сервер / сеть", description: "Пользователи и SSH-ключи", fields: [] },
-  { id: "card", label: "Карта", description: "Номер, срок, CVV, PIN", fields: CARD_FIELDS },
-  { id: "address", label: "Адрес", description: "Данные для биллинга", fields: ADDRESS_FIELDS },
-  { id: "crypto", label: "Кошелёк", description: "Seed-фраза и адрес", fields: CRYPTO_FIELDS },
-  { id: "note", label: "Заметка", description: "Только текст", fields: [] },
+  { id: "login", get label() { return loginKindLabel(); }, get description() { return t("Сайт, логин, пароль, TOTP"); }, fields: [] },
+  { id: "server", get label() { return t("Сервер / сеть"); }, get description() { return t("Пользователи и SSH-ключи"); }, fields: [] },
+  { id: "card", get label() { return t("Карта"); }, get description() { return t("Номер, срок, CVV, PIN"); }, fields: CARD_FIELDS },
+  { id: "address", get label() { return t("Адрес"); }, get description() { return t("Данные для биллинга"); }, fields: ADDRESS_FIELDS },
+  { id: "crypto", get label() { return t("Кошелёк"); }, get description() { return t("Seed-фраза и адрес"); }, fields: CRYPTO_FIELDS },
+  { id: "note", get label() { return t("Заметка"); }, get description() { return t("Только текст"); }, fields: [] },
 ];
 
 /** Все поля типизированных записей. */
@@ -161,17 +167,17 @@ export function validateTypedValue(field: TypedField, value: string): string | n
   switch (field.format) {
     case "cardNumber": {
       const digits = value.replace(/\D/g, "");
-      return digits.length >= 13 && digits.length <= 19 ? null : "Номер карты должен содержать от 13 до 19 цифр";
+      return digits.length >= 13 && digits.length <= 19 ? null : t("Номер карты должен содержать от 13 до 19 цифр");
     }
     case "expiry":
-      return /^(0[1-9]|1[0-2])\/\d{2}$/.test(value) ? null : "Срок действия указывается в формате MM/YY";
+      return /^(0[1-9]|1[0-2])\/\d{2}$/.test(value) ? null : t("Срок действия указывается в формате MM/YY");
     case "cvv":
-      return /^\d{3,4}$/.test(value) ? null : "CVV — это 3 или 4 цифры";
+      return /^\d{3,4}$/.test(value) ? null : t("CVV — это 3 или 4 цифры");
     case "pin":
-      return /^\d{4,8}$/.test(value) ? null : "PIN — от 4 до 8 цифр";
+      return /^\d{4,8}$/.test(value) ? null : t("PIN — от 4 до 8 цифр");
     case "seed": {
       const words = value.split(/\s+/).filter(Boolean).length;
-      return [12, 15, 18, 21, 24].includes(words) ? null : "Seed-фраза обычно состоит из 12, 15, 18, 21 или 24 слов";
+      return [12, 15, 18, 21, 24].includes(words) ? null : t("Seed-фраза обычно состоит из 12, 15, 18, 21 или 24 слов");
     }
     default:
       return null;

@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { languageKey } from "../../i18n/language";
 import { AccountPage } from "../account/main";
 import type { Overview } from "../account/api";
 
@@ -112,4 +113,29 @@ test("после сетевой ошибки выхода кабинет скр�
   expect(screen.getByRole("button", { name: "Войти", exact: true })).toBeTruthy();
   expect(fetcher.mock.calls.filter(([url]) => url === "/account/api/logout")).toHaveLength(2);
   expect(channel.postMessage).toHaveBeenCalledExactlyOnceWith("logout");
+});
+
+test("язык кабинета меняется без повторного входа и повторной загрузки данных", async () => {
+  await loggedIn();
+  const requests = fetcher.mock.calls.length;
+  fireEvent.change(screen.getByLabelText("Язык"), { target: { value: "en" } });
+  expect(screen.getByText("Vault 1")).toBeTruthy();
+  expect(screen.getByText("Device 1")).toBeTruthy();
+  expect(screen.getByRole("heading", { name: account.email })).toBeTruthy();
+  expect(fetcher.mock.calls).toHaveLength(requests);
+  fireEvent.change(screen.getByLabelText("Language"), { target: { value: "ru" } });
+});
+
+test("смена языка в соседней вкладке не очищает форму регистрации", async () => {
+  revoked = true;
+  history.replaceState(null, "", "/account/?register");
+  render(<AccountPage reload={vi.fn()} />);
+  const email = await screen.findByLabelText("Электронная почта");
+  fireEvent.change(email, { target: { value: "demo@example.com" } });
+  localStorage.setItem(languageKey, "en");
+  fireEvent(window, new StorageEvent("storage", { key: languageKey, newValue: "en" }));
+  expect(screen.getByLabelText("Email address")).toBe(email);
+  expect(screen.getByDisplayValue("demo@example.com")).toBeTruthy();
+  expect(screen.getByRole("heading", { name: "Create account" })).toBeTruthy();
+  fireEvent.change(screen.getByLabelText("Language"), { target: { value: "ru" } });
 });

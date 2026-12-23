@@ -1,7 +1,10 @@
+import { loginKindLabel } from "../lib/entryTypes";
+import { locale } from "../../i18n/language";
+import { t } from "../i18n";
 import { useEffect, useId, useRef, useState } from "react";
 import { SlidersHorizontal, X } from "lucide-react";
 
-import { PORTS } from "../lib/device";
+import { PORTS, protocolLabel } from "../lib/device";
 import type { SearchFilters, VaultInfo } from "../lib/types";
 import { Button } from "./ui/Button";
 import { Field } from "./ui/Input";
@@ -24,44 +27,44 @@ function filterFields(vaults: VaultInfo[], tags: string[]): FilterField[] {
   return [
     {
       key: "vaultId",
-      label: "База",
-      allLabel: "Все открытые базы",
+      label: t("База"),
+      allLabel: t("Все открытые базы"),
       options: vaults.filter((vault) => !vault.locked).map((vault) => ({ value: vault.id, label: vault.name })),
     },
     {
       key: "kind",
-      label: "Тип записи",
-      allLabel: "Все типы",
+      label: t("Тип записи"),
+      allLabel: t("Все типы"),
       options: [
-        { value: "login", label: "Логин" },
-        { value: "server", label: "Сервер или сетевое устройство" },
-        { value: "card", label: "Банковская карта" },
-        { value: "address", label: "Адрес" },
-        { value: "crypto", label: "Криптокошелёк" },
-        { value: "note", label: "Заметка" },
+        { value: "login", label: loginKindLabel() },
+        { value: "server", label: t("Сервер или сетевое устройство") },
+        { value: "card", label: t("Банковская карта") },
+        { value: "address", label: t("Адрес") },
+        { value: "crypto", label: t("Криптокошелёк") },
+        { value: "note", label: t("Заметка") },
       ],
     },
     {
       key: "tag",
-      label: "Тег",
-      allLabel: "Все теги",
-      options: [...new Set(tags)].sort((a, b) => a.localeCompare(b)).map((tag) => ({ value: tag, label: tag })),
+      label: t("Тег"),
+      allLabel: t("Все теги"),
+      options: [...new Set(tags)].sort((a, b) => a.localeCompare(b, locale())).map((tag) => ({ value: tag, label: tag })),
     },
     {
       key: "protocol",
-      label: "Протокол",
-      allLabel: "Все протоколы",
-      options: Object.keys(PORTS).map((protocol) => ({ value: protocol, label: protocol })),
+      label: t("Протокол"),
+      allLabel: t("Все протоколы"),
+      options: Object.keys(PORTS).map((protocol) => ({ value: protocol, label: protocolLabel(protocol) })),
     },
     {
       key: "expiry",
-      label: "Срок действия",
-      allLabel: "Любой срок",
+      label: t("Срок действия"),
+      allLabel: t("Любой срок"),
       options: [
-        { value: "expired", label: "Истёк" },
-        { value: "soon", label: "Истекает в течение 30 дней" },
-        { value: "valid", label: "Действует" },
-        { value: "none", label: "Без срока" },
+        { value: "expired", label: t("Истёк") },
+        { value: "soon", label: t("Истекает в течение 30 дней") },
+        { value: "valid", label: t("Действует") },
+        { value: "none", label: t("Без срока") },
       ],
     },
   ];
@@ -70,8 +73,8 @@ function filterFields(vaults: VaultInfo[], tags: string[]): FilterField[] {
 function filterLabel(field: FilterField, value: string) {
   const option = field.options.find((option) => option.value === value);
   if (option) return option.label;
-  if (field.key === "vaultId") return "Недоступная база";
-  if (field.key === "tag") return "Недоступный тег";
+  if (field.key === "vaultId") return t("Недоступная база");
+  if (field.key === "tag") return t("Недоступный тег");
   return value;
 }
 
@@ -135,7 +138,7 @@ export function SearchFilterControl({ filters, onFiltersChange, vaults, tags }: 
         className={count ? "border border-primary/40 text-primary" : "border border-input bg-background"}
         aria-expanded={open}
         aria-controls={open ? id : undefined}
-        aria-label={count ? `Фильтры (${count})` : "Фильтры"}
+        aria-label={count ? t("Фильтры ({0})", count) : t("Фильтры")}
         onClick={() => {
           if (open) close();
           else {
@@ -145,7 +148,7 @@ export function SearchFilterControl({ filters, onFiltersChange, vaults, tags }: 
         }}
       >
         <SlidersHorizontal className="h-4 w-4" aria-hidden="true" />
-        Фильтры
+        {t("Фильтры")}
         {count > 0 && (
           <span className="rounded-sm bg-primary px-1.5 py-0.5 text-[10px] leading-none text-primary-foreground">
             {count}
@@ -156,7 +159,7 @@ export function SearchFilterControl({ filters, onFiltersChange, vaults, tags }: 
       {open && (
         <form
           id={id}
-          aria-label="Фильтры поиска"
+          aria-label={t("Фильтры поиска")}
           className="absolute top-full right-0 z-30 mt-2 w-72 rounded-lg border border-border bg-popover shadow-lg"
           onSubmit={(event) => {
             event.preventDefault();
@@ -165,8 +168,8 @@ export function SearchFilterControl({ filters, onFiltersChange, vaults, tags }: 
           }}
         >
           <div className="flex items-center justify-between border-b border-border px-3 py-2">
-            <h2 className="text-sm font-semibold">Фильтры поиска</h2>
-            <Button variant="ghost" size="icon" onClick={close} aria-label="Закрыть фильтры">
+            <h2 className="text-sm font-semibold">{t("Фильтры поиска")}</h2>
+            <Button variant="ghost" size="icon" onClick={close} aria-label={t("Закрыть фильтры")}>
               <X className="h-4 w-4" aria-hidden="true" />
             </Button>
           </div>
@@ -203,10 +206,10 @@ export function SearchFilterControl({ filters, onFiltersChange, vaults, tags }: 
           </div>
           <div className="flex items-center justify-between gap-2 border-t border-border p-3">
             <Button variant="ghost" size="sm" onClick={() => setDraft({})}>
-              Сбросить
+              {t("Сбросить")}
             </Button>
             <Button variant="primary" size="sm" type="submit">
-              Применить
+              {t("Применить")}
             </Button>
           </div>
         </form>
@@ -222,7 +225,7 @@ export function ActiveSearchFilters({ filters, onFiltersChange, vaults, tags }: 
   return (
     <div
       className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-border bg-sidebar px-3 py-1.5"
-      aria-label="Активные фильтры поиска"
+      aria-label={t("Активные фильтры поиска")}
       role="group"
     >
       {active.map((field) => {
@@ -234,7 +237,7 @@ export function ActiveSearchFilters({ filters, onFiltersChange, vaults, tags }: 
             size="sm"
             className="h-6 max-w-64 border border-border px-2"
             title={label}
-            aria-label={`Снять фильтр ${label}`}
+            aria-label={t("Снять фильтр {0}", label)}
             onClick={() => {
               const next = { ...filters };
               delete next[field.key];
@@ -247,7 +250,7 @@ export function ActiveSearchFilters({ filters, onFiltersChange, vaults, tags }: 
         );
       })}
       <Button variant="ghost" size="sm" className="h-6 text-muted-foreground" onClick={() => onFiltersChange({})}>
-        Сбросить фильтры
+        {t("Сбросить фильтры")}
       </Button>
     </div>
   );

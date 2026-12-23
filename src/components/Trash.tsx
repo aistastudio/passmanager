@@ -1,3 +1,4 @@
+import { t } from "../i18n";
 import { useState } from "react";
 import type { GroupDto } from "../lib/types";
 import { Dialog } from "./ui/Dialog";
@@ -17,7 +18,7 @@ export function parentOf(group: GroupDto, id: string): string | undefined {
 function targets(group: GroupDto, path = ""): { id: string; label: string }[] {
   if (group.isRecycleBin) return [];
   return [
-    { id: group.id, label: path || "Корень базы" },
+    { id: group.id, label: path || t("Корень базы") },
     ...group.children.flatMap((child) => targets(child, path ? path + " / " + child.name : child.name)),
   ];
 }
@@ -39,26 +40,26 @@ export function RestoreDialog({
   return (
     <Dialog
       open
-      title={item.kind === "entry" ? "Восстановить запись" : "Восстановить группу"}
+      title={item.kind === "entry" ? t("Восстановить запись") : t("Восстановить группу")}
       onClose={() => {
         if (!busy) onClose();
       }}
       footer={
         <>
           <Button variant="ghost" onClick={onClose} disabled={busy}>
-            Отмена
+            {t("Отмена")}
           </Button>
           <Button variant="primary" onClick={() => onRestore(folder)} disabled={busy}>
-            {busy ? "Восстанавливаем…" : "Восстановить"}
+            {busy ? t("Восстанавливаем…") : t("Восстановить")}
           </Button>
         </>
       }
     >
       <p className="mb-4 break-words text-sm">
-        «{item.name}»{item.kind === "group" && " вместе со всеми вложенными записями"}
+        «{item.name}»{item.kind === "group" && t(" вместе со всеми вложенными записями")}
       </p>
       <label className="block text-sm">
-        Куда восстановить
+        {t("Куда восстановить")}
         <select
           value={folder}
           disabled={busy}

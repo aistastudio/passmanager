@@ -1,3 +1,6 @@
+import { backendMessage } from "../../i18n/messages";
+import { locale } from "../../i18n/language";
+import { t } from "../i18n";
 import {
   Star,
   Clock3,
@@ -45,21 +48,21 @@ interface SidebarProps {
 }
 
 function syncTitle(status: VaultSyncStatus): string {
-  if (status.conflictCopy) return "Конфликт версий";
-  if (status.lastError) return "Ошибка синхронизации";
-  if (status.lastCheckError) return "Проверка не удалась";
-  if (status.localChanged) return "Есть неотправленные изменения";
+  if (status.conflictCopy) return t("Конфликт версий");
+  if (status.lastError) return t("Ошибка синхронизации");
+  if (status.lastCheckError) return t("Проверка не удалась");
+  if (status.localChanged) return t("Есть неотправленные изменения");
   if (status.remoteRevision != null && status.revision != null && status.remoteRevision > status.revision)
-    return "В облаке новая версия";
+    return t("В облаке новая версия");
   const checked = status.lastCheckedAt
-    ? new Date(status.lastCheckedAt).toLocaleString("ru-RU", {
+    ? new Date(status.lastCheckedAt).toLocaleString(locale(), {
         day: "numeric",
         month: "short",
         hour: "2-digit",
         minute: "2-digit",
       })
     : "";
-  return [status.revision ? "Версия " + status.revision : "В облаке", checked && "Проверено " + checked]
+  return [status.revision ? t("Версия ") + status.revision : t("В облаке"), checked && t("Проверено ") + checked]
     .filter(Boolean)
     .join(" · ");
 }
@@ -100,15 +103,15 @@ export function Sidebar({
           )}
         >
           <Layers className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />
-          <span className="flex-1 truncate">Все базы</span>
+          <span className="flex-1 truncate">{t("Все базы")}</span>
           <span className="font-mono text-xs text-muted-foreground tabular-nums">{totalEntries}</span>
         </button>
 
         {(
           [
-            ["favorites", "Избранное", Star],
-            ["recent", "Недавние", Clock3],
-            ["report", "Проверка паролей", ShieldCheck],
+            ["favorites", t("Избранное"), Star],
+            ["recent", t("Недавние"), Clock3],
+            ["report", t("Проверка паролей"), ShieldCheck],
           ] as const
         ).map(([kind, label, Icon]) => (
           <button
@@ -127,7 +130,7 @@ export function Sidebar({
           </button>
         ))}
         <div className="mt-5 mb-2 flex items-center justify-between px-2">
-          <h2 className="text-[11px] font-semibold tracking-wider text-muted-foreground uppercase">Базы</h2>
+          <h2 className="text-[11px] font-semibold tracking-wider text-muted-foreground uppercase">{t("Базы")}</h2>
         </div>
 
         <ul className="space-y-0.5">
@@ -140,7 +143,7 @@ export function Sidebar({
                   type="button"
                   onClick={() => onSelectVault(vault.id)}
                   aria-current={selected ? "true" : undefined}
-                  title={[vault.path, status && syncTitle(status), status?.lastError, status?.lastCheckError]
+                  title={[vault.path, status && syncTitle(status), status?.lastError && backendMessage(status.lastError), status?.lastCheckError && backendMessage(status.lastCheckError)]
                     .filter(Boolean)
                     .join("\n")}
                   className={cn(
@@ -176,8 +179,8 @@ export function Sidebar({
                   {vault.dirty ? (
                     <span
                       className="h-1.5 w-1.5 shrink-0 rounded-full bg-warning"
-                      title="Есть несохранённые изменения"
-                      aria-label="Есть несохранённые изменения"
+                      title={t("Есть несохранённые изменения")}
+                      aria-label={t("Есть несохранённые изменения")}
                     />
                   ) : null}
                   {!vault.locked && vault.entryCount !== null ? (
@@ -187,8 +190,8 @@ export function Sidebar({
                 <button
                   type="button"
                   onClick={() => onRemoveVault(vault.id)}
-                  aria-label={`Убрать «${vault.name}» из списка`}
-                  title="Убрать из списка"
+                  aria-label={t("Убрать «{0}» из списка", vault.name)}
+                  title={t("Убрать из списка")}
                   className="absolute top-1/2 right-1 -translate-y-1/2 rounded-sm p-1 text-muted-foreground opacity-0 transition-opacity duration-100 pointer-events-none group-hover:pointer-events-auto group-hover:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100 hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
                   <X className="h-3.5 w-3.5" aria-hidden="true" />
@@ -201,14 +204,14 @@ export function Sidebar({
         {activeSnapshot ? (
           <>
             <div className="mt-5 mb-2 flex items-center justify-between px-2">
-              <h2 className="text-[11px] font-semibold tracking-wider text-muted-foreground uppercase">Группы</h2>
+              <h2 className="text-[11px] font-semibold tracking-wider text-muted-foreground uppercase">{t("Группы")}</h2>
               <Button
                 variant="ghost"
                 size="icon"
                 className="h-6 w-6"
                 onClick={() => onCreateGroup(activeSnapshot.root.id)}
-                aria-label="Новая группа"
-                title="Новая группа"
+                aria-label={t("Новая группа")}
+                title={t("Новая группа")}
               >
                 <Plus className="h-3.5 w-3.5" aria-hidden="true" />
               </Button>
@@ -275,7 +278,7 @@ function GroupTree({
             className={cn("h-4 w-4 shrink-0", group.isRecycleBin ? "text-muted-foreground" : "text-primary/80")}
             aria-hidden="true"
           />
-          <span className="flex-1 truncate">{isRoot ? "Все записи" : group.isRecycleBin ? "Корзина" : group.name}</span>
+          <span className="flex-1 truncate">{isRoot ? t("Все записи") : group.isRecycleBin ? t("Корзина") : group.name}</span>
           <span className="font-mono text-xs text-muted-foreground tabular-nums">{group.entryCount}</span>
         </button>
         <div className="absolute right-1 flex items-center gap-0.5 opacity-0 transition-opacity duration-100 pointer-events-none group-hover:pointer-events-auto group-hover:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100">
@@ -285,8 +288,8 @@ function GroupTree({
               size="icon"
               className="h-6 w-6"
               onClick={() => onRestore(group)}
-              aria-label={`Восстановить группу «${group.name}»`}
-              title="Восстановить группу"
+              aria-label={t("Восстановить группу «{0}»", group.name)}
+              title={t("Восстановить группу")}
             >
               <Undo2 className="h-3.5 w-3.5" aria-hidden="true" />
             </Button>
@@ -297,8 +300,8 @@ function GroupTree({
               size="icon"
               className="h-6 w-6"
               onClick={() => onCreate(group.id)}
-              aria-label={`Новая подгруппа в «${group.name}»`}
-              title="Новая подгруппа"
+              aria-label={t("Новая подгруппа в «{0}»", group.name)}
+              title={t("Новая подгруппа")}
             >
               <Plus className="h-3.5 w-3.5" aria-hidden="true" />
             </Button>
@@ -310,8 +313,8 @@ function GroupTree({
                 size="icon"
                 className="h-6 w-6"
                 onClick={() => onRename(group.id, group.name)}
-                aria-label={`Переименовать «${group.name}»`}
-                title="Переименовать"
+                aria-label={t("Переименовать «{0}»", group.name)}
+                title={t("Переименовать")}
               >
                 <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
               </Button>
@@ -320,8 +323,8 @@ function GroupTree({
                 size="icon"
                 className="h-6 w-6"
                 onClick={() => onDelete(group.id, group.name)}
-                aria-label={`Удалить «${group.name}»`}
-                title="Удалить"
+                aria-label={t("Удалить «{0}»", group.name)}
+                title={t("Удалить")}
               >
                 <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
               </Button>

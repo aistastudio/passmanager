@@ -1,3 +1,4 @@
+import { messageKey } from "../i18n";
 export interface Overview {
   email: string;
   expiresIn: number;
@@ -32,7 +33,7 @@ export async function api<T = void>(url: string, body?: object): Promise<T> {
     const data = await response.json().catch(() => null);
     throw new ApiError(
       response.status,
-      data?.error?.message || "Сервер не ответил. Повторите попытку.",
+      data?.error?.message || messageKey("Сервер не ответил. Повторите попытку."),
       data?.error?.code,
     );
   }

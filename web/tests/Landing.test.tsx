@@ -37,3 +37,16 @@ test.each(["closed", "maintenance", "disabled", "unavailable"] as const)(
     expect(screen.queryByRole("link", { name: "Войти" }) !== null).toBe(state === "closed");
   },
 );
+
+test("смена языка обновляет описание и FAQ, сохраняя выбор в демо", async () => {
+  vi.mocked(accountAvailability).mockResolvedValue("open");
+  render(<Landing />);
+  await screen.findAllByRole("link", { name: "Создать аккаунт" });
+  fireEvent.click(screen.getByRole("button", { name: /Веб-сервер/ }));
+  fireEvent.change(screen.getByLabelText("Язык"), { target: { value: "en" } });
+  expect(screen.getByRole("button", { name: /Web server/ }).getAttribute("aria-pressed")).toBe("true");
+  expect(screen.getAllByRole("link", { name: "Create account" })[0].getAttribute("href")).toBe("/account/?register");
+  expect(screen.getByText("Where is my data stored?")).toBeTruthy();
+  expect(document.title).toContain("Password manager");
+  fireEvent.change(screen.getByLabelText("Language"), { target: { value: "ru" } });
+});

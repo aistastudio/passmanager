@@ -1,3 +1,4 @@
+import { t } from "../i18n";
 import type { CustomField } from "./types";
 
 export const DEVICE_TYPES = [
@@ -8,7 +9,18 @@ export const DEVICE_TYPES = [
   "Межсетевой экран",
   "Хранилище",
   "Другое",
-];
+] as const;
+
+// These values are stored in KDBX. Only translate their display labels.
+export function deviceTypeLabel(value: string) {
+  const type = DEVICE_TYPES.find((item) => item === value);
+  return type ? t(type) : value;
+}
+
+export function protocolLabel(value: string) {
+  return value === "Другой" ? t("Другой") : value;
+}
+
 export const PORTS: Record<string, string> = {
   SSH: "22",
   HTTPS: "443",
@@ -190,7 +202,7 @@ export function deviceFields(device: Device): CustomField[] {
 
 export function hostError(host: string): string | undefined {
   if (!host.trim() || /[\s@/?#\\]/.test(host.trim()))
-    return "Укажите только IP-адрес или имя хоста без логина, пароля и пути";
+    return t("Укажите только IP-адрес или имя хоста без логина, пароля и пути");
 }
 
 export function addressesError(host: string, addresses: string[]): string | undefined {
@@ -199,7 +211,7 @@ export function addressesError(host: string, addresses: string[]): string | unde
     const invalid = hostError(address);
     if (invalid) return invalid;
     const value = address.trim().toLowerCase();
-    if (seen.has(value)) return "Адреса устройства должны различаться";
+    if (seen.has(value)) return t("Адреса устройства должны различаться");
     seen.add(value);
   }
 }
@@ -207,21 +219,21 @@ export function addressesError(host: string, addresses: string[]): string | unde
 export function totpError(secret: string): string | undefined {
   const value = secret.trim();
   if (value && !value.toLowerCase().startsWith("otpauth://") && !/^[A-Za-z2-7\s-]+$/.test(value))
-    return "Введите otpauth://-ссылку или секрет в формате Base32 (A–Z, 2–7)";
+    return t("Введите otpauth://-ссылку или секрет в формате Base32 (A–Z, 2–7)");
 }
 
 export function accountError(account: Account, addresses?: string[]): string | undefined {
-  if (!account.username.trim()) return "Укажите логин";
+  if (!account.username.trim()) return t("Укажите логин");
   if (!account.port || !/^\d{1,5}$/.test(account.port) || Number(account.port) < 1 || Number(account.port) > 65535)
-    return "Укажите порт от 1 до 65535";
+    return t("Укажите порт от 1 до 65535");
   if (account.keyError) return account.keyError;
   if (!account.password && !account.privateKey)
     return account.protocol === "SSH"
-      ? "Введите пароль или добавьте приватный SSH-ключ"
-      : "Введите пароль пользователя";
-  if (account.passphrase && !account.privateKey) return "Парольная фраза требует SSH-ключа";
+      ? t("Введите пароль или добавьте приватный SSH-ключ")
+      : t("Введите пароль пользователя");
+  if (account.passphrase && !account.privateKey) return t("Парольная фраза требует SSH-ключа");
   if (account.address && addresses && !addresses.includes(account.address))
-    return "Выберите адрес из списка адресов устройства";
+    return t("Выберите адрес из списка адресов устройства");
   if (account.totp) {
     const invalid = totpError(account.totp);
     if (invalid) return invalid;
@@ -233,23 +245,23 @@ export function accountError(account: Account, addresses?: string[]): string | u
       !Number.isFinite(date.getTime()) ||
       date.toISOString().slice(0, 10) !== account.rotateAt
     )
-      return "Укажите дату ротации в формате ГГГГ-ММ-ДД";
+      return t("Укажите дату ротации в формате ГГГГ-ММ-ДД");
   }
 }
 
 export const KEY_LIMIT = 128 * 1024;
 export function importError(value: string): string | undefined {
-  if (new TextEncoder().encode(value).length > KEY_LIMIT) return "Размер ключа превышает 128 КиБ";
-  if (value.includes("\0") || value.includes("\uFFFD")) return "Нужен текстовый ключ в UTF-8";
+  if (new TextEncoder().encode(value).length > KEY_LIMIT) return t("Размер ключа превышает 128 КиБ");
+  if (value.includes("\0") || value.includes("\uFFFD")) return t("Нужен текстовый ключ в UTF-8");
   if (
     !/^-----BEGIN ((?:[A-Z0-9]+ )*PRIVATE KEY)-----\r?\n[\s\S]+\r?\n-----END \1-----$/.test(value.trim()) &&
     !/^PuTTY-User-Key-File-[23]: .+\r?\n[\s\S]+Private-Lines: \d+/.test(value.trim())
   ) {
-    return "Выберите приватный ключ OpenSSH, PEM или PuTTY. Публичный .pub не подходит.";
+    return t("Выберите приватный ключ OpenSSH, PEM или PuTTY. Публичный .pub не подходит.");
   }
 }
 
 export function accessLabel(user: Account) {
-  if (!user.privateKey) return user.password ? "Пароль" : "Нет пароля или ключа";
-  return user.password ? "Пароль и ключ" : "SSH-ключ";
+  if (!user.privateKey) return user.password ? t("Пароль") : t("Нет пароля или ключа");
+  return user.password ? t("Пароль и ключ") : t("SSH-ключ");
 }

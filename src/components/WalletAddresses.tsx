@@ -1,3 +1,4 @@
+import { t } from "../i18n";
 import { useLayoutEffect, useState } from "react";
 import { ChevronDown, ChevronLeft, ChevronRight, Copy } from "lucide-react";
 import { useDisclosure } from "../hooks/useDisclosure";
@@ -35,9 +36,9 @@ function AddressRow({ name, variants, rows }: (typeof groups)[number] & { rows: 
     if (!row) return;
     try {
       await api.copySecret(row.address, 0);
-      toast.push({ title: "Адрес скопирован", description: name, variant: "success" });
+      toast.push({ title: t("Адрес скопирован"), description: name, variant: "success" });
     } catch {
-      toast.push({ title: "Не удалось скопировать адрес", variant: "error" });
+      toast.push({ title: t("Не удалось скопировать адрес"), variant: "error" });
     }
   };
 
@@ -48,7 +49,7 @@ function AddressRow({ name, variants, rows }: (typeof groups)[number] & { rows: 
         {variants.length > 1 ? (
           <select
             className="max-w-full rounded border border-input bg-background px-1 py-0.5 text-xs"
-            aria-label={`Вариант пути для ${name}`}
+            aria-label={t("Вариант пути для {0}", name)}
             value={variant}
             onChange={(event) => setVariant(event.target.value as Variant)}
           >
@@ -61,7 +62,7 @@ function AddressRow({ name, variants, rows }: (typeof groups)[number] & { rows: 
         {row ? (
           <>
             <code className="min-w-0 text-xs break-all select-text">{row.address}</code>
-            <Button size="icon" variant="ghost" aria-label={`Скопировать адрес ${name}`} onClick={() => void copy()}>
+            <Button size="icon" variant="ghost" aria-label={t("Скопировать адрес {0}", name)} onClick={() => void copy()}>
               <Copy className="h-3.5 w-3.5" aria-hidden="true" />
             </Button>
           </>
@@ -100,10 +101,10 @@ export function WalletAddresses({ phrase, auto = false }: { phrase: string; auto
         const code = isAppError(cause) ? cause.code : "";
         // Никогда не выводим текст неожиданной ошибки IPC с параметрами команды.
         setError(code === "invalid_mnemonic"
-          ? "Фраза не прошла проверку BIP-39. Проверьте слова и порядок. Запись можно сохранить без справки."
+          ? t("Фраза не прошла проверку BIP-39. Проверьте слова и порядок. Запись можно сохранить без справки.")
           : code === "desktop_only"
-            ? "Расчёт адресов доступен в приложении для компьютера."
-            : "Не удалось рассчитать адреса. Сверните справку и попробуйте снова.");
+            ? t("Расчёт адресов доступен в приложении для компьютера.")
+            : t("Не удалось рассчитать адреса. Сверните справку и попробуйте снова."));
       }
     }, 300);
     return () => {
@@ -114,19 +115,19 @@ export function WalletAddresses({ phrase, auto = false }: { phrase: string; auto
 
   if (!complete) return null;
   return (
-    <section className="mt-2 min-w-0 rounded-lg border border-border bg-card sm:col-span-2" aria-label="Адреса кошелька">
+    <section className="mt-2 min-w-0 rounded-lg border border-border bg-card sm:col-span-2" aria-label={t("Адреса кошелька")}>
       <div className="flex flex-wrap items-center justify-between gap-1 px-2 py-1">
         <Button variant="ghost" size="sm" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
           <ChevronDown className={expanded ? "h-4 w-4" : "h-4 w-4 -rotate-90"} aria-hidden="true" />
-          Адреса кошелька
+          {t("Адреса кошелька")}
         </Button>
         {expanded && !error && (
           <div className="flex items-center gap-1 text-xs tabular-nums">
-            <Button size="icon" variant="ghost" aria-label="Предыдущий индекс" disabled={!index} onClick={() => setIndex(index - 1)}>
+            <Button size="icon" variant="ghost" aria-label={t("Предыдущий индекс")} disabled={!index} onClick={() => setIndex(index - 1)}>
               <ChevronLeft className="h-4 w-4" aria-hidden="true" />
             </Button>
-            <span aria-live="polite">Индекс {index}</span>
-            <Button size="icon" variant="ghost" aria-label="Следующий индекс" disabled={index >= 0x7fffffff} onClick={() => setIndex(index + 1)}>
+            <span aria-live="polite">{t("Индекс")} {index}</span>
+            <Button size="icon" variant="ghost" aria-label={t("Следующий индекс")} disabled={index >= 0x7fffffff} onClick={() => setIndex(index + 1)}>
               <ChevronRight className="h-4 w-4" aria-hidden="true" />
             </Button>
           </div>
@@ -137,15 +138,14 @@ export function WalletAddresses({ phrase, auto = false }: { phrase: string; auto
       ) : (
         <>
           <p className="px-3 pb-2 text-xs leading-relaxed text-muted-foreground">
-            BIP-39 без дополнительной парольной фразы. Индекс 0 — первый адрес.
-            Для Ethereum, BNB Chain, Base, Polygon и Arbitrum адрес общий.
+            {t("BIP-39 без дополнительной парольной фразы. Индекс 0 — первый адрес. Для Ethereum, BNB Chain, Base, Polygon и Arbitrum адрес общий.")}
           </p>
           <ul className="divide-y divide-border border-y border-border" aria-busy={!rows.length}>
             {groups.map((group) => <AddressRow key={group.name} {...group} rows={rows} />)}
-            {!rows.length && <li role="status" className="sr-only">Рассчитываем адреса…</li>}
+            {!rows.length && <li role="status" className="sr-only">{t("Рассчитываем адреса…")}</li>}
           </ul>
           <p className="px-3 py-2 text-xs text-muted-foreground">
-            Только для сверки. Проверьте сеть, путь и адрес в исходном кошельке перед переводом.
+            {t("Только для сверки. Проверьте сеть, путь и адрес в исходном кошельке перед переводом.")}
           </p>
         </>
       ))}

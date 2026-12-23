@@ -1,3 +1,7 @@
+import { backendMessage } from "../../i18n/messages";
+import { useLanguage, LanguageSelect } from "../../i18n/LanguageSelect";
+import { locale } from "../../i18n/language";
+import { t } from "./i18n";
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 
 // --- Обмен с сервером ---
@@ -10,7 +14,7 @@ async function api<T>(path: string, init?: RequestInit): Promise<T> {
   });
   if (!response.ok) {
     const body = (await response.json().catch(() => null)) as { error?: { message?: string } } | null;
-    throw new Error(body?.error?.message ?? `Ошибка ${response.status}`);
+    throw new Error(body?.error?.message ?? t("Ошибка {0}", response.status));
   }
   return response.status === 204 ? (undefined as T) : ((await response.json()) as T);
 }
@@ -144,29 +148,29 @@ interface AuditRow {
 }
 
 const RANK = { viewer: 0, operator: 1, admin: 2 } as const;
-const QUOTA_FIELDS: [keyof Quotas, string][] = [
-  ["maxDevices", "Устройств"],
-  ["maxVaults", "Баз"],
-  ["maxVaultBytes", "Размер базы, байт"],
-  ["maxRevisions", "Ревизий"],
-  ["retentionDays", "Срок хранения, дней"],
+const quotaFields = (): [keyof Quotas, string][] => [
+  ["maxDevices", t("Устройств")],
+  ["maxVaults", t("Баз")],
+  ["maxVaultBytes", t("Размер базы, байт")],
+  ["maxRevisions", t("Ревизий")],
+  ["retentionDays", t("Срок хранения, дней")],
 ];
 
 function bytes(value: number): string {
-  if (value < 1024) return `${value} Б`;
-  if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} КБ`;
-  if (value < 1024 ** 3) return `${(value / 1024 ** 2).toFixed(1)} МБ`;
-  return `${(value / 1024 ** 3).toFixed(2)} ГБ`;
+  if (value < 1024) return t("{0} Б", value);
+  if (value < 1024 * 1024) return t("{0} КБ", (value / 1024).toFixed(1));
+  if (value < 1024 ** 3) return t("{0} МБ", (value / 1024 ** 2).toFixed(1));
+  return t("{0} ГБ", (value / 1024 ** 3).toFixed(2));
 }
 
 function date(value: string | null): string {
-  return value ? new Date(value).toLocaleString("ru-RU") : "—";
+  return value ? new Date(value).toLocaleString(locale()) : "—";
 }
 
 function useError(): [string | null, (cause: unknown) => void, () => void] {
   const [error, setError] = useState<string | null>(null);
   const show = useCallback((cause: unknown) => setError(cause instanceof Error ? cause.message : String(cause)), []);
-  return [error, show, () => setError(null)];
+  return [error && backendMessage(error), show, () => setError(null)];
 }
 
 // --- Вход и регистрация ---
@@ -188,7 +192,7 @@ function LoginScreen({ onDone }: { onDone: () => Promise<void> }) {
       const credential = (await navigator.credentials.get({
         publicKey: requestOptions(challenge),
       })) as PublicKeyCredential | null;
-      if (!credential) throw new Error("Вход отменён");
+      if (!credential) throw new Error(t("Вход отменён"));
       await api("auth/login/finish", {
         method: "POST",
         body: JSON.stringify({ email, credential: credentialToJson(credential) }),
@@ -205,20 +209,21 @@ function LoginScreen({ onDone }: { onDone: () => Promise<void> }) {
     <div className="center">
       <form className="card stack" onSubmit={(event) => void login(event)}>
         <div>
+          <LanguageSelect />
           <h1>Passmanager Sync</h1>
-          <p>Вход в админ-панель по passkey.</p>
+          <p>{t("Вход в админ-панель по passkey.")}</p>
         </div>
         {error ? <div className="error">{error}</div> : null}
         <input
           type="email"
           value={email}
           onChange={(e) => setEmail(e.target.value)}
-          placeholder="Почта администратора"
+          placeholder={t("Почта администратора")}
           required
           autoFocus
         />
         <button className="primary" type="submit" disabled={busy}>
-          {busy ? "Ожидаем passkey…" : "Войти по passkey"}
+          {busy ? t("Ожидаем passkey…") : t("Войти по passkey")}
         </button>
       </form>
     </div>
@@ -240,7 +245,7 @@ function RegisterScreen({ token, onDone }: { token: string; onDone: () => void }
       const credential = (await navigator.credentials.create({
         publicKey: creationOptions(challenge),
       })) as PublicKeyCredential | null;
-      if (!credential) throw new Error("Регистрация отменена");
+      if (!credential) throw new Error(t("Регистрация отменена"));
       await api("auth/register/finish", {
         method: "POST",
         body: JSON.stringify({ token, credential: credentialToJson(credential) }),
@@ -257,17 +262,18 @@ function RegisterScreen({ token, onDone }: { token: string; onDone: () => void }
     <div className="center">
       <div className="card stack">
         <div>
-          <h1>Регистрация passkey</h1>
-          <p>Одноразовый токен действует 24 часа.</p>
+          <LanguageSelect />
+          <h1>{t("Регистрация passkey")}</h1>
+          <p>{t("Одноразовый токен действует 24 часа.")}</p>
         </div>
         {error ? <div className="error">{error}</div> : null}
         {done ? (
           <button className="primary" onClick={onDone}>
-            Passkey зарегистрирован — перейти ко входу
+            {t("Passkey зарегистрирован — перейти ко входу")}
           </button>
         ) : (
           <button className="primary" onClick={() => void register()} disabled={busy}>
-            {busy ? "Ожидаем passkey…" : "Создать passkey"}
+            {busy ? t("Ожидаем passkey…") : t("Создать passkey")}
           </button>
         )}
       </div>
@@ -293,50 +299,50 @@ function StatsTab() {
     api<Stats>("stats").then(setStats).catch(showError);
   }, [showError]);
   if (error) return <div className="error">{error}</div>;
-  if (!stats) return <p className="muted">Загрузка…</p>;
+  if (!stats) return <p className="muted">{t("Загрузка…")}</p>;
 
   return (
     <>
       <section>
-        <h2>Пользователи</h2>
+        <h2>{t("Пользователи")}</h2>
         <div className="cards">
-          <Stat label="всего" value={stats.users.total} />
-          <Stat label="новых за 7 дней" value={stats.users.new7d} />
-          <Stat label="новых за 30 дней" value={stats.users.new30d} />
-          <Stat label="активных за 30 дней" value={stats.users.active30d} />
-          <Stat label="заблокировано" value={stats.users.blocked} />
+          <Stat label={t("всего")} value={stats.users.total} />
+          <Stat label={t("новых за 7 дней")} value={stats.users.new7d} />
+          <Stat label={t("новых за 30 дней")} value={stats.users.new30d} />
+          <Stat label={t("активных за 30 дней")} value={stats.users.active30d} />
+          <Stat label={t("заблокировано")} value={stats.users.blocked} />
         </div>
       </section>
       <section>
-        <h2>Устройства</h2>
+        <h2>{t("Устройства")}</h2>
         <div className="cards">
-          <Stat label="всего" value={stats.devices.total} />
-          <Stat label="активных" value={stats.devices.active} />
-          <Stat label="отозвано" value={stats.devices.revoked} />
+          <Stat label={t("всего")} value={stats.devices.total} />
+          <Stat label={t("активных")} value={stats.devices.active} />
+          <Stat label={t("отозвано")} value={stats.devices.revoked} />
           {stats.devices.byPlatform.map(([platform, count]) => (
-            <Stat key={platform || "unknown"} label={platform || "не указана"} value={count} />
+            <Stat key={platform || "unknown"} label={platform || t("не указана")} value={count} />
           ))}
         </div>
       </section>
       <section>
-        <h2>Базы и хранилище</h2>
+        <h2>{t("Базы и хранилище")}</h2>
         <div className="cards">
-          <Stat label="баз" value={stats.storage.vaults} />
-          <Stat label="ревизий" value={stats.storage.revisions} />
-          <Stat label="занято" value={bytes(stats.storage.bytes)} />
-          <Stat label="прирост за 7 дней" value={bytes(stats.storage.bytes7d)} />
+          <Stat label={t("баз")} value={stats.storage.vaults} />
+          <Stat label={t("ревизий")} value={stats.storage.revisions} />
+          <Stat label={t("занято")} value={bytes(stats.storage.bytes)} />
+          <Stat label={t("прирост за 7 дней")} value={bytes(stats.storage.bytes7d)} />
         </div>
       </section>
       <section>
-        <h2>Надёжность за 30 дней</h2>
+        <h2>{t("Надёжность за 30 дней")}</h2>
         <div className="cards">
-          <Stat label="отправок ревизий" value={stats.reliability.uploads30d} />
-          <Stat label="конфликтов" value={stats.reliability.conflicts30d} />
-          <Stat label="неудачных входов" value={stats.reliability.failedLogins30d} />
+          <Stat label={t("отправок ревизий")} value={stats.reliability.uploads30d} />
+          <Stat label={t("конфликтов")} value={stats.reliability.conflicts30d} />
+          <Stat label={t("неудачных входов")} value={stats.reliability.failedLogins30d} />
         </div>
       </section>
       <section>
-        <h2>Тарифы {stats.plansEnabled ? "" : "(выключены: действует план по умолчанию)"}</h2>
+        <h2>{t("Тарифы")} {stats.plansEnabled ? "" : t("(выключены: действует план по умолчанию)")}</h2>
         <div className="cards">
           {stats.plans.map((plan) => (
             <Stat key={plan.plan} label={plan.plan} value={plan.users} />
@@ -344,18 +350,18 @@ function StatsTab() {
         </div>
       </section>
       <section>
-        <h2>Трафик за 14 дней</h2>
+        <h2>{t("Трафик за 14 дней")}</h2>
         {stats.traffic.length === 0 ? (
-          <p className="muted">Данных пока нет.</p>
+          <p className="muted">{t("Данных пока нет.")}</p>
         ) : (
           <table>
             <thead>
               <tr>
-                <th>День</th>
-                <th>Отправок</th>
-                <th>Скачиваний</th>
-                <th>Принято</th>
-                <th>Отдано</th>
+                <th>{t("День")}</th>
+                <th>{t("Отправок")}</th>
+                <th>{t("Скачиваний")}</th>
+                <th>{t("Принято")}</th>
+                <th>{t("Отдано")}</th>
               </tr>
             </thead>
             <tbody>
@@ -402,7 +408,7 @@ export function ConfigTab({ me, plans }: { me: Me; plans: Plan[] }) {
   };
 
   if (error) return <div className="error">{error}</div>;
-  if (!settings) return <p className="muted">Загрузка…</p>;
+  if (!settings) return <p className="muted">{t("Загрузка…")}</p>;
 
   const feature = (key: keyof Settings["features"], label: string) => (
     <label className="check" key={key}>
@@ -413,24 +419,24 @@ export function ConfigTab({ me, plans }: { me: Me; plans: Plan[] }) {
 
   return (
     <section className="stack">
-      <h2>Конфигурация сервера</h2>
+      <h2>{t("Конфигурация сервера")}</h2>
       <div className="form-grid">
         <label className="field">
-          Регистрация
+          {t("Регистрация")}
           <select
             value={settings.registration}
             disabled={!canEdit}
             onChange={(e) => setSettings({ ...settings, registration: e.target.value as Settings["registration"] })}
           >
-            <option value="open">Открыта</option>
+            <option value="open">{t("Открыта")}</option>
             <option value="invite" disabled>
-              По приглашениям (пока недоступно)
+              {t("По приглашениям (пока недоступно)")}
             </option>
-            <option value="closed">Закрыта</option>
+            <option value="closed">{t("Закрыта")}</option>
           </select>
         </label>
         <label className="field">
-          План по умолчанию (когда тарифы выключены)
+          {t("План по умолчанию (когда тарифы выключены)")}
           <select
             value={settings.defaultPlan}
             disabled={!canEdit}
@@ -444,7 +450,7 @@ export function ConfigTab({ me, plans }: { me: Me; plans: Plan[] }) {
           </select>
         </label>
         <label className="field">
-          Лимит попыток входа в минуту
+          {t("Лимит попыток входа в минуту")}
           <input
             type="number"
             min={1}
@@ -459,7 +465,7 @@ export function ConfigTab({ me, plans }: { me: Me; plans: Plan[] }) {
           />
         </label>
         <label className="field">
-          Лимит загрузок в минуту
+          {t("Лимит загрузок в минуту")}
           <input
             type="number"
             min={1}
@@ -482,7 +488,7 @@ export function ConfigTab({ me, plans }: { me: Me; plans: Plan[] }) {
             disabled={!canEdit}
             onChange={(e) => setSettings({ ...settings, plansEnabled: e.target.checked })}
           />
-          Тарифы включены
+          {t("Тарифы включены")}
         </label>
         <label className="check">
           <input
@@ -491,7 +497,7 @@ export function ConfigTab({ me, plans }: { me: Me; plans: Plan[] }) {
             disabled={!canEdit}
             onChange={(e) => setSettings({ ...settings, emailVerification: e.target.checked })}
           />
-          Подтверждение почты
+          {t("Подтверждение почты")}
         </label>
         <label className="check">
           <input
@@ -500,7 +506,7 @@ export function ConfigTab({ me, plans }: { me: Me; plans: Plan[] }) {
             disabled={!canEdit}
             onChange={(e) => setSettings({ ...settings, maintenance: e.target.checked })}
           />
-          Режим обслуживания
+          {t("Режим обслуживания")}
         </label>
         <label className="check">
           <input
@@ -509,24 +515,24 @@ export function ConfigTab({ me, plans }: { me: Me; plans: Plan[] }) {
             disabled={!canEdit || busy}
             onChange={(e) => setSettings({ ...settings, features: { ...settings.features, webUi: e.target.checked } })}
           />
-          Веб-кабинет (вход и регистрация на сайте)
+          {t("Веб-кабинет (вход и регистрация на сайте)")}
         </label>
       </div>
       <div className="row">
-        <p>Планируемые функции аккаунтов (пока недоступны)</p>
-        {feature("passkeyLogin", "Вход по passkey")}
-        {feature("mobileSync", "Мобильная синхронизация")}
-        {feature("twoFactor", "Второй фактор")}
+        <p>{t("Планируемые функции аккаунтов (пока недоступны)")}</p>
+        {feature("passkeyLogin", t("Вход по passkey"))}
+        {feature("mobileSync", t("Мобильная синхронизация"))}
+        {feature("twoFactor", t("Второй фактор"))}
       </div>
       {canEdit ? (
         <div className="row">
           <button className="primary" onClick={() => void save()} disabled={busy}>
-            {busy ? "Сохраняем…" : "Сохранить"}
+            {busy ? t("Сохраняем…") : t("Сохранить")}
           </button>
-          {saved ? <span className="muted">Сохранено</span> : null}
+          {saved ? <span className="muted">{t("Сохранено")}</span> : null}
         </div>
       ) : (
-        <p className="muted">Роль «наблюдатель»: доступен только просмотр.</p>
+        <p className="muted">{t("Роль «наблюдатель»: доступен только просмотр.")}</p>
       )}
     </section>
   );
@@ -548,13 +554,13 @@ function PlansTab({ me, plans, onChanged }: { me: Me; plans: Plan[]; onChanged: 
 
   return (
     <section className="stack">
-      <h2>Планы и квоты (0 — без ограничения)</h2>
+      <h2>{t("Планы и квоты (0 — без ограничения)")}</h2>
       {error ? <div className="error">{error}</div> : null}
       {plans.map((plan) => (
         <div key={plan.id} className="stack">
           <b>{plan.name}</b>
           <div className="quotas">
-            {QUOTA_FIELDS.map(([field, label]) => (
+            {quotaFields().map(([field, label]) => (
               <label className="field" key={field}>
                 {label}
                 <input
@@ -572,7 +578,7 @@ function PlansTab({ me, plans, onChanged }: { me: Me; plans: Plan[]; onChanged: 
           </div>
         </div>
       ))}
-      {canEdit ? null : <p className="muted">Изменять планы может только администратор.</p>}
+      {canEdit ? null : <p className="muted">{t("Изменять планы может только администратор.")}</p>}
     </section>
   );
 }
@@ -611,7 +617,7 @@ export function UsersTab({ me, plans }: { me: Me; plans: Plan[] }) {
     if (
       deleting ||
       !window.confirm(
-        `Удалить аккаунт ${user.id}? Баз — ${user.vaults}. Все базы и их ревизии будут удалены безвозвратно.`,
+        t("Удалить аккаунт {0}? Баз — {1}. Все базы и их ревизии будут удалены безвозвратно.", user.id, user.vaults),
       )
     )
       return;
@@ -623,11 +629,11 @@ export function UsersTab({ me, plans }: { me: Me; plans: Plan[] }) {
     }
   };
 
-  if (!canEdit) return <p className="muted">Раздел доступен только администратору.</p>;
+  if (!canEdit) return <p className="muted">{t("Раздел доступен только администратору.")}</p>;
 
   return (
     <section className="stack">
-      <h2>Пользователи</h2>
+      <h2>{t("Пользователи")}</h2>
       {error ? <div className="error">{error}</div> : null}
       <form
         className="row"
@@ -640,21 +646,21 @@ export function UsersTab({ me, plans }: { me: Me; plans: Plan[] }) {
           type="email"
           value={search}
           onChange={(e) => setSearch(e.target.value)}
-          placeholder="Почта пользователя"
+          placeholder={t("Почта пользователя")}
         />
-        <button type="submit">Найти</button>
-        <span className="muted">Поиск идёт по хешу почты: сам адрес администратору не показывается.</span>
+        <button type="submit">{t("Найти")}</button>
+        <span className="muted">{t("Поиск идёт по хешу почты: сам адрес администратору не показывается.")}</span>
       </form>
       <table>
         <thead>
           <tr>
-            <th>Аккаунт</th>
-            <th>Статус</th>
-            <th>План</th>
-            <th>Базы</th>
-            <th>Устройства</th>
-            <th>Занято</th>
-            <th>Создан</th>
+            <th>{t("Аккаунт")}</th>
+            <th>{t("Статус")}</th>
+            <th>{t("План")}</th>
+            <th>{t("Базы")}</th>
+            <th>{t("Устройства")}</th>
+            <th>{t("Занято")}</th>
+            <th>{t("Создан")}</th>
             <th />
           </tr>
         </thead>
@@ -663,9 +669,9 @@ export function UsersTab({ me, plans }: { me: Me; plans: Plan[] }) {
             <tr key={user.id}>
               <td>
                 <code>{user.id.slice(0, 8)}</code>
-                {user.emailVerified ? null : <span className="muted"> · почта не подтверждена</span>}
+                {user.emailVerified ? null : <span className="muted"> {t("· почта не подтверждена")}</span>}
               </td>
-              <td>{user.status === "blocked" ? "заблокирован" : "активен"}</td>
+              <td>{user.status === "blocked" ? t("заблокирован") : t("активен")}</td>
               <td>
                 <select
                   value={user.plan}
@@ -684,19 +690,19 @@ export function UsersTab({ me, plans }: { me: Me; plans: Plan[] }) {
               <td>{date(user.createdAt)}</td>
               <td className="actions">
                 {user.status === "blocked" ? (
-                  <button onClick={() => void act(`users/${user.id}/unblock`, "POST")}>Разблокировать</button>
+                  <button onClick={() => void act(`users/${user.id}/unblock`, "POST")}>{t("Разблокировать")}</button>
                 ) : (
-                  <button onClick={() => void act(`users/${user.id}/block`, "POST")}>Заблокировать</button>
+                  <button onClick={() => void act(`users/${user.id}/block`, "POST")}>{t("Заблокировать")}</button>
                 )}
                 <button className="danger" disabled={deleting} onClick={() => void remove(user)}>
-                  Удалить
+                  {t("Удалить")}
                 </button>
               </td>
             </tr>
           ))}
         </tbody>
       </table>
-      {users.length === 0 ? <p className="muted">Ничего не найдено.</p> : null}
+      {users.length === 0 ? <p className="muted">{t("Ничего не найдено.")}</p> : null}
     </section>
   );
 }
@@ -710,14 +716,14 @@ function AuditTab() {
   if (error) return <div className="error">{error}</div>;
   return (
     <section>
-      <h2>Журнал действий администраторов</h2>
+      <h2>{t("Журнал действий администраторов")}</h2>
       <table>
         <thead>
           <tr>
-            <th>Время</th>
-            <th>Администратор</th>
-            <th>Действие</th>
-            <th>Параметры</th>
+            <th>{t("Время")}</th>
+            <th>{t("Администратор")}</th>
+            <th>{t("Действие")}</th>
+            <th>{t("Параметры")}</th>
           </tr>
         </thead>
         <tbody>
@@ -738,15 +744,19 @@ function AuditTab() {
 }
 
 type Tab = "stats" | "config" | "plans" | "users" | "audit";
-const TABS: [Tab, string][] = [
-  ["stats", "Статистика"],
-  ["config", "Конфигурация"],
-  ["plans", "Планы"],
-  ["users", "Пользователи"],
-  ["audit", "Журнал"],
+const tabs = (): [Tab, string][] => [
+  ["stats", t("Статистика")],
+  ["config", t("Конфигурация")],
+  ["plans", t("Планы")],
+  ["users", t("Пользователи")],
+  ["audit", t("Журнал")],
 ];
 
 export function App() {
+  const language = useLanguage();
+  useEffect(() => {
+    document.title = language === "en" ? "Passmanager Sync — Admin panel" : "Passmanager Sync — админ-панель";
+  }, [language]);
   const [me, setMe] = useState<Me | null>(null);
   const [plans, setPlans] = useState<Plan[]>([]);
   const [tab, setTab] = useState<Tab>("stats");
@@ -775,7 +785,7 @@ export function App() {
     setMe(null);
   };
 
-  if (loading) return <div className="center muted">Загрузка…</div>;
+  if (loading) return <div className="center muted">{t("Загрузка…")}</div>;
   if (token && !me) {
     return (
       <RegisterScreen
@@ -793,13 +803,14 @@ export function App() {
     <div className="shell">
       <header>
         <h1>Passmanager Sync</h1>
+        <LanguageSelect />
         <span className="muted">
           {me.email} · {me.role}
         </span>
-        <button onClick={() => void logout()}>Выйти</button>
+        <button onClick={() => void logout()}>{t("Выйти")}</button>
       </header>
       <nav>
-        {TABS.map(([id, label]) => (
+        {tabs().map(([id, label]) => (
           <button key={id} className={tab === id ? "active" : ""} onClick={() => setTab(id)}>
             {label}
           </button>

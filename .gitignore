@@ -35,3 +35,28 @@ target/
 
 # wasm-bindgen output for the public site
 /web/generated/
+
+# Personal vaults, keys, exports and local signing material
+*.[kK][dD][bB]
+*.[kK][dD][bB][xX]*
+!/src-tauri/tests/fixtures/keepassxc31.kdbx
+*.key
+*.keyx
+*.pem
+*.p12
+*.pfx
+*.ppk
+*.mobileprovision
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+id_rsa
+id_ed25519
+/exports/
+/backups/
+
+# Local task data. The tracked workspace descriptor contains no credentials.
+/.myc/*
+!/.myc/.gitignore
+!/.myc/workspace.toml

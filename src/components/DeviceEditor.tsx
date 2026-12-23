@@ -1,9 +1,12 @@
+import { t } from "../i18n";
 import { useDisclosure } from "../hooks/useDisclosure";
 import { useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { Check, Eye, EyeOff, FileKey, Plus, Trash2, Upload, UserRound } from "lucide-react";
 import { cn } from "../lib/cn";
 import {
   DEVICE_TYPES,
+  deviceTypeLabel,
+  protocolLabel,
   KEY_LIMIT,
   PORTS,
   accountError,
@@ -44,7 +47,7 @@ function ChoiceField({
   id: string;
   label: string;
   value: string;
-  choices: string[];
+  choices: readonly string[];
   secret?: boolean;
   disabledOption?: (value: string) => boolean;
   optionLabel?: (value: string) => string;
@@ -75,7 +78,7 @@ function ChoiceField({
           <Button
             variant="ghost"
             size="icon"
-            aria-label={`${revealed ? "Скрыть" : "Показать"} ${label.toLowerCase()}`}
+            aria-label={`${revealed ? t("Скрыть") : t("Показать")} ${label.toLowerCase()}`}
             onClick={() => setRevealed(!revealed)}
           >
             {revealed ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
@@ -145,22 +148,23 @@ export function DeviceEditor({
   };
   const error = validate ? accountError(user, addresses) : undefined;
   return (
-    <section className="space-y-3" aria-label="Доступ к устройству">
+    <section className="space-y-3" aria-label={t("Доступ к устройству")}>
       <div className="grid gap-3 sm:grid-cols-[2fr_3fr]">
         <ChoiceField
-          label="Устройство"
+          label={t("Устройство")}
           id="device-type"
           choices={DEVICE_TYPES}
+          optionLabel={deviceTypeLabel}
           secret={device.protectedType}
           value={device.type}
           onChange={(type) => setDevice({ ...device, type })}
         />
-        <Field label="IP-адрес или имя хоста" htmlFor="device-host" error={hostError}>
+        <Field label={t("IP-адрес или имя хоста")} htmlFor="device-host" error={hostError}>
           <Input
             id="device-host"
             value={host}
             onChange={(event) => setHost(event.target.value)}
-            placeholder="192.168.1.1 или server.example.com"
+            placeholder={t("192.168.1.1 или server.example.com")}
             autoComplete="off"
             spellCheck={false}
             aria-invalid={Boolean(hostError)}
@@ -169,14 +173,14 @@ export function DeviceEditor({
       </div>
       <div className="space-y-2">
         <div className="flex items-center justify-between gap-2">
-          <h3 className="text-sm font-medium">Дополнительные адреса</h3>
+          <h3 className="text-sm font-medium">{t("Дополнительные адреса")}</h3>
           <Button
             size="sm"
             variant="ghost"
             onClick={() => setDevice((old) => ({ ...old, addresses: [...old.addresses, ""] }))}
           >
             <Plus className="size-4" aria-hidden />
-            Добавить адрес
+            {t("Добавить адрес")}
           </Button>
         </div>
         {addresses.map((address, index) => {
@@ -186,20 +190,20 @@ export function DeviceEditor({
             <div key={index} className="space-y-1">
               <div className="flex items-center gap-1">
                 <Input
-                  aria-label={`Дополнительный адрес ${index + 1}`}
+                  aria-label={t("Дополнительный адрес {0}", index + 1)}
                   value={address}
                   type={isProtected ? "password" : "text"}
                   onChange={(event) => updateAddress(index, event.target.value)}
                   readOnly={bound}
                   spellCheck={false}
                   autoComplete="off"
-                  placeholder="IP-адрес или имя хоста"
+                  placeholder={t("IP-адрес или имя хоста")}
                   aria-invalid={Boolean(addressesError)}
                 />
                 <Button
                   size="icon"
                   variant="ghost"
-                  aria-label={`Удалить адрес ${index + 1}`}
+                  aria-label={t("Удалить адрес {0}", index + 1)}
                   disabled={bound}
                   onClick={() => removeAddress(index)}
                 >
@@ -208,7 +212,7 @@ export function DeviceEditor({
               </div>
               {bound && (
                 <p className="text-xs text-muted-foreground">
-                  Чтобы изменить или удалить адрес, сначала выберите другой адрес у связанных пользователей.
+                  {t("Чтобы изменить или удалить адрес, сначала выберите другой адрес у связанных пользователей.")}
                 </p>
               )}
             </div>
@@ -223,11 +227,11 @@ export function DeviceEditor({
       <div className="space-y-2">
         <div className="flex items-center justify-between">
           <h3 className="text-sm font-medium">
-            Пользователи <span className="text-muted-foreground">· {accounts.length}</span>
+            {t("Пользователи")} <span className="text-muted-foreground">· {accounts.length}</span>
           </h3>
           <Button size="sm" variant="ghost" onClick={add}>
             <Plus className="size-4" aria-hidden />
-            Добавить пользователя
+            {t("Добавить пользователя")}
           </Button>
         </div>
         <div className="overflow-hidden rounded-lg border border-border">
@@ -235,7 +239,7 @@ export function DeviceEditor({
             <div
               className="flex flex-wrap gap-1 border-b border-border bg-muted/40 p-1.5"
               role="group"
-              aria-label="Выбор пользователя"
+              aria-label={t("Выбор пользователя")}
             >
               {accounts.map((row, i) => (
                 <button
@@ -254,11 +258,11 @@ export function DeviceEditor({
                   <UserRound className="size-3.5 shrink-0" aria-hidden />
                   <span className="max-w-36 truncate">
                     {row.protectedFields?.includes("Username")
-                      ? `Пользователь ${i + 1}`
-                      : row.username || `Пользователь ${i + 1}`}
+                      ? t("Пользователь {0}", i + 1)
+                      : row.username || t("Пользователь {0}", i + 1)}
                   </span>
                   <span className="text-[11px] opacity-70">
-                    {!row.protectedFields?.includes("Protocol") && row.protocol}
+                    {!row.protectedFields?.includes("Protocol") && protocolLabel(row.protocol)}
                     {!row.protectedFields?.includes("Port") && row.port && " · " + row.port}
                   </span>
                 </button>
@@ -267,7 +271,7 @@ export function DeviceEditor({
           )}
           <div className="space-y-3 p-3">
             <div className="grid grid-cols-[minmax(0,1fr)_8rem_5.5rem] gap-3">
-              <Field label="Логин" htmlFor="device-user">
+              <Field label={t("Логин")} htmlFor="device-user">
                 <Input
                   id="device-user"
                   type={user.protectedFields?.includes("Username") ? "password" : "text"}
@@ -280,15 +284,16 @@ export function DeviceEditor({
               </Field>
               <ChoiceField
                 key={user.id}
-                label="Протокол"
+                label={t("Протокол")}
                 id="device-protocol"
                 value={user.protocol}
                 choices={Object.keys(PORTS)}
+                optionLabel={protocolLabel}
                 secret={user.protectedFields?.includes("Protocol")}
                 disabledOption={(protocol) => Boolean(user.privateKey) && protocol !== "SSH"}
                 onChange={(protocol) => update({ protocol, port: PORTS[protocol], keyError: undefined })}
               />
-              <Field label="Порт" htmlFor="device-port">
+              <Field label={t("Порт")} htmlFor="device-port">
                 <Input
                   id="device-port"
                   type={user.protectedFields?.includes("Port") ? "password" : "text"}
@@ -301,31 +306,31 @@ export function DeviceEditor({
             </div>
             <ChoiceField
               key={`${user.id}-address`}
-              label="Адрес подключения"
+              label={t("Адрес подключения")}
               id="device-account-address"
               value={user.address}
               choices={["", ...new Set(addresses.filter((address) => address.trim()))]}
               secret={user.protectedFields?.includes("Address")}
               optionLabel={(address) => {
-                if (!address) return "Основной адрес";
+                if (!address) return t("Основной адрес");
                 const index = addresses.indexOf(address);
-                if (index < 0) return `${address} (нет в списке)`;
-                return device.protectedAddresses?.includes(index) ? `Защищённый адрес ${index + 1}` : address;
+                if (index < 0) return t("{0} (нет в списке)", address);
+                return device.protectedAddresses?.includes(index) ? t("Защищённый адрес {0}", index + 1) : address;
               }}
               onChange={(address) => update({ address })}
             />
             <div className="grid gap-3 sm:grid-cols-3">
-              <Field label="Роль" htmlFor="device-account-role">
+              <Field label={t("Роль")} htmlFor="device-account-role">
                 <Input
                   id="device-account-role"
                   value={user.role}
                   type={user.protectedFields?.includes("Role") ? "password" : "text"}
                   onChange={(event) => update({ role: event.target.value })}
-                  placeholder="Администратор"
+                  placeholder={t("Администратор")}
                   autoComplete="off"
                 />
               </Field>
-              <Field label="Окружение" htmlFor="device-account-environment">
+              <Field label={t("Окружение")} htmlFor="device-account-environment">
                 <Input
                   id="device-account-environment"
                   value={user.environment}
@@ -335,7 +340,7 @@ export function DeviceEditor({
                   autoComplete="off"
                 />
               </Field>
-              <Field label="Дата ротации" htmlFor="device-account-rotate-at">
+              <Field label={t("Дата ротации")} htmlFor="device-account-rotate-at">
                 <Input
                   id="device-account-rotate-at"
                   value={user.rotateAt}
@@ -354,26 +359,25 @@ export function DeviceEditor({
             {accounts.length > 1 &&
               (protectedPromotion ? (
                 <p className="text-xs text-muted-foreground">
-                  Сначала удалите следующий доступ с защищённым логином. Основной логин доступен обычным клиентам
-                  KeePass.
+                  {t("Сначала удалите следующий доступ с защищённым логином. Основной логин доступен обычным клиентам KeePass.")}
                 </p>
               ) : removeId === user.id ? (
                 <div className="flex items-center justify-between gap-2 text-xs">
                   <span className="min-w-0 break-all">
-                    Удалить доступ {(!user.protectedFields?.includes("Username") && user.username) || "пользователя"}{" "}
-                    вместе с его секретами?
+                    {t("Удалить доступ")} {(!user.protectedFields?.includes("Username") && user.username) || t("пользователя")}{" "}
+                    {t("вместе с его секретами?")}
                   </span>
                   <Button size="sm" variant="ghost" onClick={() => setRemoveId(null)}>
-                    Оставить
+                    {t("Оставить")}
                   </Button>
                   <Button size="sm" variant="destructive" onClick={remove}>
-                    Удалить доступ
+                    {t("Удалить доступ")}
                   </Button>
                 </div>
               ) : (
                 <Button size="sm" variant="ghost" className="text-destructive" onClick={() => setRemoveId(user.id)}>
                   <Trash2 className="size-3.5" aria-hidden />
-                  Удалить пользователя
+                  {t("Удалить пользователя")}
                 </Button>
               ))}
           </div>
@@ -413,7 +417,7 @@ function SecretInput({
         <Button
           variant="ghost"
           size="icon"
-          aria-label={`${show ? "Скрыть" : "Показать"} ${label.toLowerCase()}`}
+          aria-label={`${show ? t("Скрыть") : t("Показать")} ${label.toLowerCase()}`}
           onClick={() => setShow(!show)}
         >
           {show ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
@@ -440,14 +444,14 @@ function Secrets({
   };
   const readFile = async (file: File) => {
     if (file.size > KEY_LIMIT) {
-      update({ keyError: "Размер ключа превышает 128 КиБ" });
+      update({ keyError: t("Размер ключа превышает 128 КиБ") });
       return;
     }
     onReading(true);
     try {
       accept(await file.text());
     } catch {
-      update({ keyError: "Не удалось прочитать файл ключа" });
+      update({ keyError: t("Не удалось прочитать файл ключа") });
     } finally {
       onReading(false);
     }
@@ -456,13 +460,13 @@ function Secrets({
     <>
       <SecretInput
         id="device-password"
-        label="Пароль"
+        label={t("Пароль")}
         value={user.password}
         onChange={(password) => update({ password })}
         placeholder={
           user.protocol === "SSH" && !user.protectedFields?.includes("Protocol")
-            ? "Необязательно при входе по ключу"
-            : "Пароль пользователя"
+            ? t("Необязательно при входе по ключу")
+            : t("Пароль пользователя")
         }
       />
       {user.protocol === "SSH" && (
@@ -471,11 +475,11 @@ function Secrets({
             <>
               <div className="flex flex-wrap items-center gap-2 text-xs">
                 <Check className="size-4 text-success" aria-hidden />
-                <span className="mr-auto font-medium">Приватный SSH-ключ добавлен</span>
+                <span className="mr-auto font-medium">{t("Приватный SSH-ключ добавлен")}</span>
                 {removing ? (
                   <>
                     <Button size="sm" variant="ghost" onClick={() => setRemoving(false)}>
-                      Оставить
+                      {t("Оставить")}
                     </Button>
                     <Button
                       size="sm"
@@ -485,29 +489,29 @@ function Secrets({
                         setRemoving(false);
                       }}
                     >
-                      Удалить ключ и фразу
+                      {t("Удалить ключ и фразу")}
                     </Button>
                   </>
                 ) : (
                   <Button size="sm" variant="ghost" onClick={() => setRemoving(true)}>
-                    Убрать ключ
+                    {t("Убрать ключ")}
                   </Button>
                 )}
               </div>
               <SecretInput
                 id="device-passphrase"
-                label="Парольная фраза"
+                label={t("Парольная фраза")}
                 value={user.passphrase}
                 onChange={(passphrase) => update({ passphrase })}
-                placeholder="Если ключ защищён паролем"
+                placeholder={t("Если ключ защищён паролем")}
               />
             </>
           ) : (
             <Field
-              label="Приватный SSH-ключ"
+              label={t("Приватный SSH-ключ")}
               htmlFor="device-key"
               error={user.keyError}
-              hint="OpenSSH, PEM или PuTTY до 128 КиБ. Ключ хранится внутри базы."
+              hint={t("OpenSSH, PEM или PuTTY до 128 КиБ. Ключ хранится внутри базы.")}
             >
               <div className="flex items-center gap-2">
                 <div className="relative min-w-0 flex-1">
@@ -523,14 +527,14 @@ function Secrets({
                     }}
                     autoComplete="off"
                     className="pl-9"
-                    placeholder="Вставьте ключ из буфера"
+                    placeholder={t("Вставьте ключ из буфера")}
                   />
                 </div>
                 <input
                   type="file"
                   ref={picker}
                   className="hidden"
-                  aria-label="Файл приватного ключа"
+                  aria-label={t("Файл приватного ключа")}
                   onChange={(e) => {
                     const file = e.target.files?.[0];
                     e.target.value = "";
@@ -539,24 +543,24 @@ function Secrets({
                 />
                 <Button size="sm" onClick={() => picker.current?.click()}>
                   <Upload className="size-3.5" aria-hidden />
-                  Из файла
+                  {t("Из файла")}
                 </Button>
               </div>
             </Field>
           )}
           {user.keyError && (
             <Button size="sm" variant="ghost" onClick={() => update({ keyError: undefined })}>
-              Отменить импорт
+              {t("Отменить импорт")}
             </Button>
           )}
         </div>
       )}
       <SecretInput
         id="device-account-totp"
-        label="TOTP пользователя"
+        label={t("TOTP пользователя")}
         value={user.totp}
         onChange={(totp) => update({ totp })}
-        placeholder="otpauth:// или секрет Base32"
+        placeholder={t("otpauth:// или секрет Base32")}
       />
     </>
   );

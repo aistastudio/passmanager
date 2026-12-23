@@ -12,13 +12,27 @@ enum TouchIDError: Int32, Error {
     case failed = 4
 }
 
+func touchIDReason(english: Bool, enrolling: Bool) -> String {
+    if english { return enrolling ? "enable Touch ID for this vault" : "unlock your vault" }
+    return enrolling ? "включить Touch ID для базы паролей" : "открыть базу паролей"
+}
+
 private final class AuthenticationState: @unchecked Sendable {
     private let lock = NSLock()
     private var context: LAContext?
     private var cancelled = false
 
-    func prepare() {
+    private var english = false
+
+    func reason(enrolling: Bool) -> String {
         lock.lock()
+        defer { lock.unlock() }
+        return touchIDReason(english: english, enrolling: enrolling)
+    }
+
+    func prepare(english: Bool) {
+        lock.lock()
+        self.english = english
         cancelled = false
         lock.unlock()
     }
@@ -196,8 +210,8 @@ private func wipe(_ data: inout Data) {
 }
 
 @_cdecl("pm_touch_id_prepare")
-public func pmTouchIDPrepare() {
-    authentication.prepare()
+public func pmTouchIDPrepare(_ english: Int32) {
+    authentication.prepare(english: english == 1)
 }
 
 @_cdecl("pm_touch_id_cancel")
@@ -230,7 +244,7 @@ public func pmTouchIDSeal(
         do {
             try authentication.checkCancellation()
             let binding = Data(bytes: bindingBytes, count: bindingCount)
-            let envelope = try withAuthenticatedContext(reason: "включить Touch ID для базы паролей") { context in
+            let envelope = try withAuthenticatedContext(reason: authentication.reason(enrolling: true)) { context in
                 var controlError: Unmanaged<CFError>?
                 guard let control = SecAccessControlCreateWithFlags(
                     nil, kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
@@ -286,7 +300,7 @@ public func pmTouchIDOpen(
             let binding = Data(bytes: bindingBytes, count: bindingCount)
             let envelope = try PasswordEnvelope.decode(Data(bytes: blobBytes, count: blobCount))
             let (ephemeral, box) = try envelope.components()
-            try withAuthenticatedContext(reason: "открыть базу паролей") { context in
+            try withAuthenticatedContext(reason: authentication.reason(enrolling: false)) { context in
                 let enclave: SecureEnclave.P256.KeyAgreement.PrivateKey
                 do {
                     enclave = try SecureEnclave.P256.KeyAgreement.PrivateKey(

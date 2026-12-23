@@ -1,3 +1,4 @@
+import { t } from "../i18n";
 import { useEffect, useState } from "react";
 import { Copy } from "lucide-react";
 
@@ -75,16 +76,16 @@ export function TotpGenerator({ open, onClose, onCopy }: TotpGeneratorProps) {
     <Dialog
       open={open}
       onClose={onClose}
-      title="Генератор одноразового кода"
-      description="Вставьте секрет Base32 или otpauth://-ссылку. Код считается на этом устройстве и нигде не сохраняется."
+      title={t("Генератор одноразового кода")}
+      description={t("Вставьте секрет Base32 или otpauth://-ссылку. Код считается на этом устройстве и нигде не сохраняется.")}
       footer={
         <Button variant="secondary" onClick={onClose}>
-          Закрыть
+          {t("Закрыть")}
         </Button>
       }
     >
       <div className="space-y-4">
-        <Field label="Секрет или ссылка" htmlFor="totp-generator-input" error={error}>
+        <Field label={t("Секрет или ссылка")} htmlFor="totp-generator-input" error={error}>
           <Input
             id="totp-generator-input"
             type="password"
@@ -107,11 +108,11 @@ export function TotpGenerator({ open, onClose, onCopy }: TotpGeneratorProps) {
                 {formatTotp(code.code)}
               </span>
               <TotpRing remaining={code.remaining} period={code.period} />
-              <span className="font-mono text-sm text-muted-foreground tabular-nums">{code.remaining} с</span>
+              <span className="font-mono text-sm text-muted-foreground tabular-nums">{code.remaining} {t("с")}</span>
             </div>
           ) : (
             <p className="text-sm text-muted-foreground">
-              {input.trim() ? "Считаем код…" : "Введите секрет, чтобы получить код"}
+              {input.trim() ? t("Считаем код…") : t("Введите секрет, чтобы получить код")}
             </p>
           )}
         </div>
@@ -121,10 +122,10 @@ export function TotpGenerator({ open, onClose, onCopy }: TotpGeneratorProps) {
             variant="secondary"
             size="sm"
             disabled={!code}
-            onClick={() => code && onCopy(code.code, "Код TOTP", true)}
+            onClick={() => code && onCopy(code.code, t("Код TOTP"), true)}
           >
             <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-            Скопировать код
+            {t("Скопировать код")}
           </Button>
         </div>
       </div>

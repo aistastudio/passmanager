@@ -1,3 +1,7 @@
+import { backendMessage } from "../i18n/messages";
+import { getLanguage } from "../i18n/language";
+import { useLanguage } from "../i18n/LanguageSelect";
+import { t } from "./i18n";
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -108,10 +112,12 @@ function changedAccounts(previous: EntryDetailDto, next: EntryDetailDto) {
 }
 
 function byTitle(a: ListItem, b: ListItem): number {
-  return (a.entry.title || "").localeCompare(b.entry.title || "", "ru");
+  const language = getLanguage();
+  return (a.entry.title || "").localeCompare(b.entry.title || "", language);
 }
 
 export default function App() {
+  useLanguage();
   // При блокировке размонтируем всё дерево с секретами до завершения IPC.
   const [session, setSession] = useState(0);
   const [resumeVaultId, setResumeVaultId] = useState<string | null>(null);
@@ -139,7 +145,7 @@ export default function App() {
         if (creating) await creating.catch(() => undefined);
         const recovered = opening && (await opening.catch(() => undefined));
         if (recovered) draft = JSON.parse(recovered);
-        if (submission && !(await submission.catch(() => "Ошибка применения правок"))) draft = null;
+        if (submission && !(await submission.catch(() => t("Ошибка применения правок")))) draft = null;
         pending.current = draft;
         await api.idleLock(draft?.state.vaultId, draft ? JSON.stringify(draft) : undefined);
         pending.current = null;
@@ -155,11 +161,11 @@ export default function App() {
       <main className="grid h-full place-content-center gap-3 text-center" role="status">
         {failed ? (
           <>
-            Не удалось защитить черновик. Доступ к записям приостановлен.
-            <Button onClick={() => void seal(resumeVaultId, pending.current)}>Повторить блокировку</Button>
+            {t("Не удалось защитить черновик. Доступ к записям приостановлен.")}
+            <Button onClick={() => void seal(resumeVaultId, pending.current)}>{t("Повторить блокировку")}</Button>
           </>
         ) : (
-          "Блокировка баз…"
+          t("Блокировка баз…")
         )}
       </main>
     );
@@ -184,6 +190,7 @@ function AppShell({
     touchIdActive?: boolean,
   ) => void;
 }) {
+  const language = getLanguage();
   const [settings, setSettings] = useState(loadSettings);
   const [preferencesOpen, setPreferencesOpen] = useState(false);
   const idleLockMs = settings.idleMinutes * 60_000;
@@ -286,7 +293,7 @@ function AppShell({
       try {
         await reloadSnapshot(id);
       } catch (cause) {
-        notifyError("Не удалось обновить список записей", cause);
+        notifyError(t("Не удалось обновить список записей"), cause);
         await refresh([id]).catch(() => undefined);
       }
     },
@@ -407,12 +414,12 @@ function AppShell({
             : status.lastAction === "keptBoth" || status.lastAction === "skipped"
               ? "info"
               : "success",
-          title: "Синхронизация",
+          title: t("Синхронизация"),
           description: describeSync(status),
         });
       } catch (cause) {
         await afterVaultSync([id]).catch(() => undefined);
-        notifyError("Не удалось синхронизировать базу", cause);
+        notifyError(t("Не удалось синхронизировать базу"), cause);
       } finally {
         syncingRef.current.delete(id);
         setSyncing(new Set(syncingRef.current));
@@ -428,7 +435,7 @@ function AppShell({
       try {
         await refresh();
       } catch (cause) {
-        notifyError("Не удалось загрузить список баз", cause);
+        notifyError(t("Не удалось загрузить список баз"), cause);
       }
     })();
   }, [refresh, notifyError]);
@@ -503,8 +510,8 @@ function AppShell({
         }
       }
     }
-    return [...tags.values()].sort((a, b) => a.localeCompare(b, "ru"));
-  }, [snapshots]);
+    return [...tags.values()].sort((a, b) => a.localeCompare(b, language));
+  }, [snapshots, language]);
   useEffect(() => {
     if (
       (filters.vaultId && !snapshots[filters.vaultId]) ||
@@ -538,7 +545,7 @@ function AppShell({
             setHits(found);
           }
         } catch (cause) {
-          if (!stale) notifyError("Поиск не удался", cause);
+          if (!stale) notifyError(t("Поиск не удался"), cause);
         } finally {
           if (!stale) setSearching(false);
         }
@@ -599,7 +606,7 @@ function AppShell({
       return (view.kind === "favorites" ? visible.filter((row) => row.entry.favorite) : visible).sort(byTitle);
     }
     return [];
-  }, [isSearching, hits, view, snapshots, groupId, recent]);
+  }, [language, isSearching, hits, view, snapshots, groupId, recent]);
 
   const missingFavorite =
     !!selection &&
@@ -611,17 +618,17 @@ function AppShell({
   }, [missingFavorite, clearSelection]);
 
   const scopeTitle = useMemo(() => {
-    if (isSearching) return hits.length >= 300 ? "Первые 300 совпадений" : "Результаты поиска";
-    if (view.kind === "all") return "Все базы";
-    if (view.kind === "favorites") return "Избранное";
-    if (view.kind === "recent") return "Недавние";
+    if (isSearching) return hits.length >= 300 ? t("Первые 300 совпадений") : t("Результаты поиска");
+    if (view.kind === "all") return t("Все базы");
+    if (view.kind === "favorites") return t("Избранное");
+    if (view.kind === "recent") return t("Недавние");
     if (view.kind === "vault") {
-      if (!activeSnapshot) return "База";
+      if (!activeSnapshot) return t("База");
       if (!groupId) return activeSnapshot.vault.name;
       return findGroup(activeSnapshot.root, groupId)?.name ?? activeSnapshot.vault.name;
     }
     return "";
-  }, [isSearching, hits.length, view, activeSnapshot, groupId]);
+  }, [language, isSearching, hits.length, view, activeSnapshot, groupId]);
 
   const selectEntry = useCallback((item: ListItem) => {
     setDetailVersion((v) => v + 1);
@@ -649,7 +656,7 @@ function AppShell({
       } catch (cause) {
         if (!cancelled && request === detailRequest.current) {
           setDetail(null);
-          notifyError("Не удалось загрузить запись", cause);
+          notifyError(t("Не удалось загрузить запись"), cause);
         }
       } finally {
         if (!cancelled && request === detailRequest.current) setDetailLoading(false);
@@ -672,7 +679,7 @@ function AppShell({
         else unlisten = stop;
       })
       .catch(() => {
-        notifyError("Не удалось подключить обработчик закрытия окна", new Error("События Tauri недоступны"));
+        notifyError(t("Не удалось подключить обработчик закрытия окна"), new Error(t("События Tauri недоступны")));
       });
 
     return () => {
@@ -690,7 +697,7 @@ function AppShell({
         try {
           added.push(await api.addVault(path));
         } catch (cause) {
-          notifyError(`Не удалось добавить ${path.split("/").pop() ?? path}`, cause);
+          notifyError(t("Не удалось добавить {0}", path.split("/").pop() ?? path), cause);
         }
       }
       if (added.length === 0) return;
@@ -699,7 +706,7 @@ function AppShell({
       selectVault(added[0].id);
       toast.push({
         variant: "success",
-        title: added.length === 1 ? "База добавлена" : `Добавлено баз: ${added.length}`,
+        title: added.length === 1 ? t("База добавлена") : t("Добавлено баз: {0}", added.length),
       });
     },
     [refresh, selectVault, toast, notifyError],
@@ -709,7 +716,7 @@ function AppShell({
     try {
       await addPaths(await dialogs.pickVaultFiles());
     } catch (cause) {
-      notifyError("Не удалось выбрать файл", cause);
+      notifyError(t("Не удалось выбрать файл"), cause);
     }
   }, [addPaths, notifyError]);
 
@@ -750,7 +757,7 @@ function AppShell({
         setDetail(null);
         resetSearch();
         setNewVaultOpen(false);
-        toast.push({ variant: "success", title: "База создана", description: snapshot.vault.format ?? undefined });
+        toast.push({ variant: "success", title: t("База создана"), description: snapshot.vault.format ?? undefined });
         return null;
       } catch (cause) {
         return errorMessage(cause);
@@ -769,9 +776,9 @@ function AppShell({
           resetSearch();
           clearSelection();
         }
-        toast.push({ variant: "info", title: "База заблокирована" });
+        toast.push({ variant: "info", title: t("База заблокирована") });
       } catch (cause) {
-        notifyError("Не удалось заблокировать базу", cause);
+        notifyError(t("Не удалось заблокировать базу"), cause);
       }
     },
     [lock, toast, notifyError, resetSearch, clearSelection],
@@ -780,7 +787,7 @@ function AppShell({
   const blockLock = useCallback(() => {
     if (!changingData && !unlockRequest.current && !touchIdRequest.current && !saveQueue.current && !submissionRef.current)
       return false;
-    toast.push({ variant: "info", title: "Дождитесь завершения записи перед блокировкой" });
+    toast.push({ variant: "info", title: t("Дождитесь завершения записи перед блокировкой") });
     return true;
   }, [changingData, toast]);
 
@@ -793,9 +800,9 @@ function AppShell({
         return;
       }
       setConfirm({
-        title: "Заблокировать базу?",
-        description: `В базе «${vault.name}» есть несохранённые изменения. При блокировке они будут потеряны.`,
-        confirmLabel: "Заблокировать",
+        title: t("Заблокировать базу?"),
+        description: t("В базе «{0}» есть несохранённые изменения. При блокировке они будут потеряны.", vault.name),
+        confirmLabel: t("Заблокировать"),
         destructive: true,
         action: () => doLock(id, true),
       });
@@ -811,9 +818,9 @@ function AppShell({
         resetSearch();
         setSelection(null);
         setDetail(null);
-        toast.push({ variant: "info", title: "Все базы заблокированы" });
+        toast.push({ variant: "info", title: t("Все базы заблокированы") });
       } catch (cause) {
-        notifyError("Не удалось заблокировать базы", cause);
+        notifyError(t("Не удалось заблокировать базы"), cause);
       }
     },
     [lockAll, toast, notifyError],
@@ -826,9 +833,9 @@ function AppShell({
       return;
     }
     setConfirm({
-      title: "Заблокировать все базы?",
-      description: "В некоторых базах есть несохранённые изменения. При блокировке они будут потеряны.",
-      confirmLabel: "Заблокировать все",
+      title: t("Заблокировать все базы?"),
+      description: t("В некоторых базах есть несохранённые изменения. При блокировке они будут потеряны."),
+      confirmLabel: t("Заблокировать все"),
       destructive: true,
       action: () => doLockAll(true),
     });
@@ -848,18 +855,18 @@ function AppShell({
           if (saved.dirty) {
             toast.push({
               variant: "info",
-              title: changeTitle ?? "База изменена",
-              description: "Есть новые правки, которые нужно сохранить.",
+              title: changeTitle ?? t("База изменена"),
+              description: t("Есть новые правки, которые нужно сохранить."),
             });
             return;
           }
           toast.push({
             variant: "success",
-            title: changeTitle ?? "База сохранена",
+            title: changeTitle ?? t("База сохранена"),
             description: allowUpgrade
-              ? "Сохранено на диск в KDBX 4.1."
+              ? t("Сохранено на диск в KDBX 4.1.")
               : changeTitle
-                ? "Сохранено на диск."
+                ? t("Сохранено на диск.")
                 : undefined,
           });
           // Отправляем только успешно записанное содержимое файла.
@@ -870,21 +877,21 @@ function AppShell({
               toast.push({
                 variant: "info",
                 title: changeTitle,
-                description: "Изменения в памяти. Для записи необходимо обновить формат базы.",
+                description: t("Изменения в памяти. Для записи необходимо обновить формат базы."),
               });
             setConfirm({
-              title: "Обновить формат базы?",
+              title: t("Обновить формат базы?"),
               description:
-                "База сохранена в формате KDBX 4.0. Чтобы записать изменения, приложение обновит её до KDBX 4.1. " +
-                "Новый файл открывается в KeePass 2.57+ и KeePassXC 2.7.7+, более старые версии его не прочитают.",
-              confirmLabel: "Обновить и сохранить",
+                t("База сохранена в формате KDBX 4.0. Чтобы записать изменения, приложение обновит её до KDBX 4.1. ") +
+                t("Новый файл открывается в KeePass 2.57+ и KeePassXC 2.7.7+, более старые версии его не прочитают."),
+              confirmLabel: t("Обновить и сохранить"),
               action: () => save(id, true),
             });
           } else {
             toast.push({
               variant: "error",
-              title: "Не удалось сохранить базу",
-              description: `${errorMessage(cause)} Изменения остаются в памяти. Повторите сохранение базы или сохраните копию.`,
+              title: t("Не удалось сохранить базу"),
+              description: t("{0} Изменения остаются в памяти. Повторите сохранение базы или сохраните копию.", errorMessage(cause)),
             });
           }
         }
@@ -913,8 +920,8 @@ function AppShell({
           variant: "info",
           title,
           description: vault?.canSave
-            ? "Изменения в памяти. Сохраните базу на диск."
-            : "Изменения в памяти. Сохраните копию в формате KDBX 4.1.",
+            ? t("Изменения в памяти. Сохраните базу на диск.")
+            : t("Изменения в памяти. Сохраните копию в формате KDBX 4.1."),
         });
       }
     },
@@ -936,11 +943,11 @@ function AppShell({
         selectVault(info.id);
         toast.push({
           variant: "success",
-          title: "Копия сохранена",
-          description: info.format ? `Формат: ${info.format}` : undefined,
+          title: t("Копия сохранена"),
+          description: info.format ? t("Формат: {0}", info.format) : undefined,
         });
       } catch (cause) {
-        notifyError("Не удалось сохранить копию", cause);
+        notifyError(t("Не удалось сохранить копию"), cause);
       }
     },
     [vaults, refresh, toast, notifyError, selectVault],
@@ -951,16 +958,16 @@ function AppShell({
       const vault = vaults.find((item) => item.id === id);
       if (!vault) return;
       const description = vault.locked && vault.dirty
-        ? "При удалении из списка зашифрованный черновик будет потерян. Сначала разблокируйте базу и сохраните её."
+        ? t("При удалении из списка зашифрованный черновик будет потерян. Сначала разблокируйте базу и сохраните её.")
         : vault.locked
-          ? "Файл базы остаётся на диске — он просто исчезнет из списка."
-          : "База открыта: она будет заблокирована, несохранённые изменения потеряются. Файл базы остаётся на диске.";
+          ? t("Файл базы остаётся на диске — он просто исчезнет из списка.")
+          : t("База открыта: она будет заблокирована, несохранённые изменения потеряются. Файл базы остаётся на диске.");
       const touchIdNotice =
-        touchIdStatuses[id]?.supported || (isMac && !isMock) ? " Если для базы включён Touch ID, он отключится." : "";
+        touchIdStatuses[id]?.supported || (isMac && !isMock) ? t(" Если для базы включён Touch ID, он отключится.") : "";
       setConfirm({
-        title: `Убрать «${vault.name}» из списка?`,
+        title: t("Убрать «{0}» из списка?", vault.name),
         description: description + touchIdNotice,
-        confirmLabel: "Убрать",
+        confirmLabel: t("Убрать"),
         destructive: true,
         action: async () => {
           await removeVault(id);
@@ -1017,18 +1024,18 @@ function AppShell({
   const changing = (id: string) => backgroundRef.current === id || syncingRef.current.has(id);
   const mutationBlocked = (id: string) => {
     if (!changing(id)) return false;
-    toast.push({ variant: "info", title: "Дождитесь обновления этой базы" });
+    toast.push({ variant: "info", title: t("Дождитесь обновления этой базы") });
     return true;
   };
 
   async function unlockVault(id: string, password?: string): Promise<string | null> {
     if (expiredSession.current || unlockRequest.current || touchIdRequest.current || editor || changing(id)) {
-      return "Дождитесь завершения текущей операции";
+      return t("Дождитесь завершения текущей операции");
     }
     const withTouchId = password === undefined;
     const status = touchIdStatuses[id];
     if (withTouchId && (!status?.available || !status.supported || !status.enabled)) {
-      return "Touch ID недоступен. Введите мастер-пароль.";
+      return t("Touch ID недоступен. Введите мастер-пароль.");
     }
     biometricUnlock.current = withTouchId;
     setUnlocking(true);
@@ -1049,10 +1056,10 @@ function AppShell({
       }
       setView({ kind: "vault", id });
       setGroupId(null);
-      toast.push({ variant: "success", title: "База открыта" });
+      toast.push({ variant: "success", title: t("База открыта") });
       return null;
     } catch (cause) {
-      if (!withTouchId) return errorMessage(cause);
+      if (!withTouchId) return isAppError(cause) ? cause.message : errorMessage(cause);
       if (!expiredSession.current) void refreshTouchId();
       return touchIdUnlockMessage(cause);
     } finally {
@@ -1064,14 +1071,14 @@ function AppShell({
 
   async function changeTouchId(id: string, action: TouchIdChange): Promise<string | null> {
     if (expiredSession.current || changingData || touchIdRequest.current || unlockRequest.current || changing(id)) {
-      return "Дождитесь завершения текущей операции";
+      return t("Дождитесь завершения текущей операции");
     }
     const vault = vaults.find((item) => item.id === id);
     const status = touchIdStatuses[id];
-    if (!vault || !status?.supported) return "Touch ID недоступен";
+    if (!vault || !status?.supported) return t("Touch ID недоступен");
     if (action.kind === "enable") {
-      if (vault.locked && !action.password) return "Введите мастер-пароль";
-      if (!status.available || vault.missing) return status.reason ?? "Touch ID недоступен";
+      if (vault.locked && !action.password) return t("Введите мастер-пароль");
+      if (!status.available || vault.missing) return status.reason ? backendMessage(status.reason) : t("Touch ID недоступен");
     }
     touchIdRequest.current = true;
     setTouchIdBusy(true);
@@ -1080,7 +1087,7 @@ function AppShell({
       else await api.enableTouchId(id, vault.locked ? action.password : undefined, status.epoch);
       return null;
     } catch (cause) {
-      return isAppError(cause) ? cause.message : "Не удалось изменить настройку Touch ID";
+      return isAppError(cause) ? backendMessage(cause.message) : t("Не удалось изменить настройку Touch ID");
     } finally {
       if (!expiredSession.current) await refreshTouchId();
       touchIdRequest.current = false;
@@ -1090,7 +1097,7 @@ function AppShell({
 
   function openCloud() {
     if (backgroundRef.current || syncingRef.current.size) {
-      toast.push({ variant: "info", title: "Завершается синхронизация. Повторите через несколько секунд." });
+      toast.push({ variant: "info", title: t("Завершается синхронизация. Повторите через несколько секунд.") });
       return;
     }
     setCloudOpen(true);
@@ -1105,7 +1112,7 @@ function AppShell({
         applySnapshot(await api.restoreGroup(vaultId, id, parentId));
       } else {
         const current = await api.entryDetail(vaultId, id);
-        if (!current.inRecycleBin) throw new Error("Запись уже восстановлена.");
+        if (!current.inRecycleBin) throw new Error(t("Запись уже восстановлена."));
         await api.moveEntry(vaultId, id, parentId);
         await reload(vaultId);
       }
@@ -1114,9 +1121,9 @@ function AppShell({
       selectVault(vaultId);
       setGroupId(kind === "group" ? id : parentId === snapshots[vaultId]?.root.id ? null : parentId);
       if (kind === "entry") setSelection({ vaultId, entryId: id });
-      await persistChange(vaultId, kind === "group" ? "Группа восстановлена" : "Запись восстановлена");
+      await persistChange(vaultId, kind === "group" ? t("Группа восстановлена") : t("Запись восстановлена"));
     } catch (cause) {
-      notifyError("Не удалось восстановить из корзины", cause);
+      notifyError(t("Не удалось восстановить из корзины"), cause);
     } finally {
       setRestoring(false);
     }
@@ -1164,7 +1171,7 @@ function AppShell({
 
   const submitEditor = useCallback(
     (input: EntryInput, groupId: string): Promise<string | null> => {
-      if (!editor) return Promise.resolve("Редактор закрыт");
+      if (!editor) return Promise.resolve(t("Редактор закрыт"));
       if (submissionRef.current) return submissionRef.current;
       const { vaultId } = editor;
       // После удаления доступа номера полей KDBX меняются. Переводим id
@@ -1199,7 +1206,7 @@ function AppShell({
         setDetailVersion((v) => v + 1);
         setDetail(changed);
         await reload(vaultId);
-        await persistChange(vaultId, editor.mode === "create" ? "Запись создана" : "Запись обновлена");
+        await persistChange(vaultId, editor.mode === "create" ? t("Запись создана") : t("Запись обновлена"));
         setEditor(null);
         return null;
       })();
@@ -1218,11 +1225,11 @@ function AppShell({
     const permanent = detail.inRecycleBin || !snapshot?.recycleBinEnabled;
 
     setConfirm({
-      title: permanent ? "Удалить запись навсегда?" : "Удалить запись?",
+      title: permanent ? t("Удалить запись навсегда?") : t("Удалить запись?"),
       description: permanent
-        ? `Запись «${detail.title}» и её вложения будут удалены без возможности восстановления.`
-        : `Запись «${detail.title}» переместится в корзину базы.`,
-      confirmLabel: permanent ? "Удалить навсегда" : "В корзину",
+        ? t("Запись «{0}» и её вложения будут удалены без возможности восстановления.", detail.title)
+        : t("Запись «{0}» переместится в корзину базы.", detail.title),
+      confirmLabel: permanent ? t("Удалить навсегда") : t("В корзину"),
       destructive: true,
       action: async () => {
         await api.deleteEntry(selection.vaultId, selection.entryId);
@@ -1240,7 +1247,7 @@ function AppShell({
                 parentId: detail.groupId,
               },
         );
-        await persistChange(selection.vaultId, permanent ? "Запись удалена" : "Запись перемещена в корзину");
+        await persistChange(selection.vaultId, permanent ? t("Запись удалена") : t("Запись перемещена в корзину"));
       },
     });
   }, [selection, detail, snapshots, clearSelection, reload, persistChange]);
@@ -1259,9 +1266,9 @@ function AppShell({
           setDetail(updated);
         }
         await reload(selection.vaultId);
-        await persistChange(selection.vaultId, "Версия восстановлена");
+        await persistChange(selection.vaultId, t("Версия восстановлена"));
       } catch (cause) {
-        notifyError("Не удалось восстановить версию", cause);
+        notifyError(t("Не удалось восстановить версию"), cause);
       } finally {
         setUpdatingEntry(false);
       }
@@ -1278,9 +1285,9 @@ function AppShell({
       const updated = await api.addAttachment(selection.vaultId, selection.entryId, path);
       if (selectedRef.current === selection) setDetail(updated);
       await reload(selection.vaultId);
-      await persistChange(selection.vaultId, "Файл добавлен");
+      await persistChange(selection.vaultId, t("Файл добавлен"));
     } catch (cause) {
-      notifyError("Не удалось добавить файл", cause);
+      notifyError(t("Не удалось добавить файл"), cause);
     } finally {
       setUpdatingEntry(false);
     }
@@ -1293,9 +1300,9 @@ function AppShell({
         const path = await dialogs.pickSavePath(name);
         if (!path) return;
         await api.exportAttachment(selection.vaultId, selection.entryId, name, path);
-        toast.push({ variant: "success", title: "Файл сохранён на диск" });
+        toast.push({ variant: "success", title: t("Файл сохранён на диск") });
       } catch (cause) {
-        notifyError("Не удалось сохранить файл", cause);
+        notifyError(t("Не удалось сохранить файл"), cause);
       }
     },
     [selection, toast, notifyError],
@@ -1305,15 +1312,15 @@ function AppShell({
     (name: string) => {
       if (!selection) return;
       setConfirm({
-        title: `Удалить вложение «${name}»?`,
-        description: "Файл будет удалён из базы без возможности восстановления.",
-        confirmLabel: "Удалить",
+        title: t("Удалить вложение «{0}»?", name),
+        description: t("Файл будет удалён из базы без возможности восстановления."),
+        confirmLabel: t("Удалить"),
         destructive: true,
         action: async () => {
           const updated = await api.removeAttachment(selection.vaultId, selection.entryId, name);
           if (selectedRef.current === selection) setDetail(updated);
           await reload(selection.vaultId);
-          await persistChange(selection.vaultId, "Вложение удалено");
+          await persistChange(selection.vaultId, t("Вложение удалено"));
         },
       });
     },
@@ -1335,14 +1342,14 @@ function AppShell({
             const updated = await api.entryDetail(vaultId, entryId);
             if (selectedRef.current === selection) setDetail(updated);
           } catch (cause) {
-            notifyError("Не удалось обновить историю записи", cause);
+            notifyError(t("Не удалось обновить историю записи"), cause);
           }
         }
       }
       await reload(vaultId);
-      await persistChange(vaultId, favorite ? "Добавлено в избранное" : "Удалено из избранного");
+      await persistChange(vaultId, favorite ? t("Добавлено в избранное") : t("Удалено из избранного"));
     } catch (cause) {
-      notifyError("Не удалось изменить избранное", cause);
+      notifyError(t("Не удалось изменить избранное"), cause);
     } finally {
       setUpdatingEntry(false);
     }
@@ -1359,7 +1366,7 @@ function AppShell({
       (entry.kind === "server" && !access)
     )
       return;
-    const label = { username: "Логин", password: "Пароль", totp: "Код TOTP" }[field];
+    const label = { username: t("Логин"), password: t("Пароль"), totp: t("Код TOTP") }[field];
     try {
       const timeout = field === "username" ? 0 : settings.clipboardSeconds;
       await api.copyEntryField(vaultId, entry.id, access?.id ?? null, field, timeout, access ?? null);
@@ -1367,11 +1374,11 @@ function AppShell({
       remember(vaultId, entry.id);
       toast.push({
         variant: "success",
-        title: label + " скопирован",
-        description: timeout ? "Буфер очистится через " + timeout + " с" : undefined,
+        title: label + t(" скопирован"),
+        description: timeout ? t("Буфер очистится через ") + timeout + t(" с") : undefined,
       });
     } catch (cause) {
-      notifyError("Не удалось скопировать", cause);
+      notifyError(t("Не удалось скопировать"), cause);
     }
   }
 
@@ -1382,11 +1389,11 @@ function AppShell({
         await api.copySecret(value, secret ? settings.clipboardSeconds : 0);
         toast.push({
           variant: "success",
-          title: "Скопировано в буфер",
-          description: secret ? `${label} · буфер очистится через ${settings.clipboardSeconds} с` : label,
+          title: t("Скопировано в буфер"),
+          description: secret ? t("{0} · буфер очистится через {1} с", label, settings.clipboardSeconds) : label,
         });
       } catch (cause) {
-        notifyError("Не удалось скопировать", cause);
+        notifyError(t("Не удалось скопировать"), cause);
       }
     },
     [toast, notifyError, settings.clipboardSeconds],
@@ -1397,7 +1404,7 @@ function AppShell({
       try {
         await api.openUrl(url);
       } catch (cause) {
-        notifyError("Не удалось открыть ссылку", cause);
+        notifyError(t("Не удалось открыть ссылку"), cause);
       }
     },
     [notifyError],
@@ -1419,9 +1426,9 @@ function AppShell({
             : await api.renameGroup(view.id, groupDialog.groupId, name);
         applySnapshot(snapshot);
         setGroupDialog(null);
-        await persistChange(view.id, groupDialog.mode === "create" ? "Группа создана" : "Группа переименована");
+        await persistChange(view.id, groupDialog.mode === "create" ? t("Группа создана") : t("Группа переименована"));
       } catch (cause) {
-        notifyError("Не удалось сохранить группу", cause);
+        notifyError(t("Не удалось сохранить группу"), cause);
       } finally {
         setGroupBusy(false);
       }
@@ -1435,11 +1442,11 @@ function AppShell({
       const permanent = !activeSnapshot?.recycleBinEnabled || recycleBinIds(activeSnapshot.root).has(id);
       const count = activeSnapshot ? (findGroup(activeSnapshot.root, id)?.entryCount ?? 0) : 0;
       setConfirm({
-        title: permanent ? `Удалить группу «${name}» навсегда?` : `Удалить группу «${name}»?`,
+        title: permanent ? t("Удалить группу «{0}» навсегда?", name) : t("Удалить группу «{0}»?", name),
         description: permanent
-          ? `Группа и все вложенные группы будут удалены безвозвратно. Записей внутри — ${count}.`
-          : `Группа и все записи в ней переместятся в корзину. Записей внутри — ${count}.`,
-        confirmLabel: permanent ? "Удалить навсегда" : "В корзину",
+          ? t("Группа и все вложенные группы будут удалены безвозвратно. Записей внутри — {0}.", count)
+          : t("Группа и все записи в ней переместятся в корзину. Записей внутри — {0}.", count),
+        confirmLabel: permanent ? t("Удалить навсегда") : t("В корзину"),
         destructive: true,
         action: async () => {
           applySnapshot(await api.deleteGroup(view.id, id));
@@ -1447,7 +1454,7 @@ function AppShell({
           clearSelection();
           const parentId = activeSnapshot && parentOf(activeSnapshot.root, id);
           setUndo(!permanent && parentId ? { kind: "group", vaultId: view.id, id, name, parentId } : null);
-          await persistChange(view.id, "Группа удалена");
+          await persistChange(view.id, t("Группа удалена"));
         },
       });
     },
@@ -1482,7 +1489,7 @@ function AppShell({
       backgroundRef.current ||
       syncingRef.current.size
     ) {
-      toast.push({ variant: "info", title: "Дождитесь завершения операции перед выходом" });
+      toast.push({ variant: "info", title: t("Дождитесь завершения операции перед выходом") });
       return;
     }
 
@@ -1493,15 +1500,15 @@ function AppShell({
         const dirty = (await api.listVaults()).some((vault) => vault.dirty);
         if (expiredSession.current || epoch !== closeEpoch.current) return;
         if (submissionRef.current || saveQueue.current || backgroundRef.current || syncingRef.current.size) {
-          toast.push({ variant: "info", title: "Дождитесь завершения сохранения" });
+          toast.push({ variant: "info", title: t("Дождитесь завершения сохранения") });
           return;
         }
         if (dirty || draftChanged(draftRef.current)) {
           setConfirm({
-            title: "Закрыть приложение?",
+            title: t("Закрыть приложение?"),
             description:
-              "Есть несохранённые изменения в редакторе или базах. Вернитесь к работе, чтобы сохранить их, или подтвердите выход без сохранения.",
-            confirmLabel: "Закрыть без сохранения",
+              t("Есть несохранённые изменения в редакторе или базах. Вернитесь к работе, чтобы сохранить их, или подтвердите выход без сохранения."),
+            confirmLabel: t("Закрыть без сохранения"),
             destructive: true,
             action: () => api.quit(),
           });
@@ -1509,7 +1516,7 @@ function AppShell({
           await api.quit();
         }
       } catch (cause) {
-        notifyError("Не удалось проверить сохранение перед выходом", cause);
+        notifyError(t("Не удалось проверить сохранение перед выходом"), cause);
       } finally {
         checkingClose.current = false;
       }
@@ -1606,19 +1613,19 @@ function AppShell({
     (view.kind === "vault" && activeVault !== undefined && !activeVault.locked);
 
   const emptyTitle = isSearching
-    ? "Ничего не найдено"
+    ? t("Ничего не найдено")
     : view.kind === "favorites"
-      ? "Нет избранных записей"
+      ? t("Нет избранных записей")
       : view.kind === "recent"
-        ? "Нет недавних записей"
-        : "Записей пока нет";
+        ? t("Нет недавних записей")
+        : t("Записей пока нет");
   const emptyDescription = isSearching
-    ? "Попробуйте другой запрос или разблокируйте больше баз — поиск идёт только по открытым."
+    ? t("Попробуйте другой запрос или разблокируйте больше баз — поиск идёт только по открытым.")
     : view.kind === "favorites"
-      ? "Нажмите звезду в карточке записи открытой базы."
+      ? t("Нажмите звезду в карточке записи открытой базы.")
       : view.kind === "recent"
-        ? "Здесь появятся последние 20 открытых записей. При блокировке базы её записи исчезнут."
-        : "Создайте первую запись — она появится здесь.";
+        ? t("Здесь появятся последние 20 открытых записей. При блокировке базы её записи исчезнут.")
+        : t("Создайте первую запись — она появится здесь.");
 
   const selectedVaultName = selection ? (snapshots[selection.vaultId]?.vault.name ?? "") : "";
 
@@ -1652,11 +1659,11 @@ function AppShell({
           !settings.backgroundSync || !syncConfig?.account
             ? null
             : backgroundVault
-              ? { kind: "receiving", message: "Получаем обновление базы…" }
+              ? { kind: "receiving", message: t("Получаем обновление базы…") }
               : checking
-                ? { kind: "checking", message: "Проверяем облачные версии…" }
+                ? { kind: "checking", message: t("Проверяем облачные версии…") }
                 : checkError
-                  ? { kind: "error", message: "Не удалось проверить облако. " + checkError }
+                  ? { kind: "error", message: t("Не удалось проверить облако. ") + backendMessage(checkError) }
                   : null
         }
         onLockAll={requestLockAll}
@@ -1715,13 +1722,13 @@ function AppShell({
               role="status"
               className="flex items-center justify-between gap-2 border-b border-border bg-muted px-3 py-1 text-sm"
             >
-              <span className="truncate">В корзине · {undo.name}</span>
+              <span className="truncate">{t("В корзине ·")} {undo.name}</span>
               <Button
                 size="sm"
                 disabled={restoring || syncing.has(undo.vaultId) || backgroundVault === undo.vaultId || saving}
                 onClick={() => void restoreItem(undo, undo.parentId)}
               >
-                Отменить удаление
+                {t("Отменить удаление")}
               </Button>
             </div>
           )}
@@ -1733,14 +1740,14 @@ function AppShell({
                 className="flex items-center justify-between gap-2 border-b border-border bg-warning/10 px-3 py-1 text-xs"
               >
                 <span className="truncate">
-                  {v.name} · {v.locked ? "черновик до выхода из приложения" : "изменения не сохранены на диск"}
+                  {v.name} · {v.locked ? t("черновик до выхода из приложения") : t("изменения не сохранены на диск")}
                 </span>
                 <Button
                   size="sm"
                   disabled={saving}
                   onClick={() => (v.locked ? selectVault(v.id) : void (v.canSave ? save(v.id) : saveAs(v.id)))}
                 >
-                  {v.locked ? "Разблокировать" : v.canSave ? "Сохранить базу" : "Сохранить копию"}
+                  {v.locked ? t("Разблокировать") : v.canSave ? t("Сохранить базу") : t("Сохранить копию")}
                 </Button>
               </div>
             ))}
@@ -1756,18 +1763,18 @@ function AppShell({
               {!activeVault.canSave ? (
                 <span
                   className="shrink-0 rounded-sm bg-warning/15 px-1.5 py-0.5 text-[11px] font-medium"
-                  title="Формат KDBX 3.x не поддерживает сохранение. Сделайте копию в KDBX 4.1."
+                  title={t("Формат KDBX 3.x не поддерживает сохранение. Сделайте копию в KDBX 4.1.")}
                 >
-                  Только чтение
+                  {t("Только чтение")}
                 </span>
               ) : null}
               {activeVault.dirty ? (
                 <span className="shrink-0 text-xs text-warning" role="status">
-                  ● Не сохранено на диск
+                  {t("● Не сохранено на диск")}
                 </span>
               ) : (
                 <span className="shrink-0 text-xs text-muted-foreground" role="status">
-                  На диске сохранено
+                  {t("На диске сохранено")}
                 </span>
               )}
 
@@ -1779,29 +1786,29 @@ function AppShell({
                     onClick={() => void save(activeVault.id)}
                     disabled={saving || !activeVault.dirty}
                     aria-busy={saving}
-                    title={isMac ? "Сохранить (⌘S)" : "Сохранить (Ctrl+S)"}
+                    title={isMac ? t("Сохранить (⌘S)") : t("Сохранить (Ctrl+S)")}
                   >
                     <Save className="h-3.5 w-3.5" aria-hidden="true" />
-                    {saving ? "Сохраняем…" : "Сохранить"}
+                    {saving ? t("Сохраняем…") : t("Сохранить")}
                   </Button>
                 ) : null}
                 <Button
                   variant="secondary"
                   size="sm"
                   onClick={() => void saveAs(activeVault.id)}
-                  title="Сохранить копию в новом файле"
+                  title={t("Сохранить копию в новом файле")}
                 >
                   <FolderOutput className="h-3.5 w-3.5" aria-hidden="true" />
-                  {activeVault.canSave ? "Сохранить как…" : "Сохранить как KDBX 4.1…"}
+                  {activeVault.canSave ? t("Сохранить как…") : t("Сохранить как KDBX 4.1…")}
                 </Button>
                 <Button
                   variant="ghost"
                   size="sm"
                   onClick={() => requestLock(activeVault.id)}
-                  title="Заблокировать (⌘L)"
+                  title={t("Заблокировать (⌘L)")}
                 >
                   <Lock className="h-3.5 w-3.5" aria-hidden="true" />
-                  Заблокировать
+                  {t("Заблокировать")}
                 </Button>
               </div>
             </div>
@@ -1810,7 +1817,7 @@ function AppShell({
           <div className="flex min-h-0 flex-1">
             {!initialized ? (
               <p role="status" className="m-auto text-sm text-muted-foreground">
-                Загружаем базы…
+                {t("Загружаем базы…")}
               </p>
             ) : view.kind === "welcome" || vaults.length === 0 ? (
               <Welcome
@@ -1961,11 +1968,11 @@ function AppShell({
           if (!groupBusy) setGroupDialog(null);
         }}
         size="sm"
-        title={groupDialog?.mode === "rename" ? "Переименовать группу" : "Новая группа"}
+        title={groupDialog?.mode === "rename" ? t("Переименовать группу") : t("Новая группа")}
         footer={
           <>
             <Button variant="ghost" disabled={groupBusy} onClick={() => setGroupDialog(null)}>
-              Отмена
+              {t("Отмена")}
             </Button>
             <Button
               type="submit"
@@ -1973,13 +1980,13 @@ function AppShell({
               variant="primary"
               disabled={groupBusy || groupName.trim().length === 0}
             >
-              {groupDialog?.mode === "rename" ? "Переименовать" : "Создать"}
+              {groupDialog?.mode === "rename" ? t("Переименовать") : t("Создать")}
             </Button>
           </>
         }
       >
         <form id="group-form" onSubmit={(event) => void submitGroup(event)}>
-          <Field label="Название группы" htmlFor="group-name">
+          <Field label={t("Название группы")} htmlFor="group-name">
             <Input
               id="group-name"
               value={groupName}
@@ -1997,7 +2004,7 @@ function AppShell({
         onConfirm={() => void runConfirm()}
         title={confirm?.title ?? ""}
         description={confirm?.description ?? ""}
-        confirmLabel={confirm?.confirmLabel ?? "Подтвердить"}
+        confirmLabel={confirm?.confirmLabel ?? t("Подтвердить")}
         destructive={confirm?.destructive}
         busy={confirmBusy}
       />
@@ -2010,9 +2017,9 @@ function NoUnlocked({ vaults, onSelect }: { vaults: VaultInfo[]; onSelect: (id: 
     <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
       <Lock className="h-9 w-9 text-muted-foreground" aria-hidden="true" />
       <div className="space-y-1">
-        <p className="text-sm font-medium">Нет открытых баз</p>
+        <p className="text-sm font-medium">{t("Нет открытых баз")}</p>
         <p className="max-w-xs text-xs leading-relaxed text-muted-foreground">
-          Разблокируйте базу, чтобы просматривать записи и искать по ним.
+          {t("Разблокируйте базу, чтобы просматривать записи и искать по ним.")}
         </p>
       </div>
       <div className="flex flex-wrap justify-center gap-2">

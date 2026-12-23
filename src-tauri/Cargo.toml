@@ -2,7 +2,7 @@
 name = "passmanager"
 version = "0.1.0"
 description = "Passmanager — менеджер паролей для файлов .kdbx"
-authors = ["you"]
+authors = ["Passmanager contributors"]
 edition = "2024"
 
 [lib]
