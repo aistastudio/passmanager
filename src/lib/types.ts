@@ -54,6 +54,14 @@ export interface VaultSnapshot {
   editorDraft?: string;
 }
 
+export interface TouchIdStatus {
+  supported: boolean;
+  available: boolean;
+  enabled: boolean;
+  reason: string | null;
+  epoch: string;
+}
+
 export interface CustomField {
   key: string;
   value: string;

@@ -556,6 +556,12 @@ export function createMockApi(): Api {
       return { ...snapshot(vault), editorDraft };
     },
 
+    touchIdStatus: async () => ({ supported: false, available: false, enabled: false, reason: null, epoch: "" }),
+    enableTouchId: async () => fail("touch_id_unavailable", "Touch ID недоступен"),
+    disableTouchId: async () => fail("touch_id_unavailable", "Touch ID недоступен"),
+    unlockVaultTouchId: async () => fail("touch_id_unavailable", "Touch ID недоступен"),
+    cancelTouchId: async () => {},
+
     lockVault: async (id, discardChanges) => {
       const vault = find(id);
       if (!vault.info.locked && vault.info.dirty && !discardChanges) fail("dirty", "Сначала сохраните изменения базы");

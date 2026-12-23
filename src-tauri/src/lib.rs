@@ -6,6 +6,7 @@ pub mod password;
 pub mod store;
 pub mod sync;
 pub mod totp;
+mod touch_id;
 pub mod vault;
 
 use std::path::PathBuf;
@@ -20,6 +21,7 @@ use vault::Registry;
 
 pub struct AppState {
     registry: Mutex<Registry>,
+    touch_id: Option<touch_id::TouchId>,
     store_path: Option<PathBuf>,
     sync: Mutex<SyncState>,
     session_access: Mutex<sync::session::SessionAccess>,
@@ -51,6 +53,7 @@ impl AppState {
         let sync = sync_path.as_deref().map(SyncState::load).unwrap_or_default();
         Self {
             registry: Mutex::new(registry),
+            touch_id: None,
             store_path,
             sync: Mutex::new(sync),
             session_access: Default::default(),
@@ -110,6 +113,11 @@ pub fn with_handlers<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Bu
         commands::create_vault,
         commands::remove_vault,
         commands::unlock_vault,
+        touch_id::touch_id_status,
+        touch_id::enable_touch_id,
+        touch_id::disable_touch_id,
+        touch_id::unlock_vault_touch_id,
+        touch_id::cancel_touch_id,
         commands::lock_vault,
         commands::lock_all_vaults,
         commands::idle_lock,
@@ -276,12 +284,14 @@ pub fn run() {
                 let _ = registry.add(&vault_path);
             }
         }
-        app.manage(AppState::with_credentials(
+        let mut state = AppState::with_credentials(
             registry,
             store_path,
             sync_path,
             Arc::new(KeyringStore::new("dev.passmanager.app.sync")),
-        ));
+        );
+        state.touch_id = touch_id::TouchId::system(app.path().app_local_data_dir().ok());
+        app.manage(state);
 
         // Только фронтенд знает, есть ли правки в ещё не применённой форме.
         // Он проверяет черновик и базы, затем вызывает quit_app.

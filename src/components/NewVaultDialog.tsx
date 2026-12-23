@@ -62,7 +62,8 @@ export function NewVaultDialog({ open, onClose, onCreate }: NewVaultDialogProps)
         if (!busy) onClose();
       }}
       title="Новая база"
-      description="Будет создан файл KDBX 4.1 с шифрованием AES-256 и защитой пароля Argon2id."
+      description="Задайте мастер-пароль для новой базы. Он понадобится для открытия этого файла KDBX."
+      busy={busy}
       footer={
         <>
           <Button variant="ghost" onClick={onClose} disabled={busy}>
@@ -98,7 +99,7 @@ export function NewVaultDialog({ open, onClose, onCreate }: NewVaultDialogProps)
           label="Мастер-пароль"
           htmlFor="new-vault-password"
           error={errors.password}
-          hint="Пароль не сохраняется в приложении и не подлежит восстановлению."
+          hint={`Минимум ${MIN_PASSWORD_LENGTH} символов. Сохраните пароль в надёжном месте. Восстановить его через облако нельзя.`}
         >
           <div className="relative">
             <Input

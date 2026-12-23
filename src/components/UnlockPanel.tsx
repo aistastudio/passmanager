@@ -1,40 +1,58 @@
 import { useDisclosure } from "../hooks/useDisclosure";
-import { useState, type FormEvent } from "react";
-import { Eye, EyeOff, Lock, Trash2 } from "lucide-react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import { Eye, EyeOff, Fingerprint, Lock, Trash2 } from "lucide-react";
 
-import type { VaultInfo } from "../lib/types";
+import type { TouchIdStatus, VaultInfo } from "../lib/types";
 import { Button } from "./ui/Button";
 import { Field, Input } from "./ui/Input";
 
 interface UnlockPanelProps {
   vault: VaultInfo;
+  touchId?: TouchIdStatus;
   onUnlock: (password: string) => Promise<string | null>;
+  onUnlockTouchId: () => Promise<string | null>;
   onRemove: () => void;
 }
 
-export function UnlockPanel({ vault, onUnlock, onRemove }: UnlockPanelProps) {
+export function UnlockPanel({ vault, touchId, onUnlock, onUnlockTouchId, onRemove }: UnlockPanelProps) {
   const [password, setPassword] = useState("");
   const [revealed, setRevealed] = useDisclosure();
   const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [touchIdError, setTouchIdError] = useState<string | null>(null);
+  const [busy, setBusy] = useState<"password" | "touchId" | null>(null);
+  const request = useRef(false);
+  const passwordInput = useRef<HTMLInputElement>(null);
+  const canUseTouchId = (!vault.missing || vault.dirty) && touchId?.supported && touchId.available && touchId.enabled;
 
-  const submit = async (event: FormEvent) => {
-    event.preventDefault();
-    if (busy) return;
-    setBusy(true);
+  const unlock = async (method: "password" | "touchId") => {
+    if (request.current || (method === "touchId" && !canUseTouchId)) return;
+    request.current = true;
+    setBusy(method);
     setError(null);
-    const message = await onUnlock(password);
-    setBusy(false);
+    setTouchIdError(null);
+    const message = await (method === "touchId" ? onUnlockTouchId() : onUnlock(password));
+    request.current = false;
+    setBusy(null);
     if (message) {
-      setError(message);
+      if (method === "touchId") setTouchIdError(message);
+      else setError(message);
     } else {
       setPassword("");
     }
   };
 
+  const submit = (event: FormEvent) => {
+    event.preventDefault();
+    if (password.length > 0) void unlock("password");
+  };
+
+  useEffect(() => {
+    if (touchIdError && !busy) passwordInput.current?.focus();
+  }, [touchIdError, busy]);
+
   return (
     <div className="flex flex-1 items-center justify-center p-6">
-      <form onSubmit={submit} className="w-full max-w-sm space-y-5" aria-busy={busy}>
+      <form onSubmit={submit} className="w-full max-w-sm space-y-5" aria-busy={!!busy}>
         <div className="space-y-2 text-center">
           <span className="mx-auto flex h-11 w-11 items-center justify-center rounded-full bg-secondary text-muted-foreground">
             <Lock className="h-5 w-5" aria-hidden="true" />
@@ -53,14 +71,22 @@ export function UnlockPanel({ vault, onUnlock, onRemove }: UnlockPanelProps) {
 
         {vault.missing ? (
           <p role="alert" className="rounded-md bg-destructive/10 px-3 py-2 text-xs text-destructive">
-            Файл не найден по этому пути. Подключите его заново или уберите из списка.
+            {vault.dirty
+              ? "Файл не найден по этому пути. Разблокируйте черновик и сохраните базу через «Сохранить как…»."
+              : "Файл не найден по этому пути. Подключите его заново или уберите из списка."}
           </p>
         ) : null}
 
-        <Field label="Мастер-пароль" htmlFor="unlock-password" error={error}>
+        <Field
+          label="Мастер-пароль"
+          htmlFor="unlock-password"
+          error={error}
+          hint="Введите пароль, который вы задали при создании этой базы."
+        >
           <div className="relative">
             <Input
               id="unlock-password"
+              ref={passwordInput}
               type={revealed ? "text" : "password"}
               value={password}
               onChange={(event) => setPassword(event.target.value)}
@@ -90,14 +116,32 @@ export function UnlockPanel({ vault, onUnlock, onRemove }: UnlockPanelProps) {
           type="submit"
           variant="primary"
           className="w-full"
-          disabled={busy || password.length === 0}
-          aria-busy={busy}
+          disabled={!!busy || password.length === 0}
+          aria-busy={busy === "password"}
         >
-          {busy ? "Расшифровываем…" : "Разблокировать"}
+          {busy === "password" ? "Расшифровываем…" : "Разблокировать"}
         </Button>
 
+        {(canUseTouchId || busy === "touchId") && (
+          <Button
+            type="button"
+            className="w-full"
+            disabled={!!busy}
+            aria-busy={busy === "touchId"}
+            onClick={() => void unlock("touchId")}
+          >
+            <Fingerprint className="h-4 w-4" aria-hidden="true" />
+            {busy === "touchId" ? "Ожидаем Touch ID…" : "Разблокировать с Touch ID"}
+          </Button>
+        )}
+        {touchIdError && (
+          <p role="alert" className="text-xs text-destructive">
+            {touchIdError}
+          </p>
+        )}
+
         <div className="text-center">
-          <Button variant="ghost" size="sm" onClick={onRemove} className="text-muted-foreground">
+          <Button variant="ghost" size="sm" disabled={!!busy} onClick={onRemove} className="text-muted-foreground">
             <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
             Убрать из списка
           </Button>

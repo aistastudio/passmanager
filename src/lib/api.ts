@@ -20,6 +20,7 @@ import type {
   SyncConfigInfo,
   SyncServerConfig,
   TotpCode,
+  TouchIdStatus,
   VaultInfo,
   VaultSnapshot,
   VaultSyncStatus,
@@ -31,6 +32,11 @@ export interface Api {
   createVault(path: string, password: string, name: string): Promise<VaultSnapshot>;
   removeVault(id: string): Promise<VaultInfo[]>;
   unlockVault(id: string, password: string): Promise<VaultSnapshot>;
+  touchIdStatus(id: string): Promise<TouchIdStatus>;
+  enableTouchId(id: string, password: string, epoch: string): Promise<void>;
+  disableTouchId(id: string): Promise<void>;
+  unlockVaultTouchId(id: string, epoch: string): Promise<VaultSnapshot>;
+  cancelTouchId(): Promise<void>;
   lockVault(id: string, discardChanges?: boolean): Promise<VaultInfo>;
   idleLock(editorId?: string, editor?: string): Promise<VaultInfo[]>;
   lockAllVaults(discardChanges?: boolean): Promise<VaultInfo[]>;
@@ -111,6 +117,11 @@ const tauriApi: Api = {
   createVault: (path, password, name) => invoke<VaultSnapshot>("create_vault", { path, password, name }),
   removeVault: (id) => invoke<VaultInfo[]>("remove_vault", { id }),
   unlockVault: (id, password) => invoke<VaultSnapshot>("unlock_vault", { id, password }),
+  touchIdStatus: (id) => invoke<TouchIdStatus>("touch_id_status", { id }),
+  enableTouchId: (id, password, epoch) => invoke<void>("enable_touch_id", { id, password, epoch }),
+  disableTouchId: (id) => invoke<void>("disable_touch_id", { id }),
+  unlockVaultTouchId: (id, epoch) => invoke<VaultSnapshot>("unlock_vault_touch_id", { id, epoch }),
+  cancelTouchId: () => invoke<void>("cancel_touch_id"),
   lockVault: (id, discardChanges = false) => invoke<VaultInfo>("lock_vault", { id, discardChanges }),
   idleLock: (editorId, editor) => invoke<VaultInfo[]>("idle_lock", { editorId, editor }),
   lockAllVaults: (discardChanges = false) => invoke<VaultInfo[]>("lock_all_vaults", { discardChanges }),

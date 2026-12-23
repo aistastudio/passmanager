@@ -192,6 +192,34 @@ test("ожидание открытия другой базы не позвол�
   expect(document.querySelector("[inert]")).toBeNull();
 });
 
+test("из настроек можно задать пароль новой базы и вернуться к несохранённым настройкам", async () => {
+  await personal();
+  const pick = vi.spyOn(dialogs, "pickSavePath").mockResolvedValue("/demo.kdbx");
+  const create = vi.spyOn(api, "createVault");
+  click("Настройки");
+  fireEvent.click(screen.getByRole("checkbox", { name: /Автосохранение на диск/ }));
+  click("Создать базу с мастер-паролем");
+  const dialog = within(screen.getByRole("dialog", { name: "Новая база" }));
+  expect(screen.queryByRole("dialog", { name: "Настройки" })).toBeNull();
+  expect((dialog.getByLabelText("Мастер-пароль") as HTMLInputElement).type).toBe("password");
+  change("Название базы", "Тестовая");
+  change("Мастер-пароль", "test-only-123");
+  change("Повторите пароль", "test-only-124");
+  click("Выбрать файл и создать");
+  expect(dialog.getByRole("alert").textContent).toBe("Пароли не совпадают");
+  expect(pick).not.toHaveBeenCalled();
+  change("Повторите пароль", "test-only-123");
+  click("Выбрать файл и создать");
+  await screen.findByRole("dialog", { name: "Настройки" });
+  expect(create).toHaveBeenCalledExactlyOnceWith("/demo.kdbx", "test-only-123", "Тестовая");
+  expect((screen.getByRole("checkbox", { name: /Автосохранение на диск/ }) as HTMLInputElement).checked).toBe(false);
+  expect(loadSettings().autoSave).toBe(true);
+  expect(JSON.stringify(localStorage)).not.toContain("test-only-123");
+  click("Создать базу с мастер-паролем");
+  expect((screen.getByLabelText("Мастер-пароль") as HTMLInputElement).value).toBe("");
+  expect((screen.getByLabelText("Повторите пароль") as HTMLInputElement).value).toBe("");
+});
+
 test("автоблокировка отменяет создание базы из старого диалога выбора пути", async () => {
   await personal();
   let finish!: () => void;

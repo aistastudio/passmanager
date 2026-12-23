@@ -120,9 +120,14 @@ export function useVaultStore() {
   }, []);
 
   const unlock = useCallback(
-    async (id: string, password: string) => {
-      const { editorDraft, ...snapshot } = await api.unlockVault(id, password);
-      applySnapshot(snapshot);
+    async (id: string, method: { password: string } | { epoch: string }, canApply: () => boolean) => {
+      const { editorDraft, ...snapshot } =
+        "epoch" in method ? await api.unlockVaultTouchId(id, method.epoch) : await api.unlockVault(id, method.password);
+      if (canApply()) {
+        epoch.current++;
+        setLoading(false);
+        applySnapshot(snapshot);
+      }
       return editorDraft;
     },
     [applySnapshot],

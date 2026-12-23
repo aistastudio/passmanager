@@ -1,6 +1,8 @@
-import { useState } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import type { TouchIdStatus, VaultInfo } from "../lib/types";
 import { Button } from "./ui/Button";
 import { Dialog } from "./ui/Dialog";
+import { Field, Input } from "./ui/Input";
 
 const key = "passmanager.preferences.v1";
 const defaults = { autoSave: true, backgroundSync: true, idleMinutes: 10, clipboardSeconds: 20 };
@@ -23,13 +25,25 @@ export function loadSettings(): Preferences {
 }
 
 export function PreferencesDialog({
+  open,
+  onCreateVault,
   settings,
   onSave,
   onClose,
+  vaults,
+  touchIdStatuses,
+  touchIdBusy,
+  onChangeTouchId,
 }: {
+  open: boolean;
+  onCreateVault: () => void;
   settings: Preferences;
   onSave: (settings: Preferences) => void;
   onClose: () => void;
+  vaults: VaultInfo[];
+  touchIdStatuses: Record<string, TouchIdStatus>;
+  touchIdBusy: boolean;
+  onChangeTouchId: (id: string, password?: string) => Promise<string | null>;
 }) {
   const [values, set] = useState(settings);
   const [error, setError] = useState("");
@@ -45,22 +59,34 @@ export function PreferencesDialog({
   }
   return (
     <Dialog
-      open
+      open={open}
       title="Настройки"
       description="Для всех баз на этом компьютере"
       onClose={onClose}
+      busy={touchIdBusy}
       footer={
         <>
-          <Button variant="ghost" onClick={onClose}>
+          <Button variant="ghost" onClick={onClose} disabled={touchIdBusy}>
             Отмена
           </Button>
-          <Button variant="primary" onClick={save}>
+          <Button variant="primary" onClick={save} disabled={touchIdBusy}>
             Применить
           </Button>
         </>
       }
     >
       <div className="space-y-5 text-sm">
+        <section className="space-y-2 border-b border-border pb-4" aria-labelledby="master-password-heading">
+          <h3 id="master-password-heading" className="font-medium">Мастер-пароль базы</h3>
+          <p className="text-xs text-muted-foreground">
+            У каждой базы свой мастер-пароль. Его задают при создании файла. Для существующей базы нужен её текущий
+            пароль. Пароль от личного кабинета используется только для облака.
+          </p>
+          <Button size="sm" onClick={onCreateVault} disabled={touchIdBusy}>
+            Создать базу с мастер-паролем
+          </Button>
+        </section>
+        <TouchIdPreferences vaults={vaults} statuses={touchIdStatuses} busy={touchIdBusy} onChange={onChangeTouchId} />
         <label className="flex items-start gap-3">
           <input
             type="checkbox"
@@ -120,5 +146,177 @@ export function PreferencesDialog({
         )}
       </div>
     </Dialog>
+  );
+}
+
+function canEnableTouchId(vault: VaultInfo | undefined, status: TouchIdStatus | undefined) {
+  return !!vault && !vault.locked && !vault.missing && status?.supported && status.available && !status.enabled;
+}
+
+function TouchIdPreferences({
+  vaults,
+  statuses,
+  busy,
+  onChange,
+}: {
+  vaults: VaultInfo[];
+  statuses: Record<string, TouchIdStatus>;
+  busy: boolean;
+  onChange: (id: string, password?: string) => Promise<string | null>;
+}) {
+  const [confirming, setConfirming] = useState<string | null>(null);
+  const [password, setPassword] = useState("");
+  const [error, setError] = useState<{ id: string; message: string } | null>(null);
+  const request = useRef(false);
+  const canConfirm =
+    !!confirming && canEnableTouchId(vaults.find((vault) => vault.id === confirming), statuses[confirming]);
+
+  useEffect(() => {
+    if (!canConfirm) {
+      setConfirming(null);
+      setPassword("");
+    }
+  }, [canConfirm]);
+
+  useEffect(() => {
+    const clearPassword = () => setPassword("");
+    window.addEventListener("blur", clearPassword);
+    document.addEventListener("visibilitychange", clearPassword);
+    return () => {
+      window.removeEventListener("blur", clearPassword);
+      document.removeEventListener("visibilitychange", clearPassword);
+    };
+  }, []);
+
+  const change = async (id: string, password?: string) => {
+    if (busy || request.current) return;
+    request.current = true;
+    setError(null);
+    setPassword("");
+    const message = await onChange(id, password);
+    request.current = false;
+    if (message) setError({ id, message });
+    else setConfirming(null);
+  };
+
+  const confirm = (event: FormEvent) => {
+    event.preventDefault();
+    if (confirming && canConfirm && password.length) void change(confirming, password);
+  };
+
+  const supportedVaults = vaults.filter((vault) => statuses[vault.id]?.supported);
+  if (!supportedVaults.length) return null;
+
+  return (
+    <section className="space-y-3 border-b border-border pb-4" aria-labelledby="touch-id-heading">
+      <div>
+        <h3 id="touch-id-heading" className="font-medium">
+          Touch ID
+        </h3>
+        <p className="mt-1 text-xs text-muted-foreground">
+          Для включения подтвердите текущий мастер-пароль базы и приложите палец. Зашифрованная копия пароля
+          останется на этом Mac. Включение и отключение вступают в силу сразу.
+        </p>
+      </div>
+      {supportedVaults.map((vault) => {
+        const status = statuses[vault.id];
+        const label = supportedVaults.some((other) => other.id !== vault.id && other.name === vault.name)
+          ? `${vault.name} (${vault.path})`
+          : vault.name;
+        const canEnable = canEnableTouchId(vault, status);
+        const state = !status.enabled
+          ? "Выключен"
+          : status.available
+            ? "Включён"
+            : "Включён · Touch ID недоступен";
+        const description = !status.available
+          ? status.reason ?? "Touch ID сейчас недоступен."
+          : !status.enabled && vault.missing
+            ? vault.dirty
+              ? "Откройте черновик и сохраните базу через «Сохранить как…»."
+              : "Сначала подключите файл базы заново."
+            : vault.locked && !status.enabled
+              ? "Разблокируйте базу, чтобы включить Touch ID."
+              : null;
+        return (
+          <div key={vault.id} className="space-y-2 rounded-md border border-border p-3">
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <p className="truncate font-medium">{vault.name}</p>
+                <p className="truncate text-xs text-muted-foreground" title={vault.path}>
+                  {vault.path}
+                </p>
+                <p className="text-xs text-muted-foreground">{state}</p>
+                {description && <p className="mt-1 text-xs text-muted-foreground">{description}</p>}
+              </div>
+              {status.enabled ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={busy}
+                  aria-label={`Отключить Touch ID для ${label}`}
+                  onClick={() => {
+                    setConfirming(null);
+                    void change(vault.id);
+                  }}
+                >
+                  Отключить
+                </Button>
+              ) : (
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={busy || !canEnable || confirming === vault.id}
+                  aria-label={`Включить Touch ID для ${label}`}
+                  onClick={() => {
+                    setConfirming(vault.id);
+                    setPassword("");
+                    setError(null);
+                  }}
+                >
+                  Включить
+                </Button>
+              )}
+            </div>
+            {confirming === vault.id && canEnable && (
+              <form className="space-y-2" onSubmit={confirm}>
+                <Field label="Подтвердите мастер-пароль" htmlFor="touch-id-password">
+                  <Input
+                    id="touch-id-password"
+                    type="password"
+                    value={password}
+                    onChange={(event) => setPassword(event.target.value)}
+                    disabled={busy}
+                    autoComplete="current-password"
+                    autoFocus
+                    spellCheck={false}
+                  />
+                </Field>
+                <div className="flex flex-wrap justify-end gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    disabled={busy}
+                    onClick={() => {
+                      setConfirming(null);
+                      setPassword("");
+                    }}
+                  >
+                    Отмена включения
+                  </Button>
+                  <Button size="sm" type="submit" variant="primary" disabled={busy || !password.length} aria-busy={busy}>
+                    {busy ? "Ожидаем Touch ID…" : "Подтвердить и включить"}
+                  </Button>
+                </div>
+              </form>
+            )}
+            {error?.id === vault.id && (
+              <p role="alert" className="text-xs text-destructive">{error.message}</p>
+            )}
+          </div>
+        );
+      })}
+    </section>
   );
 }

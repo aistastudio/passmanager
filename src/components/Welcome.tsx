@@ -36,8 +36,8 @@ export function Welcome({ onAddVaults, onCreateVault, onOpenCloud }: WelcomeProp
         <div className="space-y-2">
           <h1 className="text-xl font-semibold tracking-tight">Добавьте первую базу</h1>
           <p className="text-sm leading-relaxed text-muted-foreground">
-            Passmanager работает с файлами <span className="font-mono">.kdbx</span> — форматом KeePass и KeePassXC.
-            Файлы остаются у вас на диске, приложение только читает и сохраняет их.
+            Создайте базу и задайте для неё мастер-пароль. Если у вас уже есть файл
+            <span className="font-mono"> .kdbx</span> из KeePass или KeePassXC, откройте его с текущим паролем.
           </p>
         </div>
         <div className="flex flex-wrap items-center justify-center gap-2">

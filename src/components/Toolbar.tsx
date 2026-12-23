@@ -130,9 +130,9 @@ export function Toolbar({
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
-          <Button variant="ghost" size="sm" onClick={onCreateVault} title="Создать новую пустую базу">
+          <Button variant="ghost" size="sm" onClick={onCreateVault} title="Создать базу и задать мастер-пароль">
             <Plus className="h-4 w-4" aria-hidden="true" />
-            <span className="hidden xl:inline">Создать базу</span>
+            Создать базу
           </Button>
           <Button variant="ghost" size="sm" onClick={onAddVaults} title="Добавить существующий файл .kdbx">
             <FolderPlus className="h-4 w-4" aria-hidden="true" />

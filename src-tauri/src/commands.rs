@@ -32,6 +32,8 @@ pub fn add_vault(state: State<'_, AppState>, path: String) -> AppResult<VaultInf
 #[tauri::command(async)]
 pub fn remove_vault(state: State<'_, AppState>, id: String) -> AppResult<Vec<VaultInfo>> {
     let mut registry = state.registry();
+    registry.generation(&id)?;
+    state.forget_biometric(&id)?;
     registry.remove(&id)?;
     state.persist(&registry);
     Ok(registry.list())
@@ -60,6 +62,7 @@ pub fn lock_vault(state: State<'_, AppState>, id: String, discard_changes: Optio
     {
         return Err(AppError::new("dirty", "Сначала сохраните изменения базы"));
     }
+    state.cancel_biometric(Some(&id));
     registry.lock(&id)
 }
 
@@ -69,6 +72,7 @@ pub fn idle_lock(
     editor_id: Option<String>,
     editor: Option<String>,
 ) -> AppResult<Vec<VaultInfo>> {
+    state.cancel_biometric(None);
     let editor = editor.map(zeroize::Zeroizing::new);
     state
         .registry()
@@ -81,6 +85,7 @@ pub fn lock_all_vaults(state: State<'_, AppState>, discard_changes: Option<bool>
     if discard_changes != Some(true) && registry.list().iter().any(|vault| !vault.locked && vault.dirty) {
         return Err(AppError::new("dirty", "Сначала сохраните изменения открытых баз"));
     }
+    state.cancel_biometric(None);
     Ok(registry.lock_all())
 }
 

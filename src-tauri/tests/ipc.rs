@@ -661,3 +661,24 @@ fn metadata_report_and_copy_validate_over_ipc() {
     call(&ui, "lock_vault", json!({"id":vault,"discardChanges":true})).unwrap();
     assert_eq!(call(&ui, "copy_entry_field", args).unwrap_err()["code"], "locked");
 }
+
+#[test]
+fn no_touch_id_provider_preserves_password_unlock_and_never_enrolls() {
+    let ui = setup();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/keepassxc31.kdbx");
+    let id = call(&ui, "add_vault", json!({"path":fixture})).unwrap()["id"].clone();
+    let status = call(&ui, "touch_id_status", json!({"id":id})).unwrap();
+    assert_eq!(
+        status,
+        json!({"supported":false,"available":false,"enabled":false,"reason":null,"epoch":""})
+    );
+    for command in ["unlock_vault_touch_id", "enable_touch_id"] {
+        let error = call(&ui, command, json!({"id":id,"password":"do-not-return","epoch":""})).unwrap_err();
+        assert_eq!(error["code"], "touch_id_unavailable");
+        assert!(!error.to_string().contains("do-not-return"));
+    }
+    call(&ui, "cancel_touch_id", json!({})).unwrap();
+    assert_eq!(call(&ui, "list_vaults", json!({})).unwrap()[0]["locked"], true);
+    let unlocked = call(&ui, "unlock_vault", json!({"id":id,"password":"test"})).unwrap();
+    assert_eq!(unlocked["vault"]["locked"], false);
+}

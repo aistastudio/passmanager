@@ -23,10 +23,11 @@ import { ToastProvider, useToast } from "./components/ui/Toast";
 import { PasswordReport } from "./components/PasswordReport";
 import { useRecentEntries } from "./hooks/useRecentEntries";
 import { useTheme } from "./hooks/useTheme";
+import { useTouchIdStatuses } from "./hooks/useTouchIdStatuses";
 import { useVaultStore } from "./hooks/useVaultStore";
 import { api, dialogs, isMock } from "./lib/api";
 import { readDevice } from "./lib/device";
-import { errorMessage } from "./lib/errors";
+import { errorMessage, touchIdUnlockMessage } from "./lib/errors";
 import { isAppError } from "./lib/format";
 import type {
   EntryDetail as EntryDetailDto,
@@ -122,6 +123,7 @@ export default function App() {
       submission?: Promise<string | null> | null,
       opening?: Promise<string | undefined> | null,
       creating?: Promise<unknown> | null,
+      touchIdActive = false,
     ) => {
       pending.current = draft;
       setSession((previous) => previous + 1);
@@ -130,6 +132,7 @@ export default function App() {
       try {
         // Пока операция выполняется, форма уже скрыта. При неуспехе сохраняем
         // саму форму, при успехе правки уже входят в базу (в памяти или на диске).
+        if (touchIdActive) await api.cancelTouchId().catch(() => undefined);
         if (creating) await creating.catch(() => undefined);
         const recovered = opening && (await opening.catch(() => undefined));
         if (recovered) draft = JSON.parse(recovered);
@@ -172,6 +175,7 @@ function AppShell({
     submission?: Promise<string | null> | null,
     opening?: Promise<string | undefined> | null,
     creating?: Promise<unknown> | null,
+    touchIdActive?: boolean,
   ) => void;
 }) {
   const [settings, setSettings] = useState(loadSettings);
@@ -180,6 +184,9 @@ function AppShell({
   const draftRef = useRef<EditorDraft | null>(null);
   const [unlocking, setUnlocking] = useState(false);
   const unlockRequest = useRef<Promise<string | undefined> | null>(null);
+  const biometricUnlock = useRef(false);
+  const touchIdRequest = useRef(false);
+  const [touchIdBusy, setTouchIdBusy] = useState(false);
   const [restored, setRestored] = useState<EditorDraft | null>(null);
   const {
     vaults,
@@ -241,7 +248,8 @@ function AppShell({
   const [restoring, setRestoring] = useState(false);
   const [groupBusy, setGroupBusy] = useState(false);
   const [cloudBusy, setCloudBusy] = useState(false);
-  const changingData = updatingEntry || unlocking || restoring || groupBusy || saving || confirmBusy || cloudBusy;
+  const changingData =
+    updatingEntry || unlocking || touchIdBusy || restoring || groupBusy || saving || confirmBusy || cloudBusy;
   useEffect(() => {
     expiredSession.current = false;
     const invalidate = () => {
@@ -445,6 +453,11 @@ function AppShell({
 
   const activeVault: VaultInfo | undefined =
     view.kind === "vault" ? vaults.find((vault) => vault.id === view.id) : undefined;
+  const touchIdVaults = useMemo(
+    () => preferencesOpen ? vaults.map((vault) => vault.id) : activeVault?.locked ? [activeVault.id] : [],
+    [preferencesOpen, vaults, activeVault],
+  );
+  const { statuses: touchIdStatuses, refresh: refreshTouchId } = useTouchIdStatuses(touchIdVaults);
   const activeSnapshot = view.kind === "vault" ? snapshots[view.id] : undefined;
   const anyUnlocked = vaults.some((vault) => !vault.locked);
   const anyDirty = vaults.some((vault) => !vault.locked && vault.dirty);
@@ -740,34 +753,6 @@ function AppShell({
     [applySnapshot, toast],
   );
 
-  const unlockVault = useCallback(
-    async (id: string, password: string): Promise<string | null> => {
-      if (unlockRequest.current || editor) return "Дождитесь завершения текущей операции";
-      setUnlocking(true);
-      try {
-        unlockRequest.current = unlock(id, password);
-        const serialized = await unlockRequest.current;
-        clearSelection();
-        resetSearch();
-        if (serialized) {
-          const draft: EditorDraft = JSON.parse(serialized);
-          setRestored(draft);
-          setEditor(draft.state);
-        }
-        setView({ kind: "vault", id });
-        setGroupId(null);
-        toast.push({ variant: "success", title: "База открыта" });
-        return null;
-      } catch (cause) {
-        return errorMessage(cause);
-      } finally {
-        unlockRequest.current = null;
-        setUnlocking(false);
-      }
-    },
-    [unlock, toast, editor, clearSelection],
-  );
-
   const doLock = useCallback(
     async (id: string, discardChanges = false) => {
       try {
@@ -785,7 +770,8 @@ function AppShell({
   );
 
   const blockLock = useCallback(() => {
-    if (!changingData && !saveQueue.current && !submissionRef.current) return false;
+    if (!changingData && !unlockRequest.current && !touchIdRequest.current && !saveQueue.current && !submissionRef.current)
+      return false;
     toast.push({ variant: "info", title: "Дождитесь завершения записи перед блокировкой" });
     return true;
   }, [changingData, toast]);
@@ -956,14 +942,16 @@ function AppShell({
     (id: string) => {
       const vault = vaults.find((item) => item.id === id);
       if (!vault) return;
+      const description = vault.locked && vault.dirty
+        ? "При удалении из списка зашифрованный черновик будет потерян. Сначала разблокируйте базу и сохраните её."
+        : vault.locked
+          ? "Файл базы остаётся на диске — он просто исчезнет из списка."
+          : "База открыта: она будет заблокирована, несохранённые изменения потеряются. Файл базы остаётся на диске.";
+      const touchIdNotice =
+        touchIdStatuses[id]?.supported || (isMac && !isMock) ? " Если для базы включён Touch ID, он отключится." : "";
       setConfirm({
         title: `Убрать «${vault.name}» из списка?`,
-        description:
-          vault.locked && vault.dirty
-            ? "При удалении из списка зашифрованный черновик будет потерян. Сначала разблокируйте базу и сохраните её."
-            : vault.locked
-              ? "Файл базы остаётся на диске — он просто исчезнет из списка."
-              : "База открыта: она будет заблокирована, несохранённые изменения потеряются. Файл базы остаётся на диске.",
+        description: description + touchIdNotice,
         confirmLabel: "Убрать",
         destructive: true,
         action: async () => {
@@ -977,7 +965,7 @@ function AppShell({
         },
       });
     },
-    [vaults, removeVault, view, clearSelection],
+    [vaults, removeVault, view, clearSelection, touchIdStatuses],
   );
 
   // --- Записи ------------------------------------------------------------------
@@ -1024,6 +1012,75 @@ function AppShell({
     toast.push({ variant: "info", title: "Дождитесь обновления этой базы" });
     return true;
   };
+
+  async function unlockVault(id: string, password?: string): Promise<string | null> {
+    if (expiredSession.current || unlockRequest.current || touchIdRequest.current || editor || changing(id)) {
+      return "Дождитесь завершения текущей операции";
+    }
+    const withTouchId = password === undefined;
+    const status = touchIdStatuses[id];
+    if (withTouchId && (!status?.available || !status.supported || !status.enabled)) {
+      return "Touch ID недоступен. Введите мастер-пароль.";
+    }
+    biometricUnlock.current = withTouchId;
+    setUnlocking(true);
+    try {
+      unlockRequest.current = unlock(
+        id,
+        password === undefined ? { epoch: status.epoch } : { password },
+        () => !expiredSession.current,
+      );
+      const serialized = await unlockRequest.current;
+      if (expiredSession.current) return null;
+      clearSelection();
+      resetSearch();
+      if (serialized) {
+        const draft: EditorDraft = JSON.parse(serialized);
+        setRestored(draft);
+        setEditor(draft.state);
+      }
+      setView({ kind: "vault", id });
+      setGroupId(null);
+      toast.push({ variant: "success", title: "База открыта" });
+      return null;
+    } catch (cause) {
+      if (!withTouchId) return errorMessage(cause);
+      if (!expiredSession.current) void refreshTouchId();
+      return touchIdUnlockMessage(cause);
+    } finally {
+      unlockRequest.current = null;
+      biometricUnlock.current = false;
+      if (!expiredSession.current) setUnlocking(false);
+    }
+  }
+
+  async function changeTouchId(id: string, password?: string): Promise<string | null> {
+    if (expiredSession.current || changingData || touchIdRequest.current || unlockRequest.current || changing(id)) {
+      return "Дождитесь завершения текущей операции";
+    }
+    const vault = vaults.find((item) => item.id === id);
+    const status = touchIdStatuses[id];
+    if (!vault || !status?.supported) return "Touch ID недоступен";
+    if (password !== undefined) {
+      if (vault.locked) return "Разблокируйте базу, чтобы включить Touch ID";
+      if (!password.length) return "Введите мастер-пароль";
+      if (!status.available || vault.missing) return status.reason ?? "Touch ID недоступен";
+    }
+    touchIdRequest.current = true;
+    setTouchIdBusy(true);
+    try {
+      if (password === undefined) await api.disableTouchId(id);
+      else await api.enableTouchId(id, password, status.epoch);
+      return null;
+    } catch (cause) {
+      return isAppError(cause) ? cause.message : "Не удалось изменить настройку Touch ID";
+    } finally {
+      if (!expiredSession.current) await refreshTouchId();
+      touchIdRequest.current = false;
+      if (!expiredSession.current) setTouchIdBusy(false);
+    }
+  }
+
   function openCloud() {
     if (backgroundRef.current || syncingRef.current.size) {
       toast.push({ variant: "info", title: "Завершается синхронизация. Повторите через несколько секунд." });
@@ -1074,6 +1131,7 @@ function AppShell({
     if (view.kind !== "vault") return;
     if (
       unlockRequest.current ||
+      touchIdRequest.current ||
       syncingRef.current.has(view.id) ||
       backgroundRef.current === view.id ||
       saveQueue.current
@@ -1412,6 +1470,7 @@ function AppShell({
       changingData ||
       loading ||
       unlockRequest.current ||
+      touchIdRequest.current ||
       createRequest.current ||
       backgroundRef.current ||
       syncingRef.current.size
@@ -1485,7 +1544,7 @@ function AppShell({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [modalOpen, canCreate, openCreate, activeVault, saveTarget, save, saveAs, requestLock, requestLockAll, addVaults]);
 
-  const needsIdleLock = unlocking || anyUnlocked || totpOpen || newVaultOpen || cloudOpen;
+  const needsIdleLock = unlocking || touchIdBusy || anyUnlocked || totpOpen || newVaultOpen || cloudOpen;
   useEffect(() => {
     if (!needsIdleLock) return;
     let deadline = Date.now() + idleLockMs;
@@ -1494,7 +1553,13 @@ function AppShell({
       if (expired) return;
       expired = true;
       expiredSession.current = true;
-      onIdle(draftRef.current, submissionRef.current, unlockRequest.current, createRequest.current);
+      onIdle(
+        draftRef.current,
+        submissionRef.current,
+        unlockRequest.current,
+        createRequest.current,
+        biometricUnlock.current || touchIdRequest.current,
+      );
     };
     let timer = window.setTimeout(expire, idleLockMs);
     const check = () => {
@@ -1741,7 +1806,9 @@ function AppShell({
               <UnlockPanel
                 key={activeVault.id}
                 vault={activeVault}
+                touchId={touchIdStatuses[activeVault.id]}
                 onUnlock={(password) => unlockVault(activeVault.id, password)}
+                onUnlockTouchId={() => unlockVault(activeVault.id)}
                 onRemove={() => requestRemoveVault(activeVault.id)}
               />
             ) : !anyUnlocked ? (
@@ -1828,7 +1895,17 @@ function AppShell({
         />
       )}
       {preferencesOpen && (
-        <PreferencesDialog settings={settings} onSave={setSettings} onClose={() => setPreferencesOpen(false)} />
+        <PreferencesDialog
+          open={!newVaultOpen}
+          onCreateVault={() => setNewVaultOpen(true)}
+          settings={settings}
+          onSave={setSettings}
+          onClose={() => setPreferencesOpen(false)}
+          vaults={vaults}
+          touchIdStatuses={touchIdStatuses}
+          touchIdBusy={touchIdBusy}
+          onChangeTouchId={changeTouchId}
+        />
       )}
       <NewVaultDialog open={newVaultOpen} onClose={() => setNewVaultOpen(false)} onCreate={createVault} />
 
