@@ -4,6 +4,7 @@ import { Cloud, History, Link2, LogOut, Monitor, RefreshCw, Trash2, Unlink } fro
 import { api, dialogs } from "../lib/api";
 import { PASSMANAGER_CLOUD_URL } from "../lib/cloud";
 import { errorMessage } from "../lib/errors";
+import { isAppError } from "../lib/format";
 import type {
   AccountInfo,
   DeviceInfo,
@@ -102,6 +103,7 @@ export function CloudDialog({ open, onClose, vaults, config, onChanged, onBusyCh
   const [pendingEmail, setPendingEmail] = useState<string | null>(null);
   const [code, setCode] = useState("");
 
+  const [keychainLocked, setKeychainLocked] = useState(false);
   const [remote, setRemote] = useState<RemoteVault[] | null>(null);
   const [remoteError, setRemoteError] = useState<string | null>(null);
   const remoteRequest = useRef(0);
@@ -142,7 +144,9 @@ export function CloudDialog({ open, onClose, vaults, config, onChanged, onBusyCh
       const result = await api.syncRemoteVaults();
       if (request === remoteRequest.current) setRemote(result);
     } catch (cause) {
-      if (request === remoteRequest.current) setRemoteError(errorMessage(cause));
+      if (request !== remoteRequest.current) return;
+      if (isAppError(cause) && cause.code === "keyring_locked") setKeychainLocked(true);
+      setRemoteError(errorMessage(cause));
     }
   }, []);
 
@@ -154,7 +158,9 @@ export function CloudDialog({ open, onClose, vaults, config, onChanged, onBusyCh
       const result = await api.syncDevices();
       if (request === devicesRequest.current) setDevices(result);
     } catch (cause) {
-      if (request === devicesRequest.current) setDevicesError(errorMessage(cause));
+      if (request !== devicesRequest.current) return;
+      if (isAppError(cause) && cause.code === "keyring_locked") setKeychainLocked(true);
+      setDevicesError(errorMessage(cause));
     }
   }, []);
 
@@ -166,13 +172,16 @@ export function CloudDialog({ open, onClose, vaults, config, onChanged, onBusyCh
       const result = await api.syncAccount();
       if (request === accountRequest.current) setAccountInfo(result);
     } catch (cause) {
-      if (request === accountRequest.current) setAccountError(errorMessage(cause));
+      if (request !== accountRequest.current) return;
+      if (isAppError(cause) && cause.code === "keyring_locked") setKeychainLocked(true);
+      setAccountError(errorMessage(cause));
     }
   }, []);
 
   useEffect(() => {
     if (!open) return;
     setFormError(null);
+    setKeychainLocked(false);
     setReviewId(null);
     setHistoryFor(null);
     setAttachChoice({});
@@ -249,6 +258,20 @@ export function CloudDialog({ open, onClose, vaults, config, onChanged, onBusyCh
     },
     [busy, onChanged, toast],
   );
+
+  const unlockKeychain = async () => {
+    if (busy || !account || !config?.serverUrl) return;
+    setBusy("keychain");
+    try {
+      await api.syncUnlock(config.serverUrl, account.userId);
+      setKeychainLocked(false);
+      await Promise.all([loadRemote(), loadDevices(), tab === "account" && loadAccount()]);
+    } catch (cause) {
+      toast.push({ variant: "error", title: "Синхронизация приостановлена", description: errorMessage(cause) });
+    } finally {
+      setBusy(null);
+    }
+  };
 
   const connectTo = async (address: string) => {
     setBusy("server");
@@ -534,7 +557,7 @@ export function CloudDialog({ open, onClose, vaults, config, onChanged, onBusyCh
             <Button
               variant="primary"
               onClick={() => void syncEverything()}
-              disabled={busy !== null || linked.length === 0 || tab !== "vaults"}
+              disabled={keychainLocked || busy !== null || linked.length === 0 || tab !== "vaults"}
               aria-busy={busy === "sync-all"}
             >
               <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
@@ -544,6 +567,14 @@ export function CloudDialog({ open, onClose, vaults, config, onChanged, onBusyCh
         ) : undefined
       }
     >
+      {account && keychainLocked && !editingServer && (
+        <div className="mb-3 space-y-2 rounded-md border border-border p-3 text-sm" role="status">
+          <p>Синхронизация приостановлена. macOS может отдельно запросить доступ к токену и ключу облака.</p>
+          <Button size="sm" variant="primary" disabled={busy !== null} onClick={() => void unlockKeychain()}>
+            {busy === "keychain" ? "Запрашиваем доступ…" : "Разрешить доступ к связке ключей"}
+          </Button>
+        </div>
+      )}
       {review && account && connected && !editingServer ? (
         <ConflictReview
           key={JSON.stringify([
@@ -821,7 +852,7 @@ export function CloudDialog({ open, onClose, vaults, config, onChanged, onBusyCh
                       <dd>{accountInfo.plan}</dd>
                     </div>
                   </dl>
-                ) : accountError ? (
+                ) : keychainLocked ? null : accountError ? (
                   <div role="alert" className="space-y-2 text-xs">
                     <p>Не удалось получить сведения об аккаунте. {accountError}</p>
                     <Button size="sm" onClick={() => void loadAccount()}>
@@ -899,7 +930,7 @@ export function CloudDialog({ open, onClose, vaults, config, onChanged, onBusyCh
                   Отозвать остальные
                 </Button>
               </div>
-              {devicesError ? (
+              {keychainLocked ? null : devicesError ? (
                 <div role="alert" className="space-y-2 text-xs">
                   <p>Не удалось получить список устройств. {devicesError}</p>
                   <Button size="sm" onClick={() => void loadDevices()}>
@@ -1170,13 +1201,13 @@ export function CloudDialog({ open, onClose, vaults, config, onChanged, onBusyCh
                     size="sm"
                     variant="ghost"
                     onClick={() => void loadRemote()}
-                    disabled={busy !== null || (remote === null && !remoteError)}
+                    disabled={keychainLocked || busy !== null || (remote === null && !remoteError)}
                   >
                     <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-                    {remoteError ? "Повторить" : "Обновить список"}
+                    {remoteError && !keychainLocked ? "Повторить" : "Обновить список"}
                   </Button>
                 </div>
-                {remoteError ? (
+                {keychainLocked ? null : remoteError ? (
                   <p role="alert" className="text-xs text-destructive">
                     Не удалось загрузить список облачных баз. {remoteError}
                   </p>

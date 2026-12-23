@@ -434,3 +434,28 @@ test.each([true, false])("повреждённую версию нельзя в�
   expect(Boolean(screen.queryByText("Выбрать облачную"))).toBe(!localValid);
   expect(Boolean(screen.queryByText("Оставить обе"))).toBe(!localValid);
 });
+
+test("доступ к Keychain запрашивается только по кнопке, после отмены и focus нет повтора", async () => {
+  const locked = { code: "keyring_locked", message: "Связка ключей закрыта" };
+  const remote = vi.spyOn(api, "syncRemoteVaults").mockRejectedValueOnce(locked).mockResolvedValue([]);
+  const devices = vi.spyOn(api, "syncDevices").mockRejectedValueOnce(locked).mockResolvedValue([]);
+  const unlock = vi.spyOn(api, "syncUnlock").mockRejectedValueOnce(new Error("Отменено")).mockResolvedValue(undefined);
+  const allow = "Разрешить доступ к связке ключей";
+  dialog(config);
+  await screen.findByRole("button", { name: allow });
+  expect(unlock).not.toHaveBeenCalled();
+  click(allow);
+  await screen.findByText("Отменено");
+  fireEvent.focus(window);
+  fireEvent(window, new Event("online"));
+  await flush();
+  expect(unlock).toHaveBeenCalledTimes(1);
+  expect(unlock).toHaveBeenCalledWith(serverUrl, account.userId);
+  expect(remote).toHaveBeenCalledTimes(1);
+  click(allow);
+  await screen.findByText("Нет новых баз для подключения.");
+  expect(screen.queryByRole("button", { name: allow })).toBeNull();
+  expect(unlock).toHaveBeenCalledTimes(2);
+  expect(remote).toHaveBeenCalledTimes(2);
+  expect(devices).toHaveBeenCalledTimes(2);
+});

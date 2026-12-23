@@ -12,6 +12,7 @@ use crate::AppState;
 use crate::error::{AppError, AppResult};
 use crate::sync::client::{AccountInfo, RemoteRevision, SyncClient, platform};
 use crate::sync::conflict::{self, ConflictPreview, ConflictSnapshot};
+use crate::sync::credentials::Interaction;
 use crate::sync::engine::{self, MergeReport, SyncAction};
 use crate::sync::session::Session;
 use crate::sync::sha256_hex;
@@ -95,16 +96,45 @@ fn server_url(state: &AppState) -> AppResult<String> {
         .ok_or_else(|| AppError::new("sync_not_configured", "Сервер синхронизации не настроен"))
 }
 
-fn session_of(state: &AppState) -> AppResult<Session> {
-    let url = server_url(state)?;
-    if state.sync().account.is_none() {
-        return Err(AppError::new("sync_not_logged_in", "Нет входа в аккаунт"));
+fn reset_session(state: &AppState) {
+    state.session_access.lock().unwrap_or_else(|e| e.into_inner()).reset();
+}
+
+fn session_of(state: &AppState, interaction: Interaction) -> AppResult<Session> {
+    let (url, account) = {
+        let sync = state.sync();
+        let url = sync
+            .server_url
+            .clone()
+            .filter(|url| !url.is_empty())
+            .ok_or_else(|| AppError::new("sync_not_configured", "Сервер синхронизации не настроен"))?;
+        let account = sync
+            .account
+            .clone()
+            .ok_or_else(|| AppError::new("sync_not_logged_in", "Нет входа в аккаунт"))?;
+        (url, account)
+    };
+    state.session_access.lock().unwrap_or_else(|e| e.into_inner()).read(
+        state.credentials(),
+        &url,
+        &account.user_id,
+        &account.device_id,
+        interaction,
+    )
+}
+
+/// Единственная команда восстановления сеанса, которой разрешён диалог Keychain.
+#[tauri::command]
+pub async fn sync_unlock(state: State<'_, AppState>, server_url: String, user_id: String) -> AppResult<()> {
+    let _operation = state.sync_operation.lock().await;
+    if !matches_account(&state.sync(), &server_url, &user_id) {
+        return Err(AppError::new("sync_not_logged_in", "Аккаунт изменился"));
     }
-    Session::load(state.credentials(), &url).ok_or_else(|| AppError::new("sync_not_logged_in", "Нет входа в аккаунт"))
+    session_of(&state, Interaction::UserInitiated).map(|_| ())
 }
 
 fn client_of(state: &AppState) -> AppResult<(SyncClient, Session)> {
-    let session = session_of(state)?;
+    let session = session_of(state, Interaction::Silent)?;
     let client = SyncClient::new(&session.server_url, Some(session.device_token.clone()))?;
     Ok((client, session))
 }
@@ -199,6 +229,7 @@ pub async fn sync_set_server(state: State<'_, AppState>, url: String) -> AppResu
         let mut sync = state.sync();
         if sync.server_url.as_deref() != Some(url.as_str()) {
             state.conflict_tokens.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            reset_session(&state);
             sync.sign_out();
             sync.server_url = Some(url);
         }
@@ -250,9 +281,7 @@ async fn authenticate(state: &AppState, email: String, mut password: String, reg
         .ok_or_else(|| missing("идентификатор устройства"))?;
 
     // Публичный ключ сервера должен совпадать с тем, что был при первом входе.
-    if let Some(previous) = Session::load(state.credentials(), &url) {
-        previous.check_server_key(&outcome.server_public_key)?;
-    }
+    Session::check_server_key(state.credentials(), &url, &outcome.server_public_key)?;
 
     let session = Session {
         server_url: url.clone(),
@@ -260,6 +289,7 @@ async fn authenticate(state: &AppState, email: String, mut password: String, reg
         export_key: outcome.export_key,
         server_public_key: Some(outcome.server_public_key),
     };
+    reset_session(state);
     session.save(state.credentials())?;
 
     // Название устройства шифруется ключом метаданных, который появляется только после входа.
@@ -310,11 +340,12 @@ pub async fn sync_logout(state: State<'_, AppState>) -> AppResult<()> {
     let url = server_url(&state)?;
     let device_id = state.sync().account.as_ref().map(|account| account.device_id.clone());
 
-    if let (Some(device_id), Some(session)) = (device_id, Session::load(state.credentials(), &url)) {
-        let client = SyncClient::new(&url, Some(session.device_token))?;
+    if let (Some(device_id), Ok(session)) = (device_id, session_of(&state, Interaction::UserInitiated)) {
+        let client = SyncClient::new(&url, Some(session.device_token.clone()))?;
         // Если сервер недоступен, локальный выход всё равно выполняется.
         let _ = client.revoke_device(&device_id).await;
     }
+    reset_session(&state);
     Session::clear(state.credentials(), &url);
 
     let mut sync = state.sync();
@@ -347,6 +378,7 @@ pub async fn sync_delete_account(state: State<'_, AppState>) -> AppResult<()> {
     let _operation = state.sync_operation.lock().await;
     let (client, session) = client_of(&state)?;
     client.delete_account().await?;
+    reset_session(&state);
     Session::clear(state.credentials(), &session.server_url);
 
     let mut sync = state.sync();
@@ -968,17 +1000,17 @@ pub async fn sync_check_updates(
 ) -> AppResult<Vec<VaultSyncStatus>> {
     let (client, links, device_id) = {
         let _operation = state.sync_operation.lock().await;
-        if !matches_account(&state.sync(), &server_url, &user_id) {
-            return Ok(vec![]);
+        {
+            let sync = state.sync();
+            if sync.vaults.is_empty() || !matches_account(&sync, &server_url, &user_id) {
+                return Ok(vec![]);
+            }
         }
         let client = client_of(&state)?.0;
         let sync = state.sync();
         let device_id = sync.account.as_ref().map(|account| account.device_id.clone());
         (client, sync.vaults.clone(), device_id)
     };
-    if links.is_empty() {
-        return Ok(vec![]);
-    }
 
     let result = client.list_vaults().await;
     let _operation = state.sync_operation.lock().await;

@@ -41,6 +41,9 @@ passmanager-sync-protocol = { path = "../sync-protocol" }
 # Токен устройства и ключ шифрования названий — в системном хранилище ключей.
 keyring = "4"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3.7"
+
 [dev-dependencies]
 tauri = { version = "2", features = ["test"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

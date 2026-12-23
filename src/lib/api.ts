@@ -73,6 +73,7 @@ export interface Api {
   syncServerConfig(): Promise<SyncServerConfig>;
   syncRegister(email: string, password: string): Promise<AuthStatus>;
   syncLogin(email: string, password: string): Promise<AuthStatus>;
+  syncUnlock(serverUrl: string, userId: string): Promise<void>;
   syncLogout(): Promise<void>;
   syncVerifyEmail(email: string, code: string): Promise<void>;
   syncResendCode(email: string): Promise<void>;
@@ -148,6 +149,7 @@ const tauriApi: Api = {
   syncServerConfig: () => invoke<SyncServerConfig>("sync_server_config"),
   syncRegister: (email, password) => invoke<AuthStatus>("sync_register", { email, password }),
   syncLogin: (email, password) => invoke<AuthStatus>("sync_login", { email, password }),
+  syncUnlock: (serverUrl, userId) => invoke<void>("sync_unlock", { serverUrl, userId }),
   syncLogout: () => invoke<void>("sync_logout"),
   syncVerifyEmail: (email, code) => invoke<void>("sync_verify_email", { email, code }),
   syncResendCode: (email) => invoke<void>("sync_resend_code", { email }),

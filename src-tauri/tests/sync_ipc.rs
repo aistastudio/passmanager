@@ -815,3 +815,88 @@ async fn keep_both_is_local_and_rolls_back_if_binding_cannot_be_saved() {
     );
     assert!(passmanager_lib::store::load(&store_path).contains(&copy));
 }
+
+#[test]
+fn keychain_prompts_only_on_explicit_unlock_and_does_not_loop_after_cancel() {
+    use passmanager_lib::error::{AppError, AppResult};
+    use passmanager_lib::sync::credentials::{CredentialStore, Interaction};
+    use passmanager_lib::sync::state::{Account, VaultSync};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct LockedStore(Mutex<Vec<(String, bool)>>);
+    impl CredentialStore for LockedStore {
+        fn get(&self, key: &str, interaction: Interaction) -> AppResult<Option<String>> {
+            let mut reads = self.0.lock().unwrap();
+            reads.push((key.into(), interaction == Interaction::UserInitiated));
+            if interaction == Interaction::Silent {
+                return Err(AppError::new("keyring_locked", "Требуется разрешение"));
+            }
+            if reads.len() == 2 {
+                return Err(AppError::new("keyring", "Отменено"));
+            }
+            assert!(!key.starts_with("server_public_key"));
+            Ok(Some("dGVzdA==".into()))
+        }
+
+        fn set(&self, _: &str, _: &str) -> AppResult<()> {
+            panic!("Чтение сеанса не меняет ключи");
+        }
+
+        fn delete(&self, _: &str) {
+            panic!("Отмена не удаляет ключи");
+        }
+    }
+
+    let store = Arc::new(LockedStore::default());
+    let state = AppState::with_credentials(Registry::default(), None, None, store.clone());
+    let url = "https://example.invalid";
+    {
+        let mut sync = state.sync();
+        sync.server_url = Some(url.into());
+        sync.account = Some(Account {
+            user_id: "one".into(),
+            device_id: "device".into(),
+            email: "one@example.invalid".into(),
+        });
+    }
+    let h = Harness {
+        webview: mock_webview(state),
+        base_url: url.into(),
+        _server_dir: tempfile::tempdir().unwrap(),
+        work_dir: tempfile::tempdir().unwrap(),
+    };
+    let args = json!({"userId":"one","serverUrl":url});
+    assert_eq!(h.ok("sync_check_updates", args.clone()), json!([]));
+    let state = h.webview.state::<AppState>();
+    state.sync().vaults.insert("local".into(), VaultSync::default());
+    assert_eq!(
+        h.err("sync_unlock", json!({"userId":"other","serverUrl":url}))["code"],
+        "sync_not_logged_in"
+    );
+    assert!(store.0.lock().unwrap().is_empty());
+    let focus = || assert_eq!(h.err("sync_check_updates", args.clone())["code"], "keyring_locked");
+    focus();
+    focus();
+    for cmd in ["sync_remote_vaults", "sync_devices", "sync_account"] {
+        assert_eq!(h.err(cmd, json!({}))["code"], "keyring_locked");
+    }
+    assert_eq!(
+        store.0.lock().unwrap().as_slice(),
+        &[(format!("device_token|{url}"), false)]
+    );
+    assert_eq!(h.err("sync_unlock", args.clone())["code"], "keyring");
+    focus();
+    focus();
+    assert_eq!(store.0.lock().unwrap().len(), 2);
+
+    assert_eq!(h.ok("sync_unlock", args.clone()), Value::Null);
+    assert_eq!(h.ok("sync_unlock", args.clone()), Value::Null);
+    let reads = store.0.lock().unwrap().clone();
+    assert_eq!(reads.len(), 4);
+    assert_eq!(reads[2], (format!("device_token|{url}"), true));
+    assert_eq!(reads[3], (format!("export_key|{url}"), true));
+    state.sync().account.as_mut().unwrap().device_id = "new-device".into();
+    focus();
+    assert_eq!(store.0.lock().unwrap().len(), 5);
+}

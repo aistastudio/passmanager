@@ -911,6 +911,7 @@ export function createMockApi(): Api {
     }),
     syncRegister: async () => fail("sync_network", "Облачная синхронизация доступна только в приложении"),
     syncLogin: async () => fail("sync_network", "Облачная синхронизация доступна только в приложении"),
+    syncUnlock: async () => undefined,
     syncLogout: async () => {
       // Нечего делать.
     },
