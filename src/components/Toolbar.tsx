@@ -1,3 +1,4 @@
+import { Mark } from "../../design/Identity";
 import type { RefObject } from "react";
 import {
   Cloud,
@@ -5,7 +6,6 @@ import {
   CloudExclamationPoint,
   CloudSync,
   FolderPlus,
-  KeyRound,
   Lock,
   Moon,
   Settings,
@@ -83,13 +83,11 @@ export function Toolbar({
       <header
         // "deep": перетаскивание работает в любой точке панели, кроме кнопок и поля поиска.
         data-tauri-drag-region="deep"
-        className="flex h-12 shrink-0 items-center gap-3 border-b border-border bg-sidebar pr-3 pl-[var(--titlebar-inset)] select-none"
+        className="flex h-14 shrink-0 items-center gap-3 border-b border-border bg-card pr-3 pl-[max(16px,var(--titlebar-inset))] select-none"
       >
         <div className="flex shrink-0 items-center gap-2">
-          <span className="flex h-6 w-6 items-center justify-center rounded-md bg-primary text-primary-foreground">
-            <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
-          </span>
-          <span className="hidden text-sm font-semibold tracking-tight sm:inline">Passmanager</span>
+          <span className="text-primary"><Mark size={28} /></span>
+          <span className="hidden text-[16px] font-semibold tracking-[-.04em] sm:inline">Passmanager</span>
         </div>
 
         <div className="mx-auto flex min-w-0 flex-1 items-center gap-1.5 max-w-lg">
@@ -103,10 +101,10 @@ export function Toolbar({
               type="search"
               value={query}
               onChange={(event) => onQueryChange(event.target.value)}
-              placeholder="Поиск по всем открытым базам"
+              placeholder="Поиск в открытых базах"
               aria-label="Поиск по всем открытым базам"
               spellCheck={false}
-              className={`h-8 w-full rounded-md border border-input bg-background pl-8 text-sm text-foreground placeholder:text-muted-foreground transition-colors duration-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-sidebar [&::-webkit-search-cancel-button]:hidden ${query ? "pr-8" : "pr-14"}`}
+              className={`h-9 w-full rounded-md border border-border bg-background pl-8 text-sm text-foreground placeholder:text-muted-foreground transition-colors duration-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-card [&::-webkit-search-cancel-button]:hidden ${query ? "pr-8" : "pr-14"}`}
             />
             {query ? (
               <button
@@ -134,13 +132,13 @@ export function Toolbar({
             <Plus className="h-4 w-4" aria-hidden="true" />
             Создать базу
           </Button>
-          <Button variant="ghost" size="sm" onClick={onAddVaults} title="Добавить существующий файл .kdbx">
+          <Button variant="ghost" size="sm" onClick={onAddVaults} aria-label="Добавить базу" title="Добавить существующий файл .kdbx">
             <FolderPlus className="h-4 w-4" aria-hidden="true" />
-            <span className="hidden lg:inline">Добавить базу</span>
+            <span className="hidden xl:inline">Добавить базу</span>
           </Button>
           <Button variant="ghost" size="sm" onClick={onOpenTotp} title="Генератор одноразового кода">
             <Timer className="h-4 w-4" aria-hidden="true" />
-            <span className="hidden lg:inline">TOTP</span>
+            <span className="sr-only xl:not-sr-only">TOTP</span>
           </Button>
           <Button
             variant="ghost"

@@ -87,16 +87,16 @@ export function Sidebar({
   const activeSnapshot = view.kind === "vault" ? snapshots[view.id] : undefined;
 
   return (
-    <aside className="flex w-64 shrink-0 flex-col border-r border-border bg-sidebar text-sidebar-foreground">
-      <div className="flex-1 overflow-y-auto px-2 py-3">
+    <aside className="vault-nav flex w-[clamp(218px,19vw,268px)] shrink-0 flex-col bg-sidebar text-sidebar-foreground">
+      <div className="flex-1 overflow-y-auto px-3 py-4">
         <button
           type="button"
           onClick={onSelectAll}
           aria-current={view.kind === "all" ? "true" : undefined}
           className={cn(
-            "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm transition-colors duration-100",
+            "flex w-full items-center gap-2.5 rounded-[4px] px-2.5 py-2 text-left text-[13px] transition-colors duration-100",
             "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-            view.kind === "all" ? "bg-accent font-medium text-accent-foreground" : "hover:bg-accent/60",
+            view.kind === "all" ? "bg-accent font-semibold text-accent-foreground" : "hover:bg-accent/60",
           )}
         >
           <Layers className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />
@@ -118,15 +118,15 @@ export function Sidebar({
             disabled={kind === "report" && reportDisabled}
             onClick={() => (kind === "report" ? onReport() : onQuickView(kind))}
             className={cn(
-              "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm transition-colors focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50",
-              view.kind === kind ? "bg-accent font-medium text-accent-foreground" : "hover:bg-accent/60",
+              "flex w-full items-center gap-2.5 rounded-[4px] px-2.5 py-2 text-left text-[13px] transition-colors focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50",
+              view.kind === kind ? "bg-accent font-semibold text-accent-foreground" : "hover:bg-accent/60",
             )}
           >
             <Icon className="size-4 shrink-0 text-muted-foreground" aria-hidden />
             {label}
           </button>
         ))}
-        <div className="mt-4 mb-1 flex items-center justify-between px-2">
+        <div className="mt-5 mb-2 flex items-center justify-between px-2">
           <h2 className="text-[11px] font-semibold tracking-wider text-muted-foreground uppercase">Базы</h2>
         </div>
 
@@ -144,9 +144,9 @@ export function Sidebar({
                     .filter(Boolean)
                     .join("\n")}
                   className={cn(
-                    "flex w-full items-center gap-2 rounded-md px-2 py-1.5 pr-8 text-left text-sm transition-colors duration-100",
+                    "flex w-full items-center gap-2.5 rounded-[4px] px-2.5 py-2 pr-8 text-left text-[13px] transition-colors duration-100",
                     "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                    selected ? "bg-accent font-medium text-accent-foreground" : "hover:bg-accent/60",
+                    selected ? "bg-accent font-semibold text-accent-foreground" : "hover:bg-accent/60",
                   )}
                 >
                   {vault.locked ? (
@@ -200,7 +200,7 @@ export function Sidebar({
 
         {activeSnapshot ? (
           <>
-            <div className="mt-4 mb-1 flex items-center justify-between px-2">
+            <div className="mt-5 mb-2 flex items-center justify-between px-2">
               <h2 className="text-[11px] font-semibold tracking-wider text-muted-foreground uppercase">Группы</h2>
               <Button
                 variant="ghost"
@@ -266,9 +266,9 @@ function GroupTree({
           aria-current={selected ? "true" : undefined}
           style={{ paddingLeft: `${depth * 12 + 8}px` }}
           className={cn(
-            "flex w-full items-center gap-2 rounded-md py-1.5 pr-16 text-left text-sm transition-colors duration-100",
+            "flex w-full items-center gap-2 rounded-[4px] py-1.5 pr-16 text-left text-[13px] transition-colors duration-100",
             "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-            selected ? "bg-accent font-medium text-accent-foreground" : "hover:bg-accent/60",
+            selected ? "bg-accent font-semibold text-accent-foreground" : "hover:bg-accent/60",
           )}
         >
           <Folder

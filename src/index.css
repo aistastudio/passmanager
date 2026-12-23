@@ -2,58 +2,106 @@
 
 @custom-variant dark (&:where(.dark, .dark *));
 
-/*
- * Нейтральная тема: холодные серые и один акцент (индиго).
- * Все цвета заданы токенами — компоненты используют только их.
- */
 :root {
-  --background: oklch(1 0 0);
-  --foreground: oklch(0.21 0.012 260);
-  --card: oklch(1 0 0);
-  --popover: oklch(1 0 0);
-  --primary: oklch(0.5 0.16 258);
-  --primary-foreground: oklch(0.985 0 0);
-  --secondary: oklch(0.962 0.004 260);
-  --secondary-foreground: oklch(0.28 0.012 260);
-  --muted: oklch(0.962 0.004 260);
-  --muted-foreground: oklch(0.46 0.016 260);
-  --accent: oklch(0.95 0.008 260);
-  --accent-foreground: oklch(0.24 0.012 260);
-  --destructive: oklch(0.56 0.21 27);
-  --destructive-foreground: oklch(0.985 0 0);
-  --success: oklch(0.55 0.14 155);
-  --warning: oklch(0.68 0.15 75);
-  --border: oklch(0.912 0.006 260);
-  --input: oklch(0.885 0.008 260);
-  --ring: oklch(0.5 0.16 258);
-  --sidebar: oklch(0.972 0.004 260);
-  --sidebar-foreground: oklch(0.3 0.012 260);
-  --radius: 0.5rem;
+  --background: #fafaf9;
+  --foreground: #23262c;
+  --card: #ffffff;
+  --popover: #ffffff;
+  --primary: var(--slate);
+  --primary-foreground: #ffffff;
+  --secondary: #eeefef;
+  --secondary-foreground: #343a44;
+  --muted: #f2f2f1;
+  --muted-foreground: #515760;
+  --accent: #dfe6f0;
+  --accent-foreground: #253952;
+  --destructive: #af3527;
+  --destructive-foreground: #ffffff;
+  --success: #197048;
+  --warning: #975413;
+  --border: #dedfdf;
+  --input: #c3c6cb;
+  --ring: var(--primary);
+  --sidebar: var(--stone);
+  --sidebar-foreground: #30343b;
+  --radius: .45rem;
 }
 
 .dark {
-  --background: oklch(0.175 0.008 260);
-  --foreground: oklch(0.93 0.004 260);
-  --card: oklch(0.21 0.008 260);
-  --popover: oklch(0.235 0.008 260);
-  --primary: oklch(0.7 0.13 258);
-  --primary-foreground: oklch(0.16 0.012 260);
-  --secondary: oklch(0.255 0.008 260);
-  --secondary-foreground: oklch(0.92 0.004 260);
-  --muted: oklch(0.25 0.008 260);
-  --muted-foreground: oklch(0.71 0.012 260);
-  --accent: oklch(0.275 0.01 260);
-  --accent-foreground: oklch(0.94 0.004 260);
-  --destructive: oklch(0.67 0.19 25);
-  --destructive-foreground: oklch(0.16 0.012 260);
-  --success: oklch(0.72 0.15 155);
-  --warning: oklch(0.78 0.14 80);
-  --border: oklch(0.295 0.008 260);
-  --input: oklch(0.33 0.008 260);
-  --ring: oklch(0.7 0.13 258);
-  --sidebar: oklch(0.155 0.008 260);
-  --sidebar-foreground: oklch(0.86 0.006 260);
+  --background: #1b1c20;
+  --foreground: #efeff1;
+  --card: #222328;
+  --popover: #27292f;
+  --primary: #b6c8e3;
+  --primary-foreground: #19212c;
+  --secondary: #33363c;
+  --secondary-foreground: #e6e9ef;
+  --muted: #292b30;
+  --muted-foreground: #afb3bc;
+  --accent: #384453;
+  --accent-foreground: #f0f4fc;
+  --destructive: #ff9a8b;
+  --destructive-foreground: #370e07;
+  --success: #81dfb5;
+  --warning: #f4bc73;
+  --border: #393b42;
+  --input: #585b65;
+  --sidebar: #18191c;
+  --sidebar-foreground: #e1e2e5;
+  --keyhole: var(--graphite);
 }
+
+.vault-nav {
+  --background: var(--sidebar);
+  --accent: color-mix(in srgb, var(--primary) 16%, var(--sidebar));
+  border-inline-end: 1px solid var(--border);
+}
+.vault-nav button:not([aria-current]):disabled { opacity: .7; }
+.vault-nav h2 { letter-spacing: .12em; }
+
+.entry-symbol {
+  display: grid;
+  place-items: center;
+  background: var(--secondary);
+  font-weight: 650;
+  color: var(--primary);
+  border-radius: 9px;
+  flex: none;
+}
+.entry-symbol[data-tone="0"], .entry-symbol[data-kind="server"] { --tone: #487abe; }
+.entry-symbol[data-tone="1"], .entry-symbol[data-kind="card"] { --tone: #b25085; }
+.entry-symbol[data-tone="2"], .entry-symbol[data-kind="crypto"] { --tone: #d4851e; }
+.entry-symbol[data-kind="address"] { --tone: #a45b40; }
+.entry-symbol[data-tone="3"], .entry-symbol[data-kind="note"] { --tone: #8472bd; }
+.entry-symbol[data-tone]:not([data-tone="4"]), .entry-symbol[data-kind]:not([data-kind="login"]) {
+  background: color-mix(in srgb, var(--tone) 15%, var(--card));
+  color: color-mix(in srgb, var(--tone) 49%, var(--foreground));
+}
+[data-entry-select][aria-current] .entry-symbol { background: var(--card); }
+.entry-detail { container-type: inline-size; }
+.entry-detail dl:not(:empty) { background: var(--card); }
+.entry-detail dl:empty { display: none; }
+.entry-detail .entry-field:hover { background-color: color-mix(in srgb, var(--accent) 33%, transparent); }
+.entry-field > div { color: var(--primary); }
+.entry-field > div button { color: inherit; }
+@container (max-width: 460px) {
+  .entry-title { flex-wrap: wrap; }
+  .entry-title > div:first-of-type { min-width: 60%; }
+}
+@container (max-width: 505px) {
+  .entry-field {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    row-gap: 3px;
+  }
+  .entry-field dt { width: auto; }
+  .entry-field > :last-child { grid-area: 1 / 2 / 3; }
+  .entry-title h2 { font-size: 19px; }
+}
+.welcome, .unlock-screen { background: var(--paper); }
+.dark :is(.welcome, .unlock-screen) { background: var(--background); }
+.dark .engraving { color: #c7c8ca; }
+.display-title { font-family: var(--display); letter-spacing: -.035em; line-height: 1.1; }
 
 @theme inline {
   --color-background: var(--background);

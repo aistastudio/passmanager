@@ -13,7 +13,9 @@ import {
 import { Eye, EyeOff, Plus, RefreshCw, Trash2 } from "lucide-react";
 
 import { api } from "../lib/api";
+import { kindIcon } from "./EntrySymbol";
 import { DeviceEditor } from "./DeviceEditor";
+import { WalletAddresses } from "./WalletAddresses";
 import {
   accountError,
   accessTotpId,
@@ -626,50 +628,56 @@ export function EntryEditor({
         <fieldset>
           <legend className="mb-1.5 block text-xs font-medium text-muted-foreground">Тип записи</legend>
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
-            {ENTRY_KINDS.map((definition) => (
-              <label
-                key={definition.id}
-                className={cn(
-                  "cursor-pointer rounded-md border px-2.5 py-2 transition-colors duration-100",
-                  "focus-within:ring-2 focus-within:ring-ring focus-within:ring-offset-2 focus-within:ring-offset-background",
-                  kind === definition.id ? "border-primary bg-primary/5" : "border-border hover:bg-accent/60",
-                )}
-              >
-                <input
-                  type="radio"
-                  disabled={reading || busy}
-                  name="entry-kind"
-                  value={definition.id}
-                  checked={kind === definition.id}
-                  onChange={() => {
-                    if (
-                      kind === "server" &&
-                      (device.accounts.length > 1 ||
-                        device.addresses.length > 0 ||
-                        device.accounts[0].privateKey ||
-                        device.accounts[0].passphrase ||
-                        device.accounts[0].address ||
-                        device.accounts[0].role ||
-                        device.accounts[0].environment ||
-                        device.accounts[0].totp ||
-                        device.accounts[0].rotateAt ||
-                        device.accounts[0].protocol !== "SSH" ||
-                        device.accounts[0].port !== "22" ||
-                        device.protectedType ||
-                        device.accounts[0].protectedFields?.length ||
-                        device.type !== "Сервер")
-                    ) {
-                      setSwitchTo(definition.id);
-                    } else changeKind(definition.id);
-                  }}
-                  className="sr-only"
-                />
-                <span className="block text-sm font-medium">{definition.label}</span>
-                <span className="mt-0.5 block text-[11px] leading-snug text-muted-foreground">
-                  {definition.description}
-                </span>
-              </label>
-            ))}
+            {ENTRY_KINDS.map((definition) => {
+              const Icon = kindIcon[definition.id];
+              return (
+                <label
+                  key={definition.id}
+                  className={cn(
+                    "cursor-pointer rounded-md border px-2.5 py-2 transition-colors duration-100",
+                    "focus-within:ring-2 focus-within:ring-ring focus-within:ring-offset-2 focus-within:ring-offset-background",
+                    kind === definition.id ? "border-primary bg-accent text-accent-foreground" : "border-border hover:bg-accent/60",
+                  )}
+                >
+                  <input
+                    type="radio"
+                    disabled={reading || busy}
+                    name="entry-kind"
+                    value={definition.id}
+                    checked={kind === definition.id}
+                    onChange={() => {
+                      if (
+                        kind === "server" &&
+                        (device.accounts.length > 1 ||
+                          device.addresses.length > 0 ||
+                          device.accounts[0].privateKey ||
+                          device.accounts[0].passphrase ||
+                          device.accounts[0].address ||
+                          device.accounts[0].role ||
+                          device.accounts[0].environment ||
+                          device.accounts[0].totp ||
+                          device.accounts[0].rotateAt ||
+                          device.accounts[0].protocol !== "SSH" ||
+                          device.accounts[0].port !== "22" ||
+                          device.protectedType ||
+                          device.accounts[0].protectedFields?.length ||
+                          device.type !== "Сервер")
+                      ) {
+                        setSwitchTo(definition.id);
+                      } else changeKind(definition.id);
+                    }}
+                    className="sr-only"
+                  />
+                  <span className="flex items-center gap-2 text-sm font-semibold">
+                    <Icon size={16} aria-hidden className="shrink-0 text-primary" />
+                    {definition.label}
+                  </span>
+                  <span className="mt-1 block text-xs leading-snug text-muted-foreground">
+                    {definition.description}
+                  </span>
+                </label>
+              );
+            })}
           </div>
         </fieldset>
 
@@ -851,22 +859,24 @@ export function EntryEditor({
         {typedFieldsForKind.length > 0 ? (
           <div className="grid gap-4 sm:grid-cols-2">
             {typedFieldsForKind.map((field) => (
-              <TypedFieldInput
-                key={field.key}
-                field={field}
-                hidden={
-                  !showSecrets &&
-                  Boolean(
-                    field.protected ||
-                      (state.mode === "edit" && state.entry.customFields.find((f) => f.key === field.key)?.protected),
-                  )
-                }
-                value={typedValues[field.key] ?? ""}
-                error={errors[field.key]}
-                hint={field.key === SEED_PHRASE_KEY ? seedHint : undefined}
-                onChange={(value) => setTypedValue(field.key, value)}
-                className={field.wide ? "sm:col-span-2" : undefined}
-              />
+              <Fragment key={field.key}>
+                <TypedFieldInput
+                  field={field}
+                  hidden={
+                    !showSecrets &&
+                    Boolean(
+                      field.protected ||
+                        (state.mode === "edit" && state.entry.customFields.find((f) => f.key === field.key)?.protected),
+                    )
+                  }
+                  value={typedValues[field.key] ?? ""}
+                  error={errors[field.key]}
+                  hint={field.key === SEED_PHRASE_KEY ? seedHint : undefined}
+                  onChange={(value) => setTypedValue(field.key, value)}
+                  className={field.wide ? "sm:col-span-2" : undefined}
+                />
+                {field.key === SEED_PHRASE_KEY && <WalletAddresses phrase={typedValues[field.key] ?? ""} auto />}
+              </Fragment>
             ))}
           </div>
         ) : null}

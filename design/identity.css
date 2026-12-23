@@ -1,0 +1,18 @@
+@import "@fontsource-variable/source-serif-4";
+@import "@fontsource-variable/source-serif-4/wght-italic.css";
+
+:root {
+  --display: "Source Serif 4 Variable", Georgia, serif;
+  --slate: #405673;
+  --graphite: #252b35;
+  --stone: #eeede9;
+  --paper: #faf8f1;
+  --keyhole: var(--paper);
+}
+.engraving {
+  display: block;
+  width: 100%;
+  color: var(--graphite);
+  pointer-events: none;
+  user-select: none;
+}

@@ -682,3 +682,106 @@ fn no_touch_id_provider_preserves_password_unlock_and_never_enrolls() {
     let unlocked = call(&ui, "unlock_vault", json!({"id":id,"password":"test"})).unwrap();
     assert_eq!(unlocked["vault"]["locked"], false);
 }
+
+#[test]
+fn wallet_reference_matches_public_vectors_and_returns_no_secrets() {
+    // Публичный вектор BIP-84/BIP-86. EVM и TRON сверены с ethers,
+    // Solana с независимой реализацией SLIP-0010 micro-key-producer.
+    let ui = setup();
+    let phrase = format!("{}about", "abandon ".repeat(11));
+    let vectors = [
+        (
+            "segwit",
+            "m/84'/0'/0'/0/0",
+            "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu",
+        ),
+        (
+            "taproot",
+            "m/86'/0'/0'/0/0",
+            "bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr",
+        ),
+        ("nested", "m/49'/0'/0'/0/0", "37VucYSaXLCAsxYyAPfbSi9eh4iEcbShgf"),
+        ("legacy", "m/44'/0'/0'/0/0", "1LqBGSKuX5yYUonjxT5qGfpUsXKYYWeabA"),
+        ("evm", "m/44'/60'/0'/0/0", "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"),
+        (
+            "ledger",
+            "m/44'/60'/0'/0/0",
+            "0x9858EfFD232B4033E47d90003D41EC34EcaEda94",
+        ),
+        (
+            "solana",
+            "m/44'/501'/0'/0'",
+            "HAgk14JpMQLgt6rVgv7cBQFJWFto5Dqxi472uT3DKpqk",
+        ),
+        (
+            "solanaShort",
+            "m/44'/501'/0'",
+            "GjJyeC1r2RgkuoCWMyPYkCWSGSGLcz266EaAkLA27AhL",
+        ),
+        ("tron", "m/44'/195'/0'/0/0", "TUEZSdKsoDHQMeZwihtdoBiN46zxhGWYdH"),
+    ];
+    let first = call(&ui, "wallet_addresses", json!({"phrase":phrase,"index":0})).unwrap();
+    let rows = first.as_array().unwrap();
+    assert_eq!(rows.len(), vectors.len());
+    for (variant, path, address) in vectors {
+        assert!(
+            rows.contains(&json!({"variant":variant,"path":path,"address":address})),
+            "{variant}"
+        );
+    }
+    let second = call(&ui, "wallet_addresses", json!({"phrase":phrase,"index":1})).unwrap();
+    for (variant, path, address) in [
+        ("evm", "m/44'/60'/0'/0/1", "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"),
+        (
+            "ledger",
+            "m/44'/60'/1'/0/0",
+            "0x78839F6054d7ed13918bAe0473BA31b1Ca9D7265",
+        ),
+        (
+            "solana",
+            "m/44'/501'/1'/0'",
+            "Hh8QwFUA6MtVu1qAoq12ucvFHNwCcVTV7hpWjeY1Hztb",
+        ),
+        (
+            "solanaShort",
+            "m/44'/501'/1'",
+            "ANf3TEKFL6jPWjzkndo4CbnNdUNkBk4KHPggJs2nu8Xi",
+        ),
+        (
+            "segwit",
+            "m/84'/0'/0'/0/1",
+            "bc1qnjg0jd8228aq7egyzacy8cys3knf9xvrerkf9g",
+        ),
+        (
+            "taproot",
+            "m/86'/0'/0'/0/1",
+            "bc1p4qhjn9zdvkux4e44uhx8tc55attvtyu358kutcqkudyccelu0was9fqzwh",
+        ),
+        ("tron", "m/44'/195'/0'/0/1", "TSeJkUh4Qv67VNFwY8LaAxERygNdy6NQZK"),
+    ] {
+        assert!(
+            second
+                .as_array()
+                .unwrap()
+                .contains(&json!({"variant":variant,"path":path,"address":address})),
+            "{variant}"
+        );
+    }
+}
+
+#[test]
+fn wallet_reference_rejects_bad_checksum_missing_words_and_invalid_index() {
+    let ui = setup();
+    for phrase in [
+        "abandon ".repeat(12),
+        "abandon ".repeat(11),
+        "unknown-word ".repeat(12),
+        "x".repeat(4097),
+    ] {
+        let error = call(&ui, "wallet_addresses", json!({"phrase":phrase,"index":0})).unwrap_err();
+        assert_eq!(error["code"], "invalid_mnemonic");
+        assert!(!error.to_string().contains(phrase.trim()));
+    }
+    let error = call(&ui, "wallet_addresses", json!({"phrase":"","index":2147483648u32})).unwrap_err();
+    assert_eq!(error["code"], "invalid_input");
+}

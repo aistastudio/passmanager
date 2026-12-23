@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Cloud, FolderLock, Laptop, Monitor, ClipboardCopy } from "lucide-react";
+import { Cloud, FolderLock, Laptop, Monitor, ClipboardCopy, RefreshCw, Plus, ChevronUp } from "lucide-react";
 import { SecurityForm } from "./SecurityForm";
 import type { Overview, SecurityAction } from "./api";
 
@@ -42,21 +42,30 @@ export function Dashboard({ account, restored, onUpdated, onSignedOut, onRefresh
       </div>
       <h1>{account.email}</h1>
       <p>Содержимое баз доступно только в приложении Passmanager.</p>
-      {!firstDevice && (
-        <button type="button" className="btn quiet" aria-expanded={showSetup} onClick={() => setShowSetup(!showSetup)}>
-          {showSetup ? "Скрыть инструкцию" : "Подключить ещё один компьютер"}
+      <div className="actions account-actions">
+        {!firstDevice && (
+          <button type="button" className="btn primary" aria-expanded={showSetup} onClick={() => setShowSetup(!showSetup)}>
+            {showSetup ? <ChevronUp size={16} aria-hidden /> : <Plus size={16} aria-hidden />}
+            {showSetup ? "Скрыть инструкцию" : "Подключить ещё один компьютер"}
+          </button>
+        )}
+        <button type="button" className="btn quiet" disabled={Boolean(pending)} onClick={onRefresh}>
+          <RefreshCw size={15} aria-hidden /> Обновить списки
         </button>
-      )}
+      </div>
       {(firstDevice || showSetup) && (
         <div className="setup">
           <h2>{firstDevice ? "Подключите первый компьютер" : "Подключение к облаку"}</h2>
-          <p>
-            Откройте «Облако» в приложении и сверьте адрес с указанным ниже. При необходимости выберите «Собственный
-            сервер» и вставьте адрес из кабинета. Войдите с этой почтой и паролем аккаунта.{" "}
-            {account.vaults.length
-              ? "Выберите базу и нажмите «Скачать в новый файл»."
-              : "Привяжите базу для синхронизации."}
-          </p>
+          <ol>
+            <li>Откройте «Облако» в приложении и сверьте адрес сервера с указанным ниже.</li>
+            <li>Если адрес отличается, выберите «Собственный сервер» и вставьте адрес из кабинета.</li>
+            <li>Войдите с этой почтой и паролем аккаунта.</li>
+            <li>
+              {account.vaults.length
+                ? "Выберите базу и нажмите «Скачать в новый файл»."
+                : "Привяжите базу для синхронизации."}
+            </li>
+          </ol>
           <div className="copy-address">
             <input
               aria-label="Адрес облачного сервера"
@@ -96,11 +105,6 @@ export function Dashboard({ account, restored, onUpdated, onSignedOut, onRefresh
           }}
         />
       )}
-      <div className="actions">
-        <button className="btn quiet" disabled={Boolean(pending)} onClick={onRefresh}>
-          Обновить списки
-        </button>
-      </div>
       <div className="lists">
         <section>
           <h2>

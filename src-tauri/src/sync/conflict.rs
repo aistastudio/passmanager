@@ -4,12 +4,12 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use keepass::DatabaseKey;
 use keepass::db::{Database, EntryRef};
 use serde::Serialize;
 use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
+use crate::vault::VaultKey;
 
 const MAX_CHANGES: usize = 200;
 const MAX_PREVIEWS: usize = 64;
@@ -121,7 +121,7 @@ pub(crate) struct Comparison {
     pub remote_valid: bool,
 }
 
-pub(crate) fn compare(local: &[u8], remote: &[u8], key: Option<DatabaseKey>) -> Comparison {
+pub(crate) fn compare(local: &[u8], remote: &[u8], key: Option<VaultKey>) -> Comparison {
     use crate::sync::engine;
     let mut result = Comparison {
         local_valid: engine::check_kdbx(local).is_ok(),
@@ -140,7 +140,7 @@ pub(crate) fn compare(local: &[u8], remote: &[u8], key: Option<DatabaseKey>) -> 
         result.reason = Some("Откройте базу, чтобы сравнить её записи.");
         return result;
     };
-    let Ok(local) = Database::parse(local, key.clone()) else {
+    let Ok(local) = Database::parse(local, key.database_key()) else {
         result.local_valid = false;
         result.reason = Some("Не удалось открыть локальный файл текущим ключом.");
         return result;
@@ -265,9 +265,9 @@ mod tests {
     use super::*;
     use keepass::db::Value;
 
-    fn bytes(db: &Database, key: &DatabaseKey) -> Vec<u8> {
+    fn bytes(db: &Database, key: &VaultKey) -> Vec<u8> {
         let mut bytes = vec![];
-        db.save(&mut bytes, key.clone()).unwrap();
+        db.save(&mut bytes, key.database_key()).unwrap();
         bytes
     }
 

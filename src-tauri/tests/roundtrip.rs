@@ -634,7 +634,7 @@ fn recycle_operations_survive_merging_with_an_unrelated_change() {
     original.db.entry_mut(entry).unwrap().times.location_changed = Some(old);
     original.db.entry_mut(independent).unwrap().times.last_modification = Some(old);
     let mut bytes = Vec::new();
-    original.db.save(&mut bytes, original.key.clone()).unwrap();
+    original.db.save(&mut bytes, original.key.database_key()).unwrap();
     fs::write(&source, &bytes).unwrap();
 
     let (mut registry, id) = unlocked_registry(&source);
@@ -655,7 +655,7 @@ fn recycle_operations_survive_merging_with_an_unrelated_change() {
     other.db.group_mut(work).unwrap().times.location_changed = Some(old);
     let trash = dir.path().join("trash.kdbx");
     let mut bytes = Vec::new();
-    other.db.save(&mut bytes, other.key.clone()).unwrap();
+    other.db.save(&mut bytes, other.key.database_key()).unwrap();
     fs::write(&trash, &bytes).unwrap();
 
     // В независимой копии правят запись вне корзины.
@@ -666,7 +666,7 @@ fn recycle_operations_survive_merging_with_an_unrelated_change() {
         unrelated.times.last_modification = Some(Times::now());
     }
     let mut bytes = Vec::new();
-    other.db.save(&mut bytes, other.key.clone()).unwrap();
+    other.db.save(&mut bytes, other.key.database_key()).unwrap();
     fs::write(&concurrent, &bytes).unwrap();
 
     let restore_path = dir.path().join("restore.kdbx");

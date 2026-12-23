@@ -51,13 +51,13 @@ export function UnlockPanel({ vault, touchId, onUnlock, onUnlockTouchId, onRemov
   }, [touchIdError, busy]);
 
   return (
-    <div className="flex flex-1 items-center justify-center p-6">
-      <form onSubmit={submit} className="w-full max-w-sm space-y-5" aria-busy={!!busy}>
+    <div className="unlock-screen flex min-w-0 flex-1 overflow-y-auto p-5">
+      <form onSubmit={submit} className="m-auto w-full max-w-[410px] space-y-4 rounded-xl border border-border bg-card p-7 shadow-sm" aria-busy={!!busy}>
         <div className="space-y-2 text-center">
-          <span className="mx-auto flex h-11 w-11 items-center justify-center rounded-full bg-secondary text-muted-foreground">
+          <span className="mx-auto flex h-11 w-11 items-center justify-center rounded-xl bg-secondary text-primary">
             <Lock className="h-5 w-5" aria-hidden="true" />
           </span>
-          <h1 className="text-lg font-semibold tracking-tight">{vault.name}</h1>
+          <h1 className="display-title text-[30px] font-medium break-words">{vault.name}</h1>
           <p className="truncate text-xs text-muted-foreground" title={vault.path}>
             {vault.path}
           </p>
@@ -95,7 +95,7 @@ export function UnlockPanel({ vault, touchId, onUnlock, onUnlockTouchId, onRemov
               spellCheck={false}
               aria-invalid={error ? "true" : undefined}
               aria-describedby={error ? "unlock-password-error" : undefined}
-              className="pr-10"
+              className="h-10 pr-10"
             />
             <button
               type="button"

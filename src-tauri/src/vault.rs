@@ -2,6 +2,7 @@ use crate::sync::sha256_hex;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::{DateTime, Datelike, Duration, NaiveDateTime};
@@ -12,6 +13,7 @@ use keepass::db::{
 };
 use keepass::{CURRENT_TARGET_DATABASE_VERSION, DatabaseKey, DatabaseVersion};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::dto::{
     AttachmentInfo, CopyField, CustomField, EntryDetail, EntryInput, EntrySummary, ExpiryFilter, GroupDto, HistoryItem,
@@ -151,10 +153,34 @@ const STANDARD_FIELDS: [&str; 5] = [
     fields::NOTES,
 ];
 
+/// Одна очищаемая копия секрета для сеанса и его операций. Как и прежний
+/// DatabaseKey, живёт до блокировки и завершения начатых операций.
+/// Временный DatabaseKey создаём только при обращении к библиотеке KeePass.
+#[derive(Clone)]
+pub struct VaultKey(Arc<Zeroizing<String>>);
+
+impl VaultKey {
+    pub(crate) fn new(password: &str) -> Self {
+        Self::from_secret(Zeroizing::new(password.to_owned()))
+    }
+
+    pub(crate) fn from_secret(password: Zeroizing<String>) -> Self {
+        Self(Arc::new(password))
+    }
+
+    pub fn database_key(&self) -> DatabaseKey {
+        DatabaseKey::new().with_password(self.password())
+    }
+
+    pub(crate) fn password(&self) -> &str {
+        &self.0
+    }
+}
+
 /// Открытая база: расшифрованные данные и ключ, нужный для сохранения.
 pub struct OpenVault {
     pub db: Database,
-    pub key: DatabaseKey,
+    pub key: VaultKey,
     pub source_hash: String,
 }
 
@@ -180,7 +206,7 @@ impl Draft {
             row.id()
         });
         let mut bytes = vec![];
-        db.save(&mut bytes, open.key.clone())?;
+        db.save(&mut bytes, open.key.database_key())?;
         Ok(Self {
             bytes: bytes.into(),
             editor,
@@ -191,8 +217,8 @@ impl Draft {
     }
 
     pub fn decrypt(&self, password: &str) -> AppResult<(OpenVault, Option<String>, bool)> {
-        let key = DatabaseKey::new().with_password(password);
-        let mut db = Database::open(&mut self.bytes.as_ref(), key.clone())?;
+        let key = VaultKey::new(password);
+        let mut db = Database::open(&mut self.bytes.as_ref(), key.database_key())?;
         db.config.version = self.version.clone();
         let mut text = None;
         if let Some(id) = self.editor {
@@ -296,7 +322,7 @@ impl Registry {
     }
 
     /// Ключ открытой базы: нужен синхронизации для слияния и перечитывания файла.
-    pub fn key_of(&self, id: &str) -> Option<DatabaseKey> {
+    pub fn key_of(&self, id: &str) -> Option<VaultKey> {
         self.get(id).ok()?.open.as_ref().map(|open| open.key.clone())
     }
 
@@ -443,6 +469,10 @@ impl Registry {
             vault.open = None;
         }
         Ok(self.list())
+    }
+
+    pub(crate) fn draft_source_hash(&self, id: &str) -> AppResult<Option<&str>> {
+        Ok(self.get(id)?.draft.as_ref().map(|d| d.source_hash.as_str()))
     }
 
     pub fn source_hash(&self, id: &str) -> AppResult<Option<&str>> {
@@ -807,7 +837,7 @@ impl Registry {
         }
 
         let mut data = Vec::new();
-        if let Err(error) = open.db.save(&mut data, open.key.clone()) {
+        if let Err(error) = open.db.save(&mut data, open.key.database_key()) {
             if let Some(version) = previous_version {
                 open.db.config.version = version;
             }
@@ -876,7 +906,7 @@ impl Registry {
         }
 
         let mut data = Vec::new();
-        db.save(&mut data, key.clone())?;
+        db.save(&mut data, key.database_key())?;
 
         let new_id = dest.to_string_lossy().to_string();
         if self.vaults.iter().any(|v| v.id == new_id) {
@@ -1208,9 +1238,9 @@ pub fn create_database(name: &str, password: &str) -> AppResult<(OpenVault, Vec<
     db.meta.settings_changed = Some(Times::now());
     db.root_mut().name = "Root".to_string();
 
-    let key = DatabaseKey::new().with_password(password);
+    let key = VaultKey::new(password);
     let mut data = Vec::new();
-    db.save(&mut data, key.clone())?;
+    db.save(&mut data, key.database_key())?;
     Ok((
         OpenVault {
             db,
@@ -1248,10 +1278,13 @@ pub fn read_format(path: &Path) -> AppResult<DatabaseVersion> {
 
 /// Расшифровывает базу. Тяжёлая операция (KDF), поэтому вызывается вне блокировки.
 pub fn open_file(path: &Path, password: &str) -> AppResult<OpenVault> {
+    open_file_with_key(path, VaultKey::new(password))
+}
+
+pub(crate) fn open_file_with_key(path: &Path, key: VaultKey) -> AppResult<OpenVault> {
     let data = fs::read(path)?;
     let mut reader = data.as_slice();
-    let key = DatabaseKey::new().with_password(password);
-    let db = Database::open(&mut reader, key.clone())?;
+    let db = Database::open(&mut reader, key.database_key())?;
     Ok(OpenVault {
         db,
         key,

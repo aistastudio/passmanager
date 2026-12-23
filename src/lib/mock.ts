@@ -853,6 +853,7 @@ export function createMockApi(): Api {
       return { code, remaining: period - (now % period), period } satisfies TotpCode;
     },
 
+    walletAddresses: async () => fail("desktop_only", "Расчёт адресов доступен в приложении для компьютера."),
     generateTotpSecret: async () => {
       const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
       const bytes = new Uint32Array(32);

@@ -3,6 +3,12 @@
 /** Ключ пользовательского поля, в котором хранится seed-фраза криптокошелька. */
 export const SEED_PHRASE_KEY = "Seed phrase";
 
+export interface WalletAddress {
+  variant: "evm" | "ledger" | "segwit" | "taproot" | "nested" | "legacy" | "solana" | "solanaShort" | "tron";
+  path: string;
+  address: string;
+}
+
 export interface VaultInfo {
   id: string;
   path: string;

@@ -196,3 +196,12 @@ test("quick copy is available only in search and cannot execute when disabled", 
   );
   expect(screen.queryByRole("button", { name: /Быстрое копирование/ })).toBeNull();
 });
+
+test("подпись показывает папку в одной базе и название базы в поиске", () => {
+  const items = [{ ...loginHit, entry: { ...login, groupPath: ["Работа", "Почтовые ящики"] } }];
+  const props = { ...baseProps, items, onSelect: vi.fn() };
+  const { rerender } = render(<EntryList {...props} showVault={false} isSearch={false} />);
+  expect(screen.getByText("Почтовые ящики").title).toBe("Личное / Работа / Почтовые ящики");
+  rerender(<EntryList {...props} />);
+  expect(screen.getByText("Личное").title).toBe("Личное / Работа / Почтовые ящики");
+});

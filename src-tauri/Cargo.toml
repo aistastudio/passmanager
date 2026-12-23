@@ -28,6 +28,12 @@ chrono = "0.4"
 uuid = { version = "1", features = ["v4"] }
 zeroize = "1.9.2"
 getrandom = "0.3"
+# Локальная справка адресов кошельков без сетевых клиентов.
+bip39 = { version = "2.2", features = ["all-languages", "zeroize"] }
+bitcoin = { version = "0.32", default-features = false, features = ["std"] }
+slip10_ed25519 = "0.1.3"
+ed25519-dalek = { version = "3", features = ["zeroize"] }
+sha3 = "0.11"
 # Тот же пакет, что использует keepass: нужен тип argon2::Version для настройки KDF.
 argon2 = { package = "rust-argon2", version = "3.0" }
 # Облачная синхронизация.

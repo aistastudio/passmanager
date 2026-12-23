@@ -8,6 +8,7 @@ pub mod sync;
 pub mod totp;
 mod touch_id;
 pub mod vault;
+mod wallet;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -144,6 +145,7 @@ pub fn with_handlers<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Bu
         commands::export_attachment,
         commands::remove_attachment,
         commands::generate_password,
+        wallet::wallet_addresses,
         commands::copy_secret,
         commands::copy_entry_field,
         commands::open_url,

@@ -1,5 +1,6 @@
+import { EntrySymbol } from "./EntrySymbol";
 import { SecretsPaused, useDisclosure } from "../hooks/useDisclosure";
-import { useContext, useEffect, useRef, useState, type ReactNode } from "react";
+import { useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import {
   AlertTriangle,
   Check,
@@ -34,6 +35,7 @@ import {
 } from "../lib/entryTypes";
 import { SEED_PHRASE_KEY, type CustomField, type EntryDetail as EntryDetailDto } from "../lib/types";
 import { TotpRing } from "./TotpRing";
+import { WalletAddresses } from "./WalletAddresses";
 import { Button } from "./ui/Button";
 import { Skeleton } from "./ui/Skeleton";
 
@@ -105,7 +107,7 @@ function EntryBody({
         <KeyRound className="h-9 w-9 text-muted-foreground" aria-hidden="true" />
         <p className="text-sm font-medium">Выберите запись</p>
         <p className="max-w-xs text-xs leading-relaxed text-muted-foreground">
-          Слева — список записей. Нажмите на любую, чтобы увидеть логин, пароль, код TOTP и вложения.
+          Нажмите на запись в списке слева, чтобы увидеть её поля и вложения.
         </p>
       </div>
     );
@@ -125,11 +127,12 @@ function EntryBody({
   const walletFields = cryptoFields.filter((field) => field.key !== SEED_PHRASE_KEY);
 
   return (
-    <article aria-busy={syncing} inert={syncing} className="min-w-0 flex-1 overflow-y-auto">
-      <div className="mx-auto max-w-2xl px-6 py-5">
-        <header className="flex items-start gap-3">
+    <article aria-busy={syncing} inert={syncing} className="entry-detail min-w-0 flex-1 overflow-y-auto">
+      <div className="mx-auto max-w-2xl px-[clamp(16px,5cqw,32px)] py-6">
+        <header className="entry-title flex items-start gap-3">
+          <EntrySymbol kind={detail.kind} title={detail.title} large />
           <div className="min-w-0 flex-1">
-            <h2 className="text-xl font-semibold tracking-tight break-words">{detail.title || "Без названия"}</h2>
+            <h2 className="text-[22px] leading-tight font-semibold tracking-tight break-words">{detail.title || "Без названия"}</h2>
             <p className="mt-1 truncate text-xs text-muted-foreground" title={path}>
               {path}
             </p>
@@ -530,14 +533,14 @@ interface FieldRowProps {
 function FieldRow({ label, value, secret = false, onCopy, onOpen }: FieldRowProps) {
   const [revealed, setRevealed] = useDisclosure();
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     setRevealed(false);
   }, [value, label]);
 
   if (!value) return null;
 
   return (
-    <div className="flex items-center gap-3 px-3 py-2">
+    <div className="entry-field flex items-center gap-3 px-4 py-2.5">
       <dt className="w-28 shrink-0 truncate text-xs text-muted-foreground" title={label}>
         {label}
       </dt>
@@ -648,12 +651,12 @@ function CardSection({ fields, onCopy }: { fields: CustomField[]; onCopy: CopyHa
 function CardNumberRow({ value, onCopy }: { value: string; onCopy: () => void }) {
   const [revealed, setRevealed] = useDisclosure();
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     setRevealed(false);
   }, [value]);
 
   return (
-    <div className="flex items-center gap-3 px-3 py-2">
+    <div className="entry-field flex items-center gap-3 px-4 py-2.5">
       <dt className="w-28 shrink-0 truncate text-xs text-muted-foreground">Номер карты</dt>
       <dd className="min-w-0 flex-1 font-mono text-sm tracking-wider break-all">
         {revealed ? formatCardNumber(value) : maskCardNumber(value)}
@@ -720,7 +723,7 @@ function AddressSection({ fields, onCopy }: { fields: CustomField[]; onCopy: Cop
 function SeedPhraseSection({ value, onCopy }: { value: string; onCopy: () => void }) {
   const [revealed, setRevealed] = useDisclosure();
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     setRevealed(false);
   }, [value]);
 
@@ -770,6 +773,7 @@ function SeedPhraseSection({ value, onCopy }: { value: string; onCopy: () => voi
       <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">
         Фраза даёт полный доступ к кошельку. Время очистки буфера задаётся в настройках.
       </p>
+      <WalletAddresses phrase={value} />
     </section>
   );
 }
@@ -793,7 +797,7 @@ function TotpRow({
   if (!enabled) return null;
 
   return (
-    <div className="flex items-center gap-3 bg-primary/5 px-3 py-2.5">
+    <div className="entry-field flex items-center gap-3 bg-primary/5 px-4 py-2.5">
       <dt className="w-28 shrink-0 text-xs font-medium text-muted-foreground">{accessId ? "TOTP доступа" : "TOTP"}</dt>
       <dd className="min-w-0 flex-1">
         {paused ? (

@@ -42,8 +42,83 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+});
+
+test("предложение создать первую базу появляется только после загрузки пустого списка", async () => {
+  const list = pending<Awaited<ReturnType<typeof api.listVaults>>>();
+  vi.spyOn(api, "listVaults").mockReturnValueOnce(list.promise);
+  render(<App />);
+  expect(screen.queryByText("Добавьте первую базу")).toBeNull();
+  await act(async () => list.finish([]));
+  expect(screen.getByText("Добавьте первую базу")).toBeTruthy();
+});
+
+test("после простоя в другом окне открывается экран входа в выбранную вторую базу", async () => {
+  vi.useFakeTimers();
+  const idle = vi.spyOn(api, "idleLock");
+  const biometric = vi.spyOn(api, "unlockVaultTouchId");
+  vi.spyOn(api, "touchIdStatus").mockImplementation(async (id) => ({
+    supported: true, available: true, enabled: id === "vault-work", reason: null, epoch: "0",
+  }));
+  render(<App />);
+  await act(async () => {});
+  click("Работа");
+  fireEvent.change(screen.getByLabelText("Мастер-пароль"), { target: { value: "demo" } });
+  click("Разблокировать");
+  await act(async () => {});
+  expect(screen.getByText("Прод-сервер")).toBeTruthy();
+  fireEvent.blur(window);
+  vi.setSystemTime(Date.now() + 600_001);
+  focusApp();
+  await act(async () => {});
+  expect(idle).toHaveBeenCalledTimes(1);
+  expect((await api.listVaults()).every((v) => v.locked)).toBe(true);
+  expect(screen.getByRole("heading", { name: "Работа" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Разблокировать с Touch ID" })).toBeTruthy();
+  expect(biometric).not.toHaveBeenCalled();
+  expect(screen.queryByText("Прод-сервер")).toBeNull();
+  expect((screen.getByLabelText("Мастер-пароль") as HTMLInputElement).value).toBe("");
+  click("Личное");
+  focusApp();
+  await act(async () => {});
+  expect(screen.getByRole("heading", { name: "Личное" })).toBeTruthy();
+});
+
+test("при автоблокировке из общего списка выбирается база открытой карточки", async () => {
+  await api.unlockVault("vault-work", "demo");
+  vi.useFakeTimers();
+  render(<App />);
+  await act(async () => {});
+  click(/Прод-сервер/);
+  await act(async () => {});
+  expect(screen.getByRole("article")).toBeTruthy();
+  await act(async () => vi.advanceTimersByTimeAsync(600_001));
+  focusApp();
+  await act(async () => {});
+  expect(screen.queryByRole("article")).toBeNull();
+  expect(screen.getByRole("heading", { name: "Работа" })).toBeTruthy();
+});
+
+test("повторная попытка автоблокировки сохраняет выбор, а удалённая база не восстанавливается", async () => {
+  vi.useFakeTimers();
+  vi.spyOn(api, "idleLock").mockRejectedValueOnce(new Error("Не удалось заблокировать"));
+  render(<App />);
+  await act(async () => {});
+  click("Работа");
+  await act(async () => vi.advanceTimersByTimeAsync(600_001));
+  click("Повторить блокировку");
+  await act(async () => {});
+  expect(screen.getByRole("heading", { name: "Работа" })).toBeTruthy();
+  fireEvent.change(screen.getByLabelText("Мастер-пароль"), { target: { value: "demo" } });
+  click("Разблокировать");
+  await act(async () => {});
+  await api.removeVault("vault-work");
+  await act(async () => vi.advanceTimersByTimeAsync(600_001));
+  expect(screen.getByRole("heading", { name: "Личное" })).toBeTruthy();
+  expect(screen.queryByText("Работа")).toBeNull();
 });
 async function openLinked() {
   vi.spyOn(api, "syncConfig").mockResolvedValue({

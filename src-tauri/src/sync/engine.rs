@@ -17,7 +17,7 @@ use crate::fsutil::{replace_checked, write_new};
 use crate::sync::client::{IfMatch, PushOutcome, RemoteVault, SyncClient};
 use crate::sync::sha256_hex;
 use crate::sync::state::VaultSync;
-use crate::vault::OpenVault;
+use crate::vault::{OpenVault, VaultKey};
 
 /// Сколько раз повторяем слияние, если за время работы на сервере появилась
 /// ещё одна ревизия.
@@ -129,7 +129,7 @@ pub async fn sync(
     client: &SyncClient,
     path: &Path,
     link: &VaultSync,
-    key: Option<DatabaseKey>,
+    key: Option<VaultKey>,
     dirty: bool,
 ) -> AppResult<SyncOutcome> {
     sync_with_mode(client, path, link, key, dirty, false).await
@@ -141,7 +141,7 @@ pub async fn sync_incoming(
     client: &SyncClient,
     path: &Path,
     link: &VaultSync,
-    key: Option<DatabaseKey>,
+    key: Option<VaultKey>,
     dirty: bool,
 ) -> AppResult<SyncOutcome> {
     sync_with_mode(client, path, link, key, dirty, true).await
@@ -151,7 +151,7 @@ async fn sync_with_mode(
     client: &SyncClient,
     path: &Path,
     link: &VaultSync,
-    key: Option<DatabaseKey>,
+    key: Option<VaultKey>,
     dirty: bool,
     incoming_only: bool,
 ) -> AppResult<SyncOutcome> {
@@ -226,12 +226,7 @@ async fn sync_with_mode(
 
 /// Подключает локальный файл к уже существующей базе в облаке: скачивает
 /// текущую ревизию и заменяет ею локальный файл (с резервной копией).
-pub async fn adopt(
-    client: &SyncClient,
-    path: &Path,
-    remote_id: &str,
-    key: Option<DatabaseKey>,
-) -> AppResult<SyncOutcome> {
+pub async fn adopt(client: &SyncClient, path: &Path, remote_id: &str, key: Option<VaultKey>) -> AppResult<SyncOutcome> {
     let expected = sha256_hex(&fs::read(path)?);
     let remote = client.get_vault(remote_id).await?;
     let (revision, data) = client.download(remote_id, None).await?;
@@ -263,7 +258,7 @@ pub async fn resolve_choice(
     client: &SyncClient,
     path: &Path,
     link: &VaultSync,
-    key: Option<DatabaseKey>,
+    key: Option<VaultKey>,
     use_remote: bool,
 ) -> AppResult<SyncOutcome> {
     let local = fs::read(path)?;
@@ -280,7 +275,7 @@ pub(crate) async fn resolve_choice_checked(
     client: &SyncClient,
     path: &Path,
     link: &VaultSync,
-    key: Option<DatabaseKey>,
+    key: Option<VaultKey>,
     use_remote: bool,
     local: Vec<u8>,
     validate: impl Fn() -> AppResult<()>,
@@ -298,7 +293,7 @@ pub(crate) async fn resolve_choice_checked(
     if remote.revision == link.base_revision && !use_remote {
         check_kdbx(&local)?;
         if let Some(key) = &key
-            && open_db(&local, key).is_err()
+            && open_db(&local, &key.database_key()).is_err()
         {
             return Err(AppError::new(
                 "sync_integrity",
@@ -360,12 +355,12 @@ pub(crate) async fn resolve_choice_checked(
 
 /// При наличии ключа отличаем явно повреждённое зашифрованное содержимое
 /// от версии с другим мастер-паролем. В KDBX3 ошибка дешифровки неоднозначна.
-pub(crate) fn reopen_conflict(data: &[u8], key: Option<DatabaseKey>) -> AppResult<(Option<OpenVault>, bool)> {
+pub(crate) fn reopen_conflict(data: &[u8], key: Option<VaultKey>) -> AppResult<(Option<OpenVault>, bool)> {
     use keepass::{db::DatabaseOpenError, error::DatabaseKeyError};
     let Some(key) = key else {
         return Ok((None, false));
     };
-    match Database::parse(data, key.clone()) {
+    match Database::parse(data, key.database_key()) {
         Ok(db) => Ok((
             Some(OpenVault {
                 db,
@@ -505,7 +500,7 @@ async fn push(
     client: &SyncClient,
     path: &Path,
     link: &VaultSync,
-    key: Option<DatabaseKey>,
+    key: Option<VaultKey>,
     local: Vec<u8>,
     local_sha: String,
     if_match: IfMatch,
@@ -525,7 +520,7 @@ async fn pull(
     client: &SyncClient,
     expected: String,
     link: &VaultSync,
-    key: Option<DatabaseKey>,
+    key: Option<VaultKey>,
     remote: &RemoteVault,
     incoming_only: bool,
 ) -> AppResult<SyncOutcome> {
@@ -574,7 +569,7 @@ async fn resolve_conflict(
     client: &SyncClient,
     path: &Path,
     link: &VaultSync,
-    key: Option<DatabaseKey>,
+    key: Option<VaultKey>,
     local: Vec<u8>,
     local_sha: String,
 ) -> AppResult<SyncOutcome> {
@@ -590,7 +585,7 @@ async fn resolve_conflict(
             );
         };
 
-        let merged = match merge(&local, &remote_data, &key) {
+        let merged = match merge(&local, &remote_data, &key.database_key()) {
             Ok(merged) => merged,
             Err(reason) => return keep_both(path, &remote_data, remote_revision, &reason),
         };
@@ -721,11 +716,11 @@ fn open_db(data: &[u8], key: &DatabaseKey) -> AppResult<Database> {
 
 /// Расшифровывает новую ревизию тем же ключом. Если ключ не подошёл
 /// (мастер-пароль меняли на другом устройстве), базу придётся заблокировать.
-fn reopen(data: &[u8], key: Option<DatabaseKey>) -> (Option<OpenVault>, bool) {
+fn reopen(data: &[u8], key: Option<VaultKey>) -> (Option<OpenVault>, bool) {
     let Some(key) = key else {
         return (None, false);
     };
-    match open_db(data, &key) {
+    match open_db(data, &key.database_key()) {
         Ok(db) => (
             Some(OpenVault {
                 db,
@@ -813,16 +808,12 @@ mod tests {
     #[test]
     fn conflict_open_distinguishes_new_key_from_authenticated_corruption() {
         let (_, modern) = crate::vault::create_database("Тест", "fixture").unwrap();
-        assert!(
-            reopen_conflict(&modern, Some(DatabaseKey::new().with_password("wrong")))
-                .unwrap()
-                .1
-        );
+        assert!(reopen_conflict(&modern, Some(VaultKey::new("wrong"))).unwrap().1);
         let mut tampered = modern;
         let last_hmac = tampered.len() - 36;
         tampered[last_hmac] ^= 1;
         check_kdbx(&tampered).unwrap();
-        assert!(reopen_conflict(&tampered, Some(DatabaseKey::new().with_password("fixture"))).is_err());
+        assert!(reopen_conflict(&tampered, Some(VaultKey::new("fixture"))).is_err());
     }
 
     /// Локальная версия в формате KDBX 3.1, удалённая — та же база в 4.1:

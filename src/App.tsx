@@ -7,7 +7,7 @@ import { CloudDialog, describeSync } from "./components/CloudDialog";
 import { EntryDetail } from "./components/EntryDetail";
 import { draftChanged, EntryEditor, type EditorDraft, type EditorState } from "./components/EntryEditor";
 import { EntryList, type ListItem } from "./components/EntryList";
-import { PreferencesDialog, loadSettings } from "./components/Preferences";
+import { PreferencesDialog, loadSettings, type TouchIdChange } from "./components/Preferences";
 import { NewVaultDialog } from "./components/NewVaultDialog";
 import { Sidebar, type View } from "./components/Sidebar";
 import { useBackgroundSync } from "./hooks/useBackgroundSync";
@@ -114,17 +114,20 @@ function byTitle(a: ListItem, b: ListItem): number {
 export default function App() {
   // При блокировке размонтируем всё дерево с секретами до завершения IPC.
   const [session, setSession] = useState(0);
+  const [resumeVaultId, setResumeVaultId] = useState<string | null>(null);
   const [blocking, setBlocking] = useState(false);
   const [failed, setFailed] = useState(false);
   const pending = useRef<EditorDraft | null>(null);
   const seal = useCallback(
     async (
+      vaultId: string | null,
       draft: EditorDraft | null,
       submission?: Promise<string | null> | null,
       opening?: Promise<string | undefined> | null,
       creating?: Promise<unknown> | null,
       touchIdActive = false,
     ) => {
+      setResumeVaultId(vaultId);
       pending.current = draft;
       setSession((previous) => previous + 1);
       setBlocking(true);
@@ -153,7 +156,7 @@ export default function App() {
         {failed ? (
           <>
             Не удалось защитить черновик. Доступ к записям приостановлен.
-            <Button onClick={() => void seal(pending.current)}>Повторить блокировку</Button>
+            <Button onClick={() => void seal(resumeVaultId, pending.current)}>Повторить блокировку</Button>
           </>
         ) : (
           "Блокировка баз…"
@@ -162,15 +165,18 @@ export default function App() {
     );
   return (
     <ToastProvider key={session}>
-      <AppShell onIdle={seal} />
+      <AppShell initialVaultId={resumeVaultId} onIdle={seal} />
     </ToastProvider>
   );
 }
 
 function AppShell({
+  initialVaultId,
   onIdle,
 }: {
+  initialVaultId: string | null;
   onIdle: (
+    vaultId: string | null,
     draft: EditorDraft | null,
     submission?: Promise<string | null> | null,
     opening?: Promise<string | undefined> | null,
@@ -204,7 +210,7 @@ function AppShell({
   const toast = useToast();
   const { theme, cycle } = useTheme();
   const searchRef = useRef<HTMLInputElement>(null);
-  const initialized = useRef(false);
+  const [initialized, setInitialized] = useState(false);
 
   const [view, setView] = useState<View>({ kind: "welcome" });
   const [reportOpen, setReportOpen] = useState(false);
@@ -428,12 +434,14 @@ function AppShell({
   }, [refresh, notifyError]);
 
   useEffect(() => {
-    if (initialized.current || loading) return;
-    initialized.current = true;
-    if (vaults.length === 0) setView({ kind: "welcome" });
+    if (initialized || loading) return;
+    setInitialized(true);
+    if (initialVaultId && vaults.some((vault) => vault.id === initialVaultId)) {
+      setView({ kind: "vault", id: initialVaultId });
+    } else if (vaults.length === 0) setView({ kind: "welcome" });
     else if (vaults.some((vault) => !vault.locked)) setView({ kind: "all" });
     else setView({ kind: "vault", id: vaults[0].id });
-  }, [loading, vaults]);
+  }, [initialVaultId, initialized, loading, vaults]);
 
   useEffect(() => {
     if (view.kind !== "vault") return;
@@ -1054,23 +1062,22 @@ function AppShell({
     }
   }
 
-  async function changeTouchId(id: string, password?: string): Promise<string | null> {
+  async function changeTouchId(id: string, action: TouchIdChange): Promise<string | null> {
     if (expiredSession.current || changingData || touchIdRequest.current || unlockRequest.current || changing(id)) {
       return "Дождитесь завершения текущей операции";
     }
     const vault = vaults.find((item) => item.id === id);
     const status = touchIdStatuses[id];
     if (!vault || !status?.supported) return "Touch ID недоступен";
-    if (password !== undefined) {
-      if (vault.locked) return "Разблокируйте базу, чтобы включить Touch ID";
-      if (!password.length) return "Введите мастер-пароль";
+    if (action.kind === "enable") {
+      if (vault.locked && !action.password) return "Введите мастер-пароль";
       if (!status.available || vault.missing) return status.reason ?? "Touch ID недоступен";
     }
     touchIdRequest.current = true;
     setTouchIdBusy(true);
     try {
-      if (password === undefined) await api.disableTouchId(id);
-      else await api.enableTouchId(id, password, status.epoch);
+      if (action.kind === "disable") await api.disableTouchId(id);
+      else await api.enableTouchId(id, vault.locked ? action.password : undefined, status.epoch);
       return null;
     } catch (cause) {
       return isAppError(cause) ? cause.message : "Не удалось изменить настройку Touch ID";
@@ -1544,7 +1551,11 @@ function AppShell({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [modalOpen, canCreate, openCreate, activeVault, saveTarget, save, saveAs, requestLock, requestLockAll, addVaults]);
 
-  const needsIdleLock = unlocking || touchIdBusy || anyUnlocked || totpOpen || newVaultOpen || cloudOpen;
+  // Карточка из общего поиска может принадлежать другой базе. Изменение
+  // выбора само по себе не должно перезапускать таймер бездействия.
+  const idleVaultId = useRef<string | null>(null);
+  idleVaultId.current = editor?.vaultId ?? selection?.vaultId ?? activeVault?.id ?? null;
+  const needsIdleLock = unlocking || touchIdBusy || anyUnlocked || preferencesOpen || totpOpen || newVaultOpen || cloudOpen;
   useEffect(() => {
     if (!needsIdleLock) return;
     let deadline = Date.now() + idleLockMs;
@@ -1554,6 +1565,7 @@ function AppShell({
       expired = true;
       expiredSession.current = true;
       onIdle(
+        idleVaultId.current,
         draftRef.current,
         submissionRef.current,
         unlockRequest.current,
@@ -1796,7 +1808,11 @@ function AppShell({
           ) : null}
 
           <div className="flex min-h-0 flex-1">
-            {view.kind === "welcome" || vaults.length === 0 ? (
+            {!initialized ? (
+              <p role="status" className="m-auto text-sm text-muted-foreground">
+                Загружаем базы…
+              </p>
+            ) : view.kind === "welcome" || vaults.length === 0 ? (
               <Welcome
                 onOpenCloud={openCloud}
                 onAddVaults={() => void addVaults()}

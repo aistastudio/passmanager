@@ -499,7 +499,7 @@ async fn conflict_preview_checks_snapshots_and_moves_cloud_link_without_upload()
         .set_unprotected("Title", "Облачная запись");
     remote.db.root_mut().add_entry().set_protected("Title", "secret-title");
     let mut remote_bytes = vec![];
-    remote.db.save(&mut remote_bytes, remote.key).unwrap();
+    remote.db.save(&mut remote_bytes, remote.key.database_key()).unwrap();
     assert!(matches!(
         second
             .upload(remote_id, remote_bytes.clone(), IfMatch::Revision(1))

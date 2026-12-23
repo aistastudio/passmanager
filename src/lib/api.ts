@@ -24,6 +24,7 @@ import type {
   VaultInfo,
   VaultSnapshot,
   VaultSyncStatus,
+  WalletAddress,
 } from "./types";
 
 export interface Api {
@@ -33,7 +34,7 @@ export interface Api {
   removeVault(id: string): Promise<VaultInfo[]>;
   unlockVault(id: string, password: string): Promise<VaultSnapshot>;
   touchIdStatus(id: string): Promise<TouchIdStatus>;
-  enableTouchId(id: string, password: string, epoch: string): Promise<void>;
+  enableTouchId(id: string, password: string | undefined, epoch: string): Promise<void>;
   disableTouchId(id: string): Promise<void>;
   unlockVaultTouchId(id: string, epoch: string): Promise<VaultSnapshot>;
   cancelTouchId(): Promise<void>;
@@ -67,6 +68,7 @@ export interface Api {
   totpCode(vaultId: string, entryId: string, accessId?: string): Promise<TotpCode>;
   totpFromSecret(secret: string): Promise<TotpCode>;
   generateTotpSecret(): Promise<string>;
+  walletAddresses(phrase: string, index: number): Promise<WalletAddress[]>;
   addAttachment(vaultId: string, entryId: string, path: string): Promise<EntryDetail>;
   exportAttachment(vaultId: string, entryId: string, name: string, path: string): Promise<void>;
   removeAttachment(vaultId: string, entryId: string, name: string): Promise<EntryDetail>;
@@ -147,6 +149,7 @@ const tauriApi: Api = {
   totpCode: (vaultId, entryId, accessId) => invoke<TotpCode>("totp_code", { vaultId, entryId, accessId }),
   totpFromSecret: (secret) => invoke<TotpCode>("totp_from_secret", { secret }),
   generateTotpSecret: () => invoke<string>("generate_totp_secret"),
+  walletAddresses: (phrase, index) => invoke<WalletAddress[]>("wallet_addresses", { phrase, index }),
   addAttachment: (vaultId, entryId, path) => invoke<EntryDetail>("add_attachment", { vaultId, entryId, path }),
   exportAttachment: (vaultId, entryId, name, path) =>
     invoke<void>("export_attachment", { vaultId, entryId, name, path }),

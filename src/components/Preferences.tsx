@@ -9,6 +9,8 @@ const defaults = { autoSave: true, backgroundSync: true, idleMinutes: 10, clipbo
 const idle = [1, 3, 5, 10, 15, 30];
 const clipboard = [5, 10, 20, 30, 60];
 export type Preferences = typeof defaults;
+export type TouchIdChange = { kind: "disable" } | { kind: "enable"; password?: string };
+type ChangeTouchId = (id: string, change: TouchIdChange) => Promise<string | null>;
 
 export function loadSettings(): Preferences {
   try {
@@ -43,7 +45,7 @@ export function PreferencesDialog({
   vaults: VaultInfo[];
   touchIdStatuses: Record<string, TouchIdStatus>;
   touchIdBusy: boolean;
-  onChangeTouchId: (id: string, password?: string) => Promise<string | null>;
+  onChangeTouchId: ChangeTouchId;
 }) {
   const [values, set] = useState(settings);
   const [error, setError] = useState("");
@@ -150,7 +152,7 @@ export function PreferencesDialog({
 }
 
 function canEnableTouchId(vault: VaultInfo | undefined, status: TouchIdStatus | undefined) {
-  return !!vault && !vault.locked && !vault.missing && status?.supported && status.available && !status.enabled;
+  return !!vault && !vault.missing && status?.supported && status.available && !status.enabled;
 }
 
 function TouchIdPreferences({
@@ -162,14 +164,14 @@ function TouchIdPreferences({
   vaults: VaultInfo[];
   statuses: Record<string, TouchIdStatus>;
   busy: boolean;
-  onChange: (id: string, password?: string) => Promise<string | null>;
+  onChange: ChangeTouchId;
 }) {
   const [confirming, setConfirming] = useState<string | null>(null);
   const [password, setPassword] = useState("");
   const [error, setError] = useState<{ id: string; message: string } | null>(null);
   const request = useRef(false);
-  const canConfirm =
-    !!confirming && canEnableTouchId(vaults.find((vault) => vault.id === confirming), statuses[confirming]);
+  const selected = vaults.find((vault) => vault.id === confirming);
+  const canConfirm = !!selected?.locked && canEnableTouchId(selected, statuses[selected.id]);
 
   useEffect(() => {
     if (!canConfirm) {
@@ -188,12 +190,12 @@ function TouchIdPreferences({
     };
   }, []);
 
-  const change = async (id: string, password?: string) => {
+  const change = async (id: string, action: TouchIdChange) => {
     if (busy || request.current) return;
     request.current = true;
     setError(null);
     setPassword("");
-    const message = await onChange(id, password);
+    const message = await onChange(id, action);
     request.current = false;
     if (message) setError({ id, message });
     else setConfirming(null);
@@ -201,7 +203,7 @@ function TouchIdPreferences({
 
   const confirm = (event: FormEvent) => {
     event.preventDefault();
-    if (confirming && canConfirm && password.length) void change(confirming, password);
+    if (confirming && canConfirm && password.length) void change(confirming, { kind: "enable", password });
   };
 
   const supportedVaults = vaults.filter((vault) => statuses[vault.id]?.supported);
@@ -214,8 +216,8 @@ function TouchIdPreferences({
           Touch ID
         </h3>
         <p className="mt-1 text-xs text-muted-foreground">
-          Для включения подтвердите текущий мастер-пароль базы и приложите палец. Зашифрованная копия пароля
-          останется на этом Mac. Включение и отключение вступают в силу сразу.
+          Для открытой базы достаточно приложить палец. Зашифрованная копия мастер-пароля останется на этом Mac.
+          Включение и отключение вступают в силу сразу.
         </p>
       </div>
       {supportedVaults.map((vault) => {
@@ -236,7 +238,7 @@ function TouchIdPreferences({
               ? "Откройте черновик и сохраните базу через «Сохранить как…»."
               : "Сначала подключите файл базы заново."
             : vault.locked && !status.enabled
-              ? "Разблокируйте базу, чтобы включить Touch ID."
+              ? "Введите пароль здесь один раз. База останется заблокированной."
               : null;
         return (
           <div key={vault.id} className="space-y-2 rounded-md border border-border p-3">
@@ -257,7 +259,7 @@ function TouchIdPreferences({
                   aria-label={`Отключить Touch ID для ${label}`}
                   onClick={() => {
                     setConfirming(null);
-                    void change(vault.id);
+                    void change(vault.id, { kind: "disable" });
                   }}
                 >
                   Отключить
@@ -269,16 +271,17 @@ function TouchIdPreferences({
                   disabled={busy || !canEnable || confirming === vault.id}
                   aria-label={`Включить Touch ID для ${label}`}
                   onClick={() => {
-                    setConfirming(vault.id);
+                    setConfirming(vault.locked ? vault.id : null);
                     setPassword("");
                     setError(null);
+                    if (!vault.locked) void change(vault.id, { kind: "enable" });
                   }}
                 >
                   Включить
                 </Button>
               )}
             </div>
-            {confirming === vault.id && canEnable && (
+            {confirming === vault.id && canConfirm && (
               <form className="space-y-2" onSubmit={confirm}>
                 <Field label="Подтвердите мастер-пароль" htmlFor="touch-id-password">
                   <Input

@@ -1,3 +1,4 @@
+import { Engraving } from "../../design/Identity";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { ArrowLeft, LogOut } from "lucide-react";
@@ -142,6 +143,7 @@ export function AccountPage({ reload = reloadPage }: { reload?: () => void } = {
         )}
       </header>
       <main className={account ? "" : "center"}>
+        {!account && <Engraving />}
         {loading || leaving ? (
           <div role="status" className="login-box skeleton">
             {leaving ? "Завершаем сеанс…" : "Проверяем сессию…"}

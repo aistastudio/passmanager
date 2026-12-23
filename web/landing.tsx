@@ -3,12 +3,10 @@ import { createRoot } from "react-dom/client";
 import {
   ArrowDown,
   ArrowRight,
-  ShieldCheck,
   Globe,
   Server,
   CreditCard,
   Mail,
-  KeyRound,
   Cloud,
   LockKeyhole,
   ChevronDown,
@@ -16,10 +14,10 @@ import {
   CircleCheck,
   FolderLock,
   Laptop,
-  Search,
   Eye,
   EyeOff,
 } from "lucide-react";
+import { Engraving } from "../design/Identity";
 import { Brand } from "./Brand";
 import { accountAvailability, type AccountAvailability } from "./account/api";
 import { AvailabilityNotice, SignupLink } from "./account/Availability";
@@ -83,7 +81,7 @@ function Preview() {
           <div className="items">
             <div className="items-heading">
               Все записи
-              <Search size={15} />
+              <span>{examples.length}</span>
             </div>
             {examples.map((item, index) => (
               <button
@@ -95,7 +93,7 @@ function Preview() {
                   show(false);
                 }}
               >
-                <span className="avatar">
+                <span className="avatar" data-kind={index}>
                   <item.icon size={16} />
                 </span>
                 <span>
@@ -106,7 +104,7 @@ function Preview() {
             ))}
           </div>
           <div className="details" aria-live="polite">
-            <span className="avatar">
+            <span className="avatar" data-kind={selected}>
               <entry.icon size={23} />
             </span>
             <strong>{entry.title}</strong>
@@ -136,22 +134,10 @@ function Preview() {
           </div>
         </div>
       </div>
-      <div className="seal" aria-hidden>
-        <ShieldCheck size={24} /> База зашифрована
-      </div>
     </div>
   );
 }
 
-const features = [
-  [KeyRound, "Пароли и коды", "Создавайте сложные пароли и копируйте коды TOTP прямо из карточки сайта."],
-  [Server, "Серверы и сеть", "Храните несколько логинов, паролей и SSH-ключей в одной карточке устройства."],
-  [
-    Cloud,
-    "Синхронизация",
-    "Подключите облако, чтобы работать с одной базой на разных компьютерах и сохранять историю версий.",
-  ],
-] as const;
 const questions = [
   [
     "Где хранятся мои данные?",
@@ -174,13 +160,12 @@ function AccountPreview({ availability }: { availability: AccountAvailability | 
         <div className="platform">
           <Cloud size={18} /> Личный кабинет
         </div>
-        <h2>Что уже в облаке?</h2>
-        <p>Проверьте, когда обновилась каждая база, какая версия хранится в облаке и сколько места она занимает.</p>
+        <h2>Какие устройства имеют доступ?</h2>
+        <p>В кабинете видно, с каких компьютеров вы входили в облако. Если потеряете ноутбук, отзовите его доступ и завершите веб-сессии.</p>
         <p>
-          Посмотрите последние входы и подключённые компьютеры. Если потеряете ноутбук, отзовите его доступ к облаку и
-          завершите все веб-сессии.
+          Для каждой базы можно проверить дату обновления, размер файла и номер версии.
         </p>
-        <p>Пароли и ключи открываются только в приложении. Для просмотра кабинета мастер-пароль не нужен.</p>
+        <p>Мастер-пароль нужен только в приложении.</p>
         <div className="actions">
           <SignupLink availability={availability} />
           {availability === "open" && (
@@ -222,7 +207,7 @@ function AccountPreview({ availability }: { availability: AccountAvailability | 
   );
 }
 
-function Landing() {
+export function Landing() {
   const [availability, setAvailability] = useState<AccountAvailability | null>(null);
   useEffect(() => {
     void accountAvailability().then(setAvailability);
@@ -245,36 +230,41 @@ function Landing() {
         <div className="hero wrap">
           <div className="intro">
             <div className="platform">
-              <Laptop size={18} /> Для macOS и Windows
+              <Laptop size={18} /> macOS и Windows
             </div>
             <h1>
               Пароли и ключи
               <br />
-              <span>под рукой</span>
+              <em>в одном файле</em>
             </h1>
             <p>
-              Храните доступы к сайтам, серверам и сетевым устройствам в зашифрованной базе KeePass на своём компьютере.
+              Passmanager хранит пароли, коды и SSH‑ключи в зашифрованной базе KeePass на вашем компьютере. Аккаунт нужен только для синхронизации.
             </p>
             <div className="actions">
               <SignupLink availability={availability} />
-              <a className="link" href="#account">
-                Что даёт кабинет <ArrowDown size={16} />
+              <a className="link" href="#features">
+                Как это работает <ArrowDown size={16} />
               </a>
             </div>
             <AvailabilityNotice availability={availability} />
           </div>
-          <Preview />
+          <Engraving />
         </div>
         <section id="features" className="band">
           <div className="wrap features">
-            <h2 className="sr">Возможности Passmanager</h2>
-            {features.map(([Icon, title, description]) => (
-              <article key={title}>
-                <Icon className="accent" size={27} />
-                <h3>{title}</h3>
-                <p>{description}</p>
-              </article>
-            ))}
+            <div>
+              <h2>Что внутри базы</h2>
+              <p>Откройте запись в примере и нажмите на значок глаза, чтобы увидеть пароль. Все данные вымышлены.</p>
+              <dl className="capabilities">
+                <dt>Сайты и приложения</dt>
+                <dd>Скопируйте пароль или одноразовый код TOTP прямо из записи.</dd>
+                <dt>Серверы и сеть</dt>
+                <dd>Храните логины и SSH-ключи нескольких пользователей в одной карточке сервера.</dd>
+                <dt>Синхронизация</dt>
+                <dd>Подключите облако для работы с разных компьютеров и хранения версий базы.</dd>
+              </dl>
+            </div>
+            <Preview />
           </div>
         </section>
         <AccountPreview availability={availability} />
@@ -315,4 +305,5 @@ function Landing() {
     </>
   );
 }
-createRoot(document.getElementById("root")!).render(<Landing />);
+const root = document.getElementById("root");
+if (root) createRoot(root).render(<Landing />);

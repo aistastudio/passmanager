@@ -110,7 +110,25 @@ test.each([
   expect(biometric).toHaveBeenCalledTimes(1);
 });
 
-test("включение требует открытую базу и новый ввод мастер-пароля; отключить можно закрытую отозванную привязку", async () => {
+test("после обычной разблокировки для включения нужен только отпечаток", async () => {
+  const status = vi.spyOn(api, "touchIdStatus").mockResolvedValue(disabled);
+  const enable = vi.spyOn(api, "enableTouchId").mockImplementation(async () => {
+    status.mockResolvedValue(ready);
+  });
+  const manual = vi.spyOn(api, "unlockVault");
+  await openWork();
+  change("Мастер-пароль", "demo");
+  click("Разблокировать");
+  await screen.findByText("Прод-сервер");
+  click("Настройки");
+  fireEvent.click(await screen.findByRole("button", { name: "Включить Touch ID для Работа" }));
+  await screen.findByRole("button", { name: "Отключить Touch ID для Работа" });
+  expect(screen.queryByLabelText("Подтвердите мастер-пароль")).toBeNull();
+  expect(manual).toHaveBeenCalledExactlyOnceWith(work, "demo");
+  expect(enable).toHaveBeenCalledExactlyOnceWith(work, undefined, ready.epoch);
+});
+
+test("для закрытой базы мастер-пароль вводится в настройках без открытия базы", async () => {
   const statuses = new Map<string, TouchIdStatus>([[personal, disabled], [work, revoked]]);
   vi.spyOn(api, "touchIdStatus").mockImplementation(async (id) => statuses.get(id)!);
   const enable = vi.spyOn(api, "enableTouchId").mockImplementation(async (id, password) => {
@@ -126,9 +144,9 @@ test("включение требует открытую базу и новый 
   await screen.findByRole("heading", { name: "Touch ID" });
   click("Отключить Touch ID для Работа");
   const workEnable = await screen.findByRole("button", { name: "Включить Touch ID для Работа" });
-  expect((workEnable as HTMLButtonElement).disabled).toBe(true);
+  expect((workEnable as HTMLButtonElement).disabled).toBe(false);
   expect(disable).toHaveBeenCalledExactlyOnceWith(work);
-  click("Включить Touch ID для Личное");
+  click("Включить Touch ID для Работа");
   const input = screen.getByLabelText("Подтвердите мастер-пароль") as HTMLInputElement;
   expect(input.type).toBe("password");
   expect((screen.getByRole("button", { name: "Подтвердить и включить" }) as HTMLButtonElement).disabled).toBe(true);
@@ -139,26 +157,24 @@ test("включение требует открытую базу и новый 
   change("Подтвердите мастер-пароль", "cancelled-password");
   click("Отмена включения");
   expect(enable).not.toHaveBeenCalled();
-  click("Включить Touch ID для Личное");
+  click("Включить Touch ID для Работа");
   change("Подтвердите мастер-пароль", "wrong-master");
   click("Подтвердить и включить");
   await screen.findByText("Неверный пароль");
   expect((screen.getByLabelText("Подтвердите мастер-пароль") as HTMLInputElement).value).toBe("");
   change("Подтвердите мастер-пароль", "master-confirmation");
   click("Подтвердить и включить");
-  await screen.findByRole("button", { name: "Отключить Touch ID для Личное" });
-  expect(enable.mock.calls).toEqual([[personal, "wrong-master", ready.epoch], [personal, "master-confirmation", ready.epoch]]);
+  await screen.findByRole("button", { name: "Отключить Touch ID для Работа" });
+  expect(enable.mock.calls).toEqual([[work, "wrong-master", ready.epoch], [work, "master-confirmation", ready.epoch]]);
   expect(screen.queryByDisplayValue("master-confirmation")).toBeNull();
   click("Применить");
   expect(JSON.stringify(localStorage)).not.toContain("master-confirmation");
   expect(JSON.stringify(localStorage)).not.toContain("touchId");
-  click("Заблокировать все базы");
-  await flush();
-  click(/^Личное$/);
+  expect((await api.listVaults()).find((v) => v.id === work)?.locked).toBe(true);
   await screen.findByRole("button", { name: touchIdButton });
   click("Настройки");
-  fireEvent.click(await screen.findByRole("button", { name: "Отключить Touch ID для Личное" }));
-  await screen.findByRole("button", { name: "Включить Touch ID для Личное" });
+  fireEvent.click(await screen.findByRole("button", { name: "Отключить Touch ID для Работа" }));
+  await screen.findByRole("button", { name: "Включить Touch ID для Работа" });
   click("Отмена");
   expect(screen.queryByRole("button", { name: touchIdButton })).toBeNull();
 });
@@ -168,7 +184,7 @@ test("переход к созданию базы очищает подтвер�
   const enable = vi.spyOn(api, "enableTouchId");
   await openWork();
   click("Настройки");
-  fireEvent.click(await screen.findByRole("button", { name: "Включить Touch ID для Личное" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Включить Touch ID для Работа" }));
   change("Подтвердите мастер-пароль", "temporary-password");
   click("Создать базу с мастер-паролем");
   const form = within(screen.getByRole("dialog", { name: "Новая база" }));
@@ -239,6 +255,7 @@ test("таймер блокировки отменяет биометрию, н�
 });
 
 test("таймер блокировки отменяет включение Touch ID и скрывает пароль настроек", async () => {
+  await api.lockAllVaults();
   vi.useFakeTimers();
   vi.spyOn(api, "touchIdStatus").mockResolvedValue(disabled);
   const late = pending<void>();
@@ -249,10 +266,10 @@ test("таймер блокировки отменяет включение Touc
   await flush();
   click("Настройки");
   await flush();
-  click("Включить Touch ID для Личное");
+  click("Включить Touch ID для Работа");
   change("Подтвердите мастер-пароль", "password-for-touch-id");
   click("Подтвердить и включить");
-  expect(enable).toHaveBeenCalledExactlyOnceWith(personal, "password-for-touch-id", ready.epoch);
+  expect(enable).toHaveBeenCalledExactlyOnceWith(work, "password-for-touch-id", ready.epoch);
   expect(screen.queryByDisplayValue("password-for-touch-id")).toBeNull();
   await act(async () => vi.advanceTimersByTimeAsync(600001));
   expect(cancel).toHaveBeenCalledTimes(1);

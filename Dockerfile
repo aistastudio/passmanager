@@ -35,6 +35,8 @@ RUN pnpm install --frozen-lockfile && pnpm --dir admin install --frozen-lockfile
 COPY admin/ admin/
 RUN pnpm --dir admin build
 COPY tsconfig*.json ./
+COPY src-tauri/icons/64x64.png src-tauri/icons/
+COPY design/ design/
 COPY web/ web/
 COPY --from=auth /generated/ web/generated/
 RUN pnpm exec tsc --project web/tsconfig.json && pnpm exec vite build web

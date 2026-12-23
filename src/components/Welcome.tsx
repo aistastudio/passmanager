@@ -1,5 +1,5 @@
-import { FolderPlus, KeyRound, Layers, Lock, Plus } from "lucide-react";
-
+import { Cloud, FolderPlus, Plus } from "lucide-react";
+import { Engraving } from "../../design/Identity";
 import { Button } from "./ui/Button";
 
 interface WelcomeProps {
@@ -8,63 +8,31 @@ interface WelcomeProps {
   onOpenCloud: () => void;
 }
 
-const features = [
-  {
-    icon: Layers,
-    title: "Несколько баз сразу",
-    description: "Все открытые базы в одном списке, поиск работает по всем сразу.",
-  },
-  {
-    icon: KeyRound,
-    title: "TOTP и вложения",
-    description: "Коды двухфакторной аутентификации и файлы внутри записей.",
-  },
-  {
-    icon: Lock,
-    title: "Пароли не попадают в буфер надолго",
-    description: "Время очистки буфера обмена можно выбрать в настройках.",
-  },
-];
-
 export function Welcome({ onAddVaults, onCreateVault, onOpenCloud }: WelcomeProps) {
   return (
-    <div className="flex flex-1 items-center justify-center p-8">
-      <div className="w-full max-w-lg space-y-6 text-center">
-        <span className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl bg-primary text-primary-foreground">
-          <KeyRound className="h-6 w-6" aria-hidden="true" />
-        </span>
-        <div className="space-y-2">
-          <h1 className="text-xl font-semibold tracking-tight">Добавьте первую базу</h1>
-          <p className="text-sm leading-relaxed text-muted-foreground">
-            Создайте базу и задайте для неё мастер-пароль. Если у вас уже есть файл
-            <span className="font-mono"> .kdbx</span> из KeePass или KeePassXC, откройте его с текущим паролем.
+    <div className="welcome flex min-w-0 flex-1 overflow-y-auto p-8">
+      <div className="m-auto grid w-full max-w-4xl grid-cols-[1fr_1.1fr] items-center gap-8">
+        <Engraving />
+        <div className="max-w-sm">
+          <h1 className="display-title text-[clamp(34px,3.7vw,46px)] font-medium">Добавьте первую базу</h1>
+          <p className="mt-4 mb-6 text-sm leading-relaxed text-muted-foreground">
+            Откройте файл KeePass или KeePassXC с текущим паролем. Для новой базы вы зададите мастер-пароль при создании.
           </p>
+          <div className="flex max-w-[280px] flex-col gap-2.5">
+            <Button className="h-10" variant="primary" onClick={onAddVaults}>
+              <FolderPlus className="size-4" aria-hidden />
+              Выбрать файл .kdbx
+            </Button>
+            <Button className="h-10" onClick={onCreateVault}>
+              <Plus className="size-4" aria-hidden />
+              Создать новую базу
+            </Button>
+            <Button className="h-10" variant="ghost" onClick={onOpenCloud}>
+              <Cloud className="size-4" aria-hidden />
+              Подключить базу из облака
+            </Button>
+          </div>
         </div>
-        <div className="flex flex-wrap items-center justify-center gap-2">
-          <Button variant="primary" onClick={onAddVaults}>
-            <FolderPlus className="h-4 w-4" aria-hidden="true" />
-            Выбрать файл .kdbx
-          </Button>
-          <Button variant="secondary" onClick={onCreateVault}>
-            <Plus className="h-4 w-4" aria-hidden="true" />
-            Создать новую базу
-          </Button>
-        </div>
-        <Button variant="ghost" onClick={onOpenCloud}>
-          Подключить базу из облака
-        </Button>
-        <ul className="grid gap-3 text-left sm:grid-cols-3">
-          {features.map((feature) => {
-            const Icon = feature.icon;
-            return (
-              <li key={feature.title} className="rounded-lg border border-border bg-card p-3">
-                <Icon className="h-4 w-4 text-primary" aria-hidden="true" />
-                <p className="mt-2 text-xs font-medium">{feature.title}</p>
-                <p className="mt-1 text-xs leading-relaxed text-muted-foreground">{feature.description}</p>
-              </li>
-            );
-          })}
-        </ul>
       </div>
     </div>
   );

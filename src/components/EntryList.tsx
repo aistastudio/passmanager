@@ -1,18 +1,13 @@
+import { EntrySymbol } from "./EntrySymbol";
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
 import {
   AlertTriangle,
-  CreditCard,
   Ellipsis,
-  FileText,
   Inbox,
-  KeyRound,
-  MapPin,
   Paperclip,
-  Server,
   Plus,
   ShieldCheck,
   Star,
-  Wallet,
 } from "lucide-react";
 
 import { cn } from "../lib/cn";
@@ -40,25 +35,6 @@ interface EntryListProps {
   onQuickCopy?: (item: ListItem, field: QuickField) => void;
   quickCopyDisabled?: boolean;
 }
-
-/** Иконка типа записи. */
-const kindIcon: Record<string, typeof KeyRound> = {
-  login: KeyRound,
-  server: Server,
-  card: CreditCard,
-  address: MapPin,
-  crypto: Wallet,
-  note: FileText,
-};
-
-const kindLabel: Record<string, string> = {
-  login: "Логин",
-  server: "Сервер или сетевое устройство",
-  card: "Банковская карта",
-  address: "Адрес",
-  crypto: "Криптокошелёк",
-  note: "Заметка",
-};
 
 function isSelectedItem(item: ListItem, selected: Selection | null) {
   return (
@@ -292,10 +268,10 @@ export function EntryList({
   };
 
   return (
-    <section className="flex w-80 shrink-0 flex-col border-r border-border bg-background" aria-label={title}>
-      <div className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-border px-3">
+    <section className="flex w-[clamp(282px,26vw,370px)] shrink-0 flex-col border-r border-border bg-card" aria-label={title}>
+      <div className="flex h-16 shrink-0 items-center justify-between gap-2 px-4">
         <div className="min-w-0">
-          <h1 className="truncate text-sm font-semibold">{title}</h1>
+          <h1 className="truncate text-base font-semibold tracking-tight">{title}</h1>
           <p className="text-[11px] text-muted-foreground">
             {loading
               ? "\u00A0"
@@ -340,11 +316,11 @@ export function EntryList({
           ) : null}
         </div>
       ) : (
-        <ul ref={listRef} onKeyDown={onKeyDown} className="flex-1 overflow-y-auto p-1.5">
+        <ul ref={listRef} onKeyDown={onKeyDown} className="flex-1 space-y-0.5 overflow-y-auto px-2 pb-2">
           {items.map((item) => {
             const { entry, access } = item;
+            const locationLabel = showVault ? item.vaultName : entry.groupPath[entry.groupPath.length - 1];
             const isSelected = isSelectedItem(item, selected);
-            const KindIcon = kindIcon[entry.kind ?? "login"] ?? KeyRound;
             const copyFields = isSearch && onQuickCopy ? quickCopyFields(item) : [];
             return (
               <li key={`${item.vaultId}:${entry.id}:${access?.id ?? ""}`} className="relative">
@@ -354,19 +330,17 @@ export function EntryList({
                   onClick={() => onSelect(item)}
                   aria-current={isSelected ? "true" : undefined}
                   className={cn(
-                    "w-full rounded-md py-2 pl-2.5 text-left transition-colors duration-100",
+                    "relative w-full rounded-[4px] py-2.5 pl-[54px] text-left transition-colors duration-100",
                     copyFields.length ? "pr-10" : "pr-2.5",
                     "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                     isSelected ? "bg-accent text-accent-foreground" : "hover:bg-accent/60",
                   )}
                 >
+                  <EntrySymbol kind={entry.kind} title={entry.title} />
                   <div className="flex items-center gap-1.5">
-                    <KindIcon
-                      className="h-3.5 w-3.5 shrink-0 text-muted-foreground"
-                      role="img"
-                      aria-label={kindLabel[entry.kind ?? "login"] ?? "Запись"}
-                    />
-                    <span className="flex-1 truncate text-sm font-medium">{entry.title || "Без названия"}</span>
+                    <span className="flex-1 truncate text-sm font-semibold" title={entry.title}>
+                      {entry.title || "Без названия"}
+                    </span>
                     {entry.favorite === true ? (
                       <Star
                         className="h-3.5 w-3.5 shrink-0 fill-current text-warning"
@@ -430,7 +404,9 @@ export function EntryList({
                           {entry.url || "без адреса"}
                         </span>
                       ) : (
-                        <span className="max-w-1/2 truncate">{entry.username || "без логина"}</span>
+                        <span className="min-w-0 truncate" title={entry.username}>
+                          {entry.username || "без логина"}
+                        </span>
                       )}
                       {entry.kind === "server" && (
                         <span className="shrink-0">
@@ -438,10 +414,14 @@ export function EntryList({
                           {pluralize(entry.accessCount ?? 1, ["доступ", "доступа", "доступов"])}
                         </span>
                       )}
-                      <span aria-hidden="true">·</span>
-                      <span className="flex-1 truncate">
-                        {showVault ? item.vaultName : groupPathLabel(entry.groupPath, item.vaultName)}
-                      </span>
+                      {locationLabel && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="max-w-2/5 truncate" title={groupPathLabel(entry.groupPath, item.vaultName)}>
+                            {locationLabel}
+                          </span>
+                        </>
+                      )}
                     </div>
                   )}
                 </button>

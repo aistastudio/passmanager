@@ -11,6 +11,9 @@
 !admin/vite.config.ts
 !admin/index.html
 !admin/src/**
+!src-tauri/icons/64x64.png
+!design/*.tsx
+!design/*.css
 !web/*.tsx
 !web/*.html
 !web/*.css

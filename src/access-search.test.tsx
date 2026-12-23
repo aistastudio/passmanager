@@ -76,8 +76,8 @@ test("поиск открывает двадцатый доступ, его TOTP
   ).toBe("true");
   expect(detail.textContent).not.toMatch(/GEZDGNBVGY3TQOJQ|demo-only|demo-root/);
   expect(within(detail).getByText("Пора обновить доступ")).toBeTruthy();
-  expect(totp).toHaveBeenCalledWith(vault, entry.id, "20");
   await within(detail).findByText("273 401");
+  expect(totp).toHaveBeenCalledWith(vault, entry.id, "20");
   click("Скопировать код TOTP доступа");
   expect(copy).toHaveBeenLastCalledWith("273401", 20);
   click("Скопировать: Пароль");
@@ -144,6 +144,8 @@ test("фильтры работают без текста, с учётом пр�
 });
 
 test("после восстановления истории прежний номер доступа не открывает чужие реквизиты", async () => {
+  // Отделяем штатный опрос TOTP раз в секунду от запроса после восстановления.
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
   const entry = await prepare();
   await api.updateEntry(vault, entry.id, entry);
   vi.spyOn(api, "restoreEntry").mockImplementation(async () =>
@@ -163,6 +165,7 @@ test("после восстановления истории прежний но
   click("Восстановить");
   const other = await screen.findByRole("button", { name: /another-user.*RDP/ });
   expect(other.getAttribute("aria-expanded")).toBe("false");
+  await act(async () => vi.advanceTimersByTimeAsync(1000));
   expect(screen.queryByText("273 401")).toBeNull();
   expect(totp).not.toHaveBeenCalled();
 });

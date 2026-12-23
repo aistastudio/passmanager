@@ -2,7 +2,7 @@
 
 _Status: deferred_
 
-The user chose to defer brand setup. This project is currently using shadcn's default neutral palette and no custom typography. The `frontend-design-guidelines` skill will quietly use defaults and will not prompt again.
+The user chose to defer brand setup. The current visual design for the desktop app and website is documented in [UI design](docs/ui-design.md). The two builds share the mark, artwork and fonts in `design/`. The `frontend-design-guidelines` skill will quietly use defaults and will not prompt again.
 
 To set up a real brand palette, typography, and voice at any time, run:
 

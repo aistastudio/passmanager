@@ -271,42 +271,54 @@ pub(crate) fn disable_touch_id(state: State<'_, AppState>, id: String) -> AppRes
 pub(crate) async fn enable_touch_id(
     state: State<'_, AppState>,
     id: String,
-    password: String,
+    password: Option<String>,
     epoch: String,
 ) -> AppResult<()> {
-    let password = Zeroizing::new(password);
+    let password = password.map(Zeroizing::new);
     let device = state.biometric()?;
     let attempt = device.begin(&id, &epoch)?;
-    let (generation, path, source_hash) = {
+    let (generation, path, source_hash, key) = {
         let registry = state.registry();
         attempt.while_active(|| Ok(()))?;
-        let hash = registry.source_hash(&id)?.ok_or_else(AppError::locked)?;
+        let hash = registry.source_hash(&id)?.or(registry.draft_source_hash(&id)?);
+        let key = match password {
+            Some(value) if value.is_empty() => return Err(AppError::invalid("Введите мастер-пароль базы.")),
+            Some(value) => vault::VaultKey::from_secret(value),
+            None => registry.key_of(&id).ok_or_else(AppError::locked)?,
+        };
         if device.entry(&id)?.is_some() {
             return Err(AppError::invalid("Сначала отключите прежнюю привязку Touch ID."));
         }
-        (registry.generation(&id)?, registry.path_of(&id)?, hash.to_owned())
+        (
+            registry.generation(&id)?,
+            registry.path_of(&id)?,
+            hash.map(str::to_owned),
+            key,
+        )
     };
 
+    // Проверяем файл до показа системного диалога. Для закрытой базы не
+    // устанавливаем сеанс и не возвращаем данные в интерфейс.
     let verified = tauri::async_runtime::spawn_blocking(move || {
-        let open = vault::open_file(&path, &password)?;
-        if open.source_hash != source_hash {
+        let open = vault::open_file_with_key(&path, key)?;
+        if source_hash.is_some_and(|expected| open.source_hash != expected) {
             return Err(AppError::new(
                 "external_change",
                 "Файл изменился. Откройте базу заново.",
             ));
         }
-        Ok((password, root_hash(&open), path, source_hash))
+        Ok((root_hash(&open), open.key, path, open.source_hash))
     })
     .await
     .map_err(|_| unavailable())??;
     attempt.while_active(|| Ok(()))?;
     let provider = device.provider.clone();
-    let (password, root, path, hash) = verified;
+    let (root, key, path, hash) = verified;
     let aad = binding(&id, &root);
     let record = tauri::async_runtime::spawn_blocking(move || {
         provider.available()?;
-        let sealed = provider.seal(&aad, &password)?;
-        drop(password);
+        let sealed = provider.seal(&aad, key.password())?;
+        drop(key);
         fsutil::check_file(&path, &hash)?;
         Ok::<_, AppError>([root.as_slice(), sealed.as_slice()].concat())
     })

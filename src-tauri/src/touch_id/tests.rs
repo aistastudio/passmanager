@@ -117,7 +117,7 @@ impl Harness {
 
     fn enable(&self) {
         self.password("unlock_vault");
-        self.password("enable_touch_id");
+        self.run("enable_touch_id");
     }
 
     fn record(&self) -> PathBuf {
@@ -131,7 +131,45 @@ impl Harness {
 }
 
 #[test]
-fn password_confirmation_and_vault_specific_opt_in() {
+fn verification_from_settings_does_not_unlock_the_vault() {
+    let h = Harness::new();
+    assert_eq!(
+        h.call("enable_touch_id", json!({"id":h.id,"password":"incorrect"}))
+            .unwrap_err()["code"],
+        "wrong_password"
+    );
+    assert_eq!(h.provider.prompts.load(Ordering::SeqCst), 0);
+    assert!(!h.record().exists());
+    h.password("enable_touch_id");
+    assert_eq!(h.provider.prompts.load(Ordering::SeqCst), 1);
+    assert_eq!(h.run("list_vaults")[0]["locked"], true);
+    assert!(h.ui.state::<AppState>().registry().key_of(&h.id).is_none());
+    assert_eq!(h.run("unlock_vault_touch_id")["vault"]["locked"], false);
+}
+
+#[test]
+fn closed_enrollment_preserves_an_encrypted_draft_and_rejects_file_changes() {
+    let h = Harness::new();
+    h.password("unlock_vault");
+    h.call("idle_lock", json!({"editorId":h.id,"editor":"private-draft"}))
+        .unwrap();
+    let before = fs::read(&h.id).unwrap();
+    let (_, other) = vault::create_database("Другой файл", "test").unwrap();
+    fs::write(&h.id, other).unwrap();
+    assert_eq!(
+        h.call("enable_touch_id", json!({"id":h.id,"password":"test"}))
+            .unwrap_err()["code"],
+        "external_change"
+    );
+    assert_eq!(h.provider.prompts.load(Ordering::SeqCst), 0);
+    fs::write(&h.id, before).unwrap();
+    h.password("enable_touch_id");
+    assert_eq!(h.run("list_vaults")[0]["locked"], true);
+    assert_eq!(h.run("unlock_vault_touch_id")["editorDraft"], "private-draft");
+}
+
+#[test]
+fn open_vault_reuses_its_key_only_until_locked() {
     let h = Harness::new();
     let before = fs::read(&h.id).unwrap();
     let status = h.run("touch_id_status");
@@ -139,7 +177,7 @@ fn password_confirmation_and_vault_specific_opt_in() {
         status,
         json!({"supported":true,"available":true,"enabled":false,"reason":null,"epoch":"0"})
     );
-    let args = json!({"id":h.id,"password":"test"});
+    let args = json!({"id":h.id});
     assert_eq!(h.call("enable_touch_id", args.clone()).unwrap_err()["code"], "locked");
     h.password("unlock_vault");
     assert_eq!(
@@ -159,6 +197,7 @@ fn password_confirmation_and_vault_specific_opt_in() {
     }
     assert_eq!(h.run("touch_id_status")["enabled"], true);
     h.run("lock_vault");
+    assert!(h.ui.state::<AppState>().registry().key_of(&h.id).is_none());
     let other_path = h.dir.path().join("other.kdbx");
     fs::copy(&h.id, &other_path).unwrap();
     let other = h.call("add_vault", json!({"path":other_path})).unwrap()["id"]
@@ -223,12 +262,11 @@ fn cancellation_and_disable_win_against_late_success() {
     h.password("unlock_vault");
     h.during_prompt(|state| cancel_touch_id(state));
     assert_eq!(
-        h.call("enable_touch_id", json!({"id":h.id,"password":"test"}))
-            .unwrap_err()["code"],
+        h.call("enable_touch_id", json!({"id":h.id})).unwrap_err()["code"],
         "touch_id_cancelled"
     );
     assert!(!h.record().exists());
-    h.password("enable_touch_id");
+    h.run("enable_touch_id");
     h.call("idle_lock", json!({"editorId":h.id,"editor":"saved draft"}))
         .unwrap();
     h.during_prompt(|state| {
@@ -271,8 +309,7 @@ fn stale_requests_and_substituted_database_cannot_unlock() {
     let path = h.id.clone();
     h.during_prompt(move |_| fs::write(&path, b"changed during prompt").unwrap());
     assert_eq!(
-        h.call("enable_touch_id", json!({"id":h.id,"password":"test"}))
-            .unwrap_err()["code"],
+        h.call("enable_touch_id", json!({"id":h.id})).unwrap_err()["code"],
         "external_change"
     );
     assert!(!h.record().exists());
@@ -285,12 +322,11 @@ fn cancel_precedes_delayed_unlock_or_enable_ipc() {
     let epoch = h.run("touch_id_status")["epoch"].clone();
     h.run("cancel_touch_id");
     assert_eq!(
-        h.call("enable_touch_id", json!({"id":h.id,"password":"test","epoch":epoch}))
-            .unwrap_err()["code"],
+        h.call("enable_touch_id", json!({"id":h.id,"epoch":epoch})).unwrap_err()["code"],
         "touch_id_cancelled"
     );
     assert_eq!(h.provider.prompts.load(Ordering::SeqCst), 0);
-    h.password("enable_touch_id");
+    h.run("enable_touch_id");
     h.run("lock_vault");
     let epoch = h.run("touch_id_status")["epoch"].clone();
     h.run("cancel_touch_id");
