@@ -72,7 +72,7 @@ Desktop bundles go to `src-tauri/target/release/bundle/`. Release builds offer a
 
 ## License
 
-A license for the Passmanager source code has not been selected. Third-party components retain their own licenses.
+Passmanager is released under the [MIT License](LICENSE). [Third-party components](THIRD_PARTY_NOTICES.md) retain their own licenses.
 
 ## Project guide
 

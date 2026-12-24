@@ -1,6 +1,7 @@
 [package]
 name = "passmanager-sync-protocol"
 version = "0.1.0"
+license = "MIT"
 edition = "2024"
 description = "Общие криптографические примитивы протокола синхронизации Passmanager"
 

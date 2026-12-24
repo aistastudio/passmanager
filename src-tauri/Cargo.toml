@@ -1,6 +1,7 @@
 [package]
 name = "passmanager"
 version = "0.1.0"
+license = "MIT"
 description = "Passmanager — менеджер паролей для файлов .kdbx"
 authors = ["Passmanager contributors"]
 edition = "2024"

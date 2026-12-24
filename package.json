@@ -2,6 +2,7 @@
   "name": "passmanager",
   "description": "Desktop password manager for KeePass KDBX files with optional self-hosted sync",
   "private": true,
+  "license": "MIT",
   "version": "0.1.0",
   "type": "module",
   "scripts": {

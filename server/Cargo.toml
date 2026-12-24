@@ -1,6 +1,7 @@
 [package]
 name = "passmanager-sync-server"
 version = "0.1.0"
+license = "MIT"
 edition = "2024"
 description = "Сервер облачной синхронизации Passmanager"
 
