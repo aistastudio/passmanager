@@ -1,5 +1,8 @@
 //! Полный путь через IPC с тестовой базой. Имитируем только границу ОС:
 //! ни тестам, ни CI не нужен отпечаток или доступ к настоящим ключам.
+#[path = "../../tests/support/mod.rs"]
+mod support;
+
 use super::*;
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -98,7 +101,7 @@ impl Harness {
                 cmd: command.into(),
                 callback: CallbackFn(0),
                 error: CallbackFn(1),
-                url: "tauri://localhost".parse().unwrap(),
+                url: support::local_origin(),
                 body: InvokeBody::Json(body),
                 headers: Default::default(),
                 invoke_key: INVOKE_KEY.into(),

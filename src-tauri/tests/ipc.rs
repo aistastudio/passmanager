@@ -1,6 +1,8 @@
 //! Проверка слоя команд через настоящий IPC: имена команд, имена аргументов
 //! (camelCase во фронтенде → snake_case в Rust) и формат ответов (camelCase JSON).
 
+mod support;
+
 use std::path::Path;
 
 use serde_json::{Value, json};
@@ -38,8 +40,7 @@ fn call(webview: &WebviewWindow<MockRuntime>, cmd: &str, args: Value) -> Result<
             cmd: cmd.into(),
             callback: CallbackFn(0),
             error: CallbackFn(1),
-            // Локальный origin приложения на macOS/Linux; с него команды разрешены без ACL-манифеста.
-            url: "tauri://localhost".parse().expect("url"),
+            url: support::local_origin(),
             body: InvokeBody::Json(args),
             headers: Default::default(),
             invoke_key: INVOKE_KEY.to_string(),
