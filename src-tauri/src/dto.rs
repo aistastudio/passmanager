@@ -9,6 +9,7 @@ pub struct VaultInfo {
     pub locked: bool,
     pub dirty: bool,
     pub volatile_draft: bool,
+    pub uses_key_file: Option<bool>,
     pub format: Option<String>,
     /// Можно ли сохранять изменения в этот файл.
     pub can_save: bool,
@@ -203,6 +204,11 @@ pub struct PasswordIssue {
     pub weak: bool,
     pub reused: bool,
     pub expired: bool,
+    pub stale: bool,
+    pub rotation_overdue: bool,
+    pub rotation_upcoming: bool,
+    pub ssh_key_reused: bool,
+    pub missing_totp: bool,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]

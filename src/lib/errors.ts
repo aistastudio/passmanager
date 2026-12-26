@@ -1,3 +1,4 @@
+import { biometricLabel } from "./biometrics";
 import { backendMessage } from "../../i18n/messages";
 import { t } from "../i18n";
 import { isAppError } from "./format";
@@ -14,14 +15,14 @@ export function touchIdUnlockMessage(cause: unknown): string {
   const code = isAppError(cause) ? cause.code : null;
   switch (code) {
     case "touch_id_cancelled":
-      return t("Запрос Touch ID отменён. Введите мастер-пароль.");
+      return biometricLabel("Запрос Touch ID отменён. Введите мастер-пароль.");
     case "touch_id_unavailable":
-      return t("Touch ID недоступен. Введите мастер-пароль.");
+      return biometricLabel("Touch ID недоступен. Введите мастер-пароль.");
     case "touch_id_invalidated":
-      return t("Привязка Touch ID недействительна. Введите мастер-пароль и настройте Touch ID заново.");
+      return biometricLabel("Привязка Touch ID недействительна. Введите мастер-пароль и настройте Touch ID заново.");
     case "wrong_password":
-      return t("Пароль базы изменился. Введите мастер-пароль и настройте Touch ID заново.");
+      return biometricLabel("Пароль базы изменился. Введите мастер-пароль и настройте Touch ID заново.");
     default:
-      return t("Не удалось выполнить проверку Touch ID. Введите мастер-пароль.");
+      return biometricLabel("Не удалось выполнить проверку Touch ID. Введите мастер-пароль.");
   }
 }

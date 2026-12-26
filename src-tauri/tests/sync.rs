@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use passmanager_lib::dto::EntryInput;
-use passmanager_lib::sync::client::{AuthOutcome, SyncClient};
+use passmanager_lib::sync::client::{AuthOutcome, IfMatch, PushOutcome, SyncClient};
 use passmanager_lib::sync::engine::{self, SyncAction, SyncOutcome};
 use passmanager_lib::sync::session::Session;
 use passmanager_lib::sync::sha256_hex;
@@ -588,6 +588,115 @@ async fn restoring_revision_on_server_updates_local_file() {
     assert_eq!(pulled.action, SyncAction::Pulled);
     assert_eq!(pulled.base_revision, 3);
     assert_eq!(a.titles(), vec!["Первая"], "локальный файл вернулся к ревизии 1");
+}
+
+#[tokio::test]
+async fn server_rollback_never_replaces_a_newer_vault_or_rewinds_its_base() {
+    let (base, _server) = start_server().await;
+    let mut device = Device::new(&base, "Vault").await;
+    device.register(&account_email()).await;
+    device.link_new().await;
+    let older = device.file();
+    let remote_id = device.remote_id();
+
+    // The local checkpoint survived a server restore to revision 1.
+    // Check both a rekeyed local file and identical bytes at a newer base revision.
+    let (rekeyed, newer) = vault::create_database("Vault", "new key").unwrap();
+    device.registry.install(&device.vault_id, rekeyed).unwrap();
+    for local in [newer, older.clone()] {
+        std::fs::write(&device.path, &local).unwrap();
+        let link = device.link.as_mut().unwrap();
+        link.base_revision = 2;
+        link.synced_sha256 = sha256_hex(&local);
+        for action in [
+            engine::sync(
+                &device.client,
+                &device.path,
+                link,
+                device.registry.key_of(&device.vault_id),
+                false,
+            )
+            .await,
+            engine::sync_incoming(&device.client, &device.path, link, None, false).await,
+        ] {
+            let Err(error) = action else {
+                panic!("accepted a rolled-back revision")
+            };
+            assert_eq!(error.code, "sync_integrity");
+        }
+        assert_eq!(device.file(), local);
+        assert_eq!(device.link.as_ref().unwrap().base_revision, 2);
+    }
+    assert_eq!(device.client.get_vault(&remote_id).await.unwrap().revision, 1);
+    assert_eq!(device.client.download(&remote_id, None).await.unwrap().1, older);
+}
+
+#[tokio::test]
+async fn manual_sync_rejects_bad_vaults_and_accepts_a_verified_new_key() {
+    let (base, _server) = start_server().await;
+    let mut device = Device::new(&base, "Vault").await;
+    device.register(&account_email()).await;
+    device.link_new().await;
+    let before = device.file();
+    let remote_id = device.remote_id();
+    let link = device.link.as_ref().unwrap();
+
+    std::fs::write(&device.path, &before[..12]).unwrap();
+    let Err(error) = engine::sync(&device.client, &device.path, link, None, false).await else {
+        panic!("pushed a truncated vault");
+    };
+    assert_eq!(error.code, "sync_integrity");
+    assert_eq!(device.client.get_vault(&remote_id).await.unwrap().revision, 1);
+    assert_eq!(device.client.download(&remote_id, None).await.unwrap().1, before);
+    std::fs::write(&device.path, &before).unwrap();
+
+    let mut corrupt = before.clone();
+    let last_hmac = corrupt.len() - 36;
+    corrupt[last_hmac] ^= 1;
+    for (revision, bytes, key) in [
+        (1, before[..12].to_vec(), None),
+        (2, corrupt, device.registry.key_of(&device.vault_id)),
+    ] {
+        assert!(matches!(
+            device
+                .client
+                .upload(&remote_id, bytes, IfMatch::Revision(revision))
+                .await
+                .unwrap(),
+            PushOutcome::Created(_)
+        ));
+        let Err(error) = engine::sync(&device.client, &device.path, link, key, false).await else {
+            panic!("accepted a damaged vault");
+        };
+        assert_eq!(error.code, "sync_integrity");
+        assert_eq!(device.file(), before);
+    }
+
+    let (_, rekeyed) = vault::create_database("Vault", "new key").unwrap();
+    assert!(matches!(
+        device
+            .client
+            .upload(&remote_id, rekeyed.clone(), IfMatch::Revision(3))
+            .await
+            .unwrap(),
+        PushOutcome::Created(_)
+    ));
+    let key = device.registry.key_of(&device.vault_id);
+    let Err(error) = engine::sync_incoming(&device.client, &device.path, link, key.clone(), false).await else {
+        panic!("accepted a key change during background sync");
+    };
+    assert_eq!(error.code, "sync_integrity");
+    assert_eq!(device.file(), before);
+    let outcome = engine::sync(&device.client, &device.path, link, key, false)
+        .await
+        .unwrap();
+    assert!(outcome.reload_failed);
+    assert_eq!(outcome.base_revision, 4);
+    let applied = device.apply(outcome, &remote_id);
+    assert_eq!(applied.action, SyncAction::Pulled);
+    assert_eq!(device.file(), rekeyed);
+    assert_eq!(std::fs::read(applied.backup.unwrap()).unwrap(), before);
+    assert!(vault::open_file(&device.path, "new key").is_ok());
 }
 
 #[tokio::test]

@@ -871,6 +871,7 @@ dependencies = [
  "cipher",
  "cpufeatures 0.3.1",
  "rand_core",
+ "zeroize",
 ]
 
 [[package]]
@@ -883,6 +884,7 @@ dependencies = [
  "chacha20",
  "cipher",
  "poly1305",
+ "zeroize",
 ]
 
 [[package]]
@@ -4158,11 +4160,12 @@ dependencies = [
 
 [[package]]
 name = "passmanager"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "base64 0.22.1",
  "bip39",
  "bitcoin",
+ "chacha20poly1305",
  "chrono",
  "ed25519-dalek",
  "getrandom 0.3.4",
@@ -4172,6 +4175,7 @@ dependencies = [
  "passmanager-sync-protocol",
  "passmanager-sync-server",
  "percent-encoding",
+ "quick-xml 0.42.0",
  "reqwest 0.12.28",
  "rust-argon2",
  "rustix",
@@ -4190,6 +4194,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "uuid",
+ "windows",
  "zeroize",
 ]
 

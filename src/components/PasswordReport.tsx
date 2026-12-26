@@ -11,7 +11,12 @@ import { Dialog } from "./ui/Dialog";
 const ISSUES = [
   { key: "weak", get filter() { return t("Слабые"); }, get label() { return t("Слабый пароль"); } },
   { key: "reused", get filter() { return t("Повторяются"); }, get label() { return t("Повтор пароля"); } },
+  { key: "stale", get filter() { return t("Давно не менялись"); }, get label() { return t("Пароль без изменений год или дольше"); } },
   { key: "expired", get filter() { return t("Просроченные"); }, get label() { return t("Срок истёк"); } },
+  { key: "rotationOverdue", get filter() { return t("Ротация просрочена"); }, get label() { return t("Ротация просрочена"); } },
+  { key: "rotationUpcoming", get filter() { return t("Скоро ротация"); }, get label() { return t("Ротация в ближайшие 30 дней"); } },
+  { key: "sshKeyReused", get filter() { return t("Повторы SSH-ключей"); }, get label() { return t("Повтор SSH-ключа"); } },
+  { key: "missingTotp", get filter() { return t("Без TOTP"); }, get label() { return t("Нет TOTP"); } },
 ] as const;
 
 type ReportFilter = "all" | (typeof ISSUES)[number]["key"];
@@ -90,7 +95,7 @@ export function PasswordReport({ snapshots, incomplete, onClose, onSelect }: Pas
     >
       <div className="space-y-4">
         <p className="text-sm leading-relaxed text-muted-foreground">
-          {t("Проверяются слабые пароли (менее 12 символов), точные повторы среди открытых баз и истёкший срок действия записей KeePass (KDBX). Проверка выполняется локально.")}
+          {t("Проверка выполняется локально в открытых базах. Для проверки TOTP добавьте записи тег 2fa-required.")}
         </p>
         {!failed && findings && partial && (
           <p role="alert" className="text-sm text-warning">
@@ -167,7 +172,9 @@ export function PasswordReport({ snapshots, incomplete, onClose, onSelect }: Pas
                               key={key}
                               className={cn(
                                 "rounded-sm px-1.5 py-0.5 text-xs",
-                                key === "expired" ? "bg-warning/10 text-warning" : "bg-destructive/10 text-destructive",
+                                key === "expired" || key === "rotationUpcoming" || key === "stale"
+                                  ? "bg-warning/10 text-warning"
+                                  : "bg-destructive/10 text-destructive",
                               )}
                             >
                               {label}

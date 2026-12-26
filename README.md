@@ -14,9 +14,9 @@ Keep a server’s addresses and accounts in a single entry. For example, give `d
 | --- | --- |
 | **Vaults** | Open several files, browse groups, pin favorites and restore entries from history or trash. |
 | **Search** | Filter by vault, entry type, tag, protocol or expiration. Copy a username, password or one-time code from a result. |
-| **Credentials** | Generate passwords, save attachments and keep TOTP secrets per entry or per server account. The local report flags short, reused and expired credentials. |
+| **Credentials** | Generate passwords, save attachments and keep TOTP secrets per entry or per server account. The local report flags predictable and reused passwords, repeated SSH keys and upcoming rotations. Tag an entry `2fa-required` to check for missing TOTP. |
 | **Wallets** | Check public addresses derived locally from a BIP-39 phrase. Compare paths and account indices for Bitcoin, EVM networks, Solana and TRON. |
-| **Quick unlock** | Enable Touch ID separately for each vault on a supported Mac. Set the idle lock and clipboard timers in Settings. |
+| **Quick unlock** | Set up Touch ID on Mac or Windows Hello on Windows for each password-only vault. Set the idle lock and clipboard timers in Settings. |
 
 ## Get started
 
@@ -41,11 +41,13 @@ To explore the interface without Rust, run `pnpm dev`. This opens a browser demo
 | KDBX 4.0 | The first save asks to upgrade the file to 4.1. |
 | KDBX 3.x | Read only. Use **Save as…** to create a 4.1 copy. |
 
-Keep a backup before converting a file. Unlocking with a key file or YubiKey is currently unsupported. Keep your master password safe even if you enable Touch ID. Your cloud account cannot recover it.
+Keep a backup before converting a file. Choose a master password, a KeePass key file or both. Back up the key file separately. Sync does not send it to the server. Your account cannot recover your credentials. YubiKey is not supported.
+
+Use **…** beside a vault to see its properties, change its encrypted name or replace its credentials. Sync linked vaults first. Keep the old credentials for older backups. From an unlocked vault, select several entries to move, tag, copy to another vault or delete together.
 
 ## Recovery and updates
 
-After a crash, unlock the vault to resume the last encrypted draft. The last keystrokes may be missing if the write was interrupted. Before replacing a vault, Passmanager keeps its previous encrypted file in `.passmanager-backups/<vault filename>/` beside the original. Settings lets you choose how many versions to keep. The default is 10. Copy a backup to a separate path before opening it.
+After a crash, unlock the vault to resume the last encrypted draft. The last keystrokes may be missing if the write was interrupted. Before replacing a vault, Passmanager keeps its previous encrypted file in `.passmanager-backups/<vault filename>/` beside the original. Settings lets you choose how many versions to keep. The default is 10. Choose **… → Local backups** to preview a version and restore it to a new file.
 
 In releases configured for [signed updates](docs/release.md), select **Settings → App updates → Check for updates**. Save changes and lock all vaults before installing.
 

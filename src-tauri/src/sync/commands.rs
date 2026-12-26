@@ -139,6 +139,34 @@ fn client_of(state: &AppState) -> AppResult<(SyncClient, Session)> {
     Ok((client, session))
 }
 
+// The caller holds sync_operation until the local rekey has committed.
+pub(crate) async fn check_credential_change(state: &AppState, id: &str, source_hash: &str) -> AppResult<()> {
+    let pending = || {
+        AppError::new(
+            "credentials_sync_pending",
+            "Сначала синхронизируйте базу и разрешите конфликты версий.",
+        )
+    };
+    let link = {
+        let sync = state.sync();
+        if sync.inactive.values().any(|links| links.contains_key(id)) {
+            return Err(pending());
+        }
+        sync.vaults.get(id).cloned()
+    };
+    let Some(link) = link else {
+        return Ok(());
+    };
+    if link.conflict_copy.is_some() || link.synced_sha256 != source_hash {
+        return Err(pending());
+    }
+    let remote = client_of(state)?.0.get_vault(&link.vault_id).await?;
+    if remote.id != link.vault_id || remote.revision != link.base_revision || remote.sha256 != link.synced_sha256 {
+        return Err(pending());
+    }
+    Ok(())
+}
+
 fn encrypt_name(session: &Session, kind: &str, name: &str) -> String {
     meta::encrypt_name(&session.metadata_key(), kind.as_bytes(), name)
 }
@@ -481,21 +509,19 @@ fn apply_download_locked(
 pub async fn sync_download(state: State<'_, AppState>, remote_id: String, path: String) -> AppResult<VaultSyncStatus> {
     let _operation = state.sync_operation.lock().await;
     let dest = crate::commands::resolve_dest(Path::new(&path))?;
+    state.ensure_unlinked_destination(&dest)?;
     let (client, session) = client_of(&state)?;
     let remote = client.get_vault(&remote_id).await?;
+    if remote.id != remote_id {
+        return Err(AppError::new("sync_integrity", "Сервер вернул другую базу"));
+    }
     let (revision, bytes) = client.download(&remote_id, Some(remote.revision)).await?;
     if sha256_hex(&bytes) != remote.sha256 || revision != remote.revision {
         return Err(AppError::new("sync_integrity", "Версия файла не совпала с метаданными"));
     }
-    let version = keepass::db::Database::get_version(&mut bytes.as_slice())?;
-    if !matches!(
-        version,
-        keepass::DatabaseVersion::KDB3(_) | keepass::DatabaseVersion::KDB4(_)
-    ) {
-        return Err(AppError::invalid("Неподдерживаемый формат базы"));
-    }
+    engine::check_kdbx(&bytes)?;
     let mut registry = state.registry();
-    if registry.path_of(&dest.to_string_lossy()).is_ok() {
+    if registry.has_registered_path(&dest) {
         return Err(AppError::invalid("Этот путь уже используется"));
     }
     crate::fsutil::write_new(&dest, &bytes)?;
@@ -865,6 +891,7 @@ pub async fn sync_link(state: State<'_, AppState>, vault_id: String) -> AppResul
     let (client, session) = client_of(&state)?;
 
     let data = fs::read(&path)?;
+    engine::check_kdbx(&data)?;
     let sha = sha256_hex(&data);
     let remote = client
         .create_vault(data, &encrypt_name(&session, "vault", &name))

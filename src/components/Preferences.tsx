@@ -1,3 +1,4 @@
+import { biometricLabel, isWindows } from "../lib/biometrics";
 import { backendMessage } from "../../i18n/messages";
 import { t } from "../i18n";
 import { useEffect, useRef, useState, type FormEvent } from "react";
@@ -193,7 +194,7 @@ export function PreferencesDialog({
             </select>
           </label>
           <p className="text-xs text-muted-foreground">
-            {t("Перед заменой файла сохраняется предыдущая зашифрованная версия. Откройте копию из папки .passmanager-backups рядом с базой через «Добавить базу».")}
+            {t("Перед заменой файла сохраняется предыдущая зашифрованная версия. Для просмотра и восстановления выберите «Локальные резервные копии» в меню «…» рядом с базой.")}
           </p>
           {backupLoadFailed && (
             <p role="alert" className="text-xs text-destructive">{t("Не удалось загрузить настройки резервных копий.")}</p>
@@ -211,7 +212,7 @@ export function PreferencesDialog({
 }
 
 function canEnableTouchId(vault: VaultInfo | undefined, status: TouchIdStatus | undefined) {
-  return !!vault && !vault.missing && status?.supported && status.available && !status.enabled;
+  return !!vault && !vault.usesKeyFile && !vault.missing && status?.supported && status.available && !status.enabled;
 }
 
 function TouchIdPreferences({
@@ -272,10 +273,10 @@ function TouchIdPreferences({
     <section className="space-y-3 border-b border-border pb-4" aria-labelledby="touch-id-heading">
       <div>
         <h3 id="touch-id-heading" className="font-medium">
-          Touch ID
+          {isWindows() ? "Windows Hello" : "Touch ID"}
         </h3>
         <p className="mt-1 text-xs text-muted-foreground">
-          {t("Для открытой базы достаточно приложить палец. Зашифрованная копия мастер-пароля останется на этом Mac. Включение и отключение вступают в силу сразу.")}
+          {isWindows() ? t("Для открытой базы подтвердите действие через Windows Hello. Привязка действует только на этом компьютере.") : t("Для открытой базы достаточно приложить палец. Зашифрованная копия мастер-пароля останется на этом Mac. Включение и отключение вступают в силу сразу.")}
         </p>
       </div>
       {supportedVaults.map((vault) => {
@@ -288,9 +289,9 @@ function TouchIdPreferences({
           ? t("Выключен")
           : status.available
             ? t("Включён")
-            : t("Включён · Touch ID недоступен");
-        const description = !status.available
-          ? backendMessage(status.reason ?? t("Touch ID сейчас недоступен."))
+            : biometricLabel("Включён · Touch ID недоступен");
+        const description = vault.usesKeyFile ? t("Базу с ключ-файлом нужно открывать вручную.") : !status.available
+          ? backendMessage(status.reason ?? biometricLabel("Touch ID сейчас недоступен."))
           : !status.enabled && vault.missing
             ? vault.dirty
               ? t("Откройте черновик и сохраните базу через «Сохранить как…».")
@@ -314,7 +315,7 @@ function TouchIdPreferences({
                   type="button"
                   size="sm"
                   disabled={busy}
-                  aria-label={t("Отключить Touch ID для {0}", label)}
+                  aria-label={biometricLabel("Отключить Touch ID для {0}", label)}
                   onClick={() => {
                     setConfirming(null);
                     void change(vault.id, { kind: "disable" });
@@ -327,7 +328,7 @@ function TouchIdPreferences({
                   type="button"
                   size="sm"
                   disabled={busy || !canEnable || confirming === vault.id}
-                  aria-label={t("Включить Touch ID для {0}", label)}
+                  aria-label={biometricLabel("Включить Touch ID для {0}", label)}
                   onClick={() => {
                     setConfirming(vault.locked ? vault.id : null);
                     setPassword("");
@@ -367,7 +368,7 @@ function TouchIdPreferences({
                     {t("Отмена включения")}
                   </Button>
                   <Button size="sm" type="submit" variant="primary" disabled={busy || !password.length} aria-busy={busy}>
-                    {busy ? t("Ожидаем Touch ID…") : t("Подтвердить и включить")}
+                    {busy ? biometricLabel("Ожидаем Touch ID…") : t("Подтвердить и включить")}
                   </Button>
                 </div>
               </form>

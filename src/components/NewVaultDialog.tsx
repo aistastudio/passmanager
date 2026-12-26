@@ -1,3 +1,4 @@
+import { KeyFileField, KeyOnlyOption } from "./KeyFileField";
 import { t } from "../i18n";
 import { useDisclosure } from "../hooks/useDisclosure";
 import { useEffect, useState, type FormEvent } from "react";
@@ -11,7 +12,7 @@ interface NewVaultDialogProps {
   open: boolean;
   onClose: () => void;
   /** Возвращает текст ошибки или null, если база создана либо выбор файла отменён. */
-  onCreate: (name: string, password: string) => Promise<string | null>;
+  onCreate: (name: string, password: string, keyFile?: string) => Promise<string | null>;
 }
 
 const MIN_PASSWORD_LENGTH = 8;
@@ -22,11 +23,15 @@ export function NewVaultDialog({ open, onClose, onCreate }: NewVaultDialogProps)
   const [confirm, setConfirm] = useState("");
   const [revealed, setRevealed] = useDisclosure();
   const [errors, setErrors] = useState<{ name?: string; password?: string; confirm?: string; form?: string }>({});
+  const [keyFile, setKeyFile] = useState<string>();
+  const [keyOnly, setKeyOnly] = useState(false);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
     if (open) return;
     setName("");
+    setKeyFile(undefined);
+    setKeyOnly(false);
     setPassword("");
     setConfirm("");
     setRevealed(false);
@@ -40,10 +45,10 @@ export function NewVaultDialog({ open, onClose, onCreate }: NewVaultDialogProps)
 
     const next: typeof errors = {};
     if (!name.trim()) next.name = t("Укажите название базы");
-    if (password.length < MIN_PASSWORD_LENGTH) {
+    if (!keyOnly && [...password].length < MIN_PASSWORD_LENGTH) {
       next.password = t("Мастер-пароль должен быть не короче {0} символов", MIN_PASSWORD_LENGTH);
     }
-    if (confirm !== password) next.confirm = t("Пароли не совпадают");
+    if (!keyOnly && confirm !== password) next.confirm = t("Пароли не совпадают");
     if (Object.keys(next).length > 0) {
       setErrors(next);
       return;
@@ -51,7 +56,7 @@ export function NewVaultDialog({ open, onClose, onCreate }: NewVaultDialogProps)
 
     setBusy(true);
     setErrors({});
-    const message = await onCreate(name.trim(), password);
+    const message = await onCreate(name.trim(), keyOnly ? "" : password, keyFile);
     setBusy(false);
     if (message) setErrors({ form: message });
   };
@@ -63,7 +68,7 @@ export function NewVaultDialog({ open, onClose, onCreate }: NewVaultDialogProps)
         if (!busy) onClose();
       }}
       title={t("Новая база")}
-      description={t("Задайте мастер-пароль для новой базы. Он понадобится для открытия этого файла KDBX.")}
+      description={t("Выберите, как открывать базу. Для пароля с ключ-файлом понадобятся оба.")}
       busy={busy}
       footer={
         <>
@@ -96,6 +101,7 @@ export function NewVaultDialog({ open, onClose, onCreate }: NewVaultDialogProps)
           />
         </Field>
 
+        {!keyOnly && <>
         <Field
           label={t("Мастер-пароль")}
           htmlFor="new-vault-password"
@@ -141,6 +147,18 @@ export function NewVaultDialog({ open, onClose, onCreate }: NewVaultDialogProps)
             aria-describedby={errors.confirm ? "new-vault-confirm-error" : undefined}
           />
         </Field>
+        </>}
+        <KeyFileField value={keyFile} create disabled={busy} onBusy={setBusy} onChange={(file) => {
+          setKeyFile(file);
+          if (!file) setKeyOnly(false);
+        }} />
+        {keyFile && <KeyOnlyOption checked={keyOnly} disabled={busy} onChange={(value) => {
+          setKeyOnly(value);
+          setPassword("");
+          setConfirm("");
+          setErrors({});
+          setRevealed(false);
+        }} />}
       </form>
     </Dialog>
   );

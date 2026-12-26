@@ -84,6 +84,22 @@ impl AppState {
         self.sync.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    // Removing a local vault does not remove its account-specific sync links.
+    // A new file must not inherit such a link, even when the owner is signed out.
+    pub(crate) fn ensure_unlinked_destination(&self, dest: &std::path::Path) -> error::AppResult<()> {
+        let sync = self.sync();
+        let reserved = sync.vaults.keys().chain(sync.inactive.values().flat_map(|links| links.keys()));
+        for id in reserved {
+            if fsutil::same_destination(std::path::Path::new(id), dest) {
+                return Err(error::AppError::new(
+                    "destination_linked",
+                    "Этот путь связан с облачной базой. Выберите другое имя файла.",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn credentials(&self) -> &dyn CredentialStore {
         self.credentials.as_ref()
     }
@@ -126,6 +142,14 @@ pub fn with_handlers<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Bu
         commands::list_vaults,
         commands::add_vault,
         commands::create_vault,
+        commands::create_key_file,
+        commands::change_vault_credentials,
+        vault::bulk::apply_bulk,
+        vault::admin::rename_vault,
+        vault::admin::reveal_vault,
+        backups::list_backups,
+        backups::preview_backup,
+        backups::restore_backup,
         commands::remove_vault,
         commands::unlock_vault,
         touch_id::touch_id_status,
@@ -338,7 +362,7 @@ pub fn run() {
         let sync_path = sync::commands::state_path(&directory);
         let mut registry = Registry::with_recovery(directory.join("recovery"));
         for vault_path in store::load(&store_path) {
-            let _ = registry.add(&vault_path);
+            let _ = registry.add_saved_path(&vault_path);
         }
         let mut state = AppState::with_credentials(
             registry,
@@ -346,7 +370,11 @@ pub fn run() {
             Some(sync_path),
             Arc::new(KeyringStore::new("dev.passmanager.app.sync")),
         );
-        state.touch_id = touch_id::TouchId::system(app.path().app_local_data_dir().ok());
+        #[cfg(windows)]
+        let parent = app.get_webview_window("main").and_then(|window| window.hwnd().ok()).map(|hwnd| hwnd.0 as usize);
+        #[cfg(not(windows))]
+        let parent = None;
+        state.touch_id = touch_id::TouchId::system(app.path().app_local_data_dir().ok(), parent);
         app.manage(state);
 
         // Только фронтенд знает, есть ли правки в ещё не применённой форме.
@@ -377,6 +405,20 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_linked_paths_are_reserved_across_account_changes() {
+        let state = AppState::new(Registry::default(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.kdbx");
+        let id = path.to_string_lossy().to_string();
+        state.sync().vaults.insert(id.clone(), Default::default());
+        assert_eq!(state.ensure_unlinked_destination(&path).unwrap_err().code, "destination_linked");
+        let old = std::mem::take(&mut state.sync().vaults);
+        state.sync().inactive.insert("other".into(), old);
+        assert!(state.ensure_unlinked_destination(&path).is_err());
+        assert!(state.ensure_unlinked_destination(&dir.path().join("new.kdbx")).is_ok());
+    }
 
     #[test]
     fn only_one_process_can_manage_drafts_in_a_profile() {

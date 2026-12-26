@@ -141,6 +141,66 @@ fn entry_input(title: &str, password: &str) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn credential_change_checks_and_synchronizes_linked_revisions() {
+    use passmanager_lib::sync::client::{IfMatch, PushOutcome, SyncClient};
+    use passmanager_lib::vault::open_file;
+
+    let h = harness().await;
+    h.ok("sync_set_server", json!({"url":h.base_url}));
+    let email = format!("{}@example.com", uuid::Uuid::new_v4().simple());
+    h.ok("sync_register", json!({"email":email,"password":ACCOUNT_PASSWORD}));
+    let login = SyncClient::new(&h.base_url, None)
+        .unwrap()
+        .login(&email, ACCOUNT_PASSWORD.as_bytes())
+        .await
+        .unwrap();
+    let second = SyncClient::new(&h.base_url, login.tokens.device_token).unwrap();
+    let path = h.path("rotate.kdbx");
+    let opened = h.ok("create_vault", json!({"path":path,"password":PASSWORD,"name":"Rotate"}));
+    let id = opened["vault"]["id"].as_str().unwrap();
+    let linked = h.ok("sync_link", json!({"vaultId":id}));
+    let remote_id = linked["remoteId"].as_str().unwrap();
+    let original = std::fs::read(&path).unwrap();
+
+    let mut previous = open_file(&path, PASSWORD).unwrap();
+    previous.db.meta.database_description = Some("new remote changes".into());
+    let mut remote_bytes = Vec::new();
+    previous.db.save(&mut remote_bytes, previous.key.database_key()).unwrap();
+    assert!(matches!(
+        second.upload(remote_id, remote_bytes.clone(), IfMatch::Revision(1)).await.unwrap(),
+        PushOutcome::Created(_)
+    ));
+    let rotation = json!({"id":id,"currentPassword":PASSWORD,"newPassword":"new master"});
+    assert_eq!(h.err("change_vault_credentials", rotation.clone())["code"], "credentials_sync_pending");
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+
+    assert_eq!(h.ok("sync_now", json!({"vaultId":id}))["lastAction"], "pulled");
+    assert_eq!(std::fs::read(&path).unwrap(), remote_bytes);
+    h.ok("change_vault_credentials", rotation);
+    assert_eq!(h.ok("sync_now", json!({"vaultId":id}))["lastAction"], "pushed");
+    let rotated = std::fs::read(&path).unwrap();
+    assert_eq!(second.download(remote_id, Some(3)).await.unwrap(), (3, rotated));
+
+    // A racing write after successful local rotation stays on the server if it
+    // uses the former credentials. The local file stays under the new key.
+    let mut previous = open_file(&path, "new master").unwrap();
+    h.ok("change_vault_credentials", json!({"id":id,"currentPassword":"new master","newPassword":"third"}));
+    let local = std::fs::read(&path).unwrap();
+    previous.db.meta.database_description = Some("racing old credentials".into());
+    let mut race = Vec::new();
+    previous.db.save(&mut race, previous.key.database_key()).unwrap();
+    assert!(matches!(
+        second.upload(remote_id, race.clone(), IfMatch::Revision(3)).await.unwrap(),
+        PushOutcome::Created(_)
+    ));
+    let conflict = h.ok("sync_now", json!({"vaultId":id}));
+    assert_eq!(conflict["lastAction"], "keptBoth");
+    assert_eq!(second.download(remote_id, None).await.unwrap(), (4, race.clone()));
+    assert_eq!(std::fs::read(&path).unwrap(), local);
+    assert_eq!(std::fs::read(conflict["conflictCopy"].as_str().unwrap()).unwrap(), race);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn sync_commands_over_ipc() {
     let h = harness().await;
 
@@ -279,12 +339,19 @@ async fn attach_refuses_dirty_vault_download_is_exclusive_and_links_are_scoped()
     assert_eq!(before, h.ok("vault_snapshot", json!({"id":id})));
     let copy = h.path("b.kdbx");
     let args = json!({"remoteId":remote["remoteId"],"path":copy});
-    h.ok("sync_download", args.clone());
-    h.err("sync_download", args);
-    assert_eq!(std::fs::read(copy).unwrap(), std::fs::read(path).unwrap());
+    let download = h.ok("sync_download", args.clone());
+    h.err("sync_download", args.clone());
+    assert_eq!(std::fs::read(&copy).unwrap(), std::fs::read(path).unwrap());
+    h.ok("remove_vault", json!({"id":download["vaultId"]}));
+    std::fs::remove_file(&copy).unwrap();
     h.ok("sync_logout", json!({}));
     h.ok("sync_register", account());
     assert_eq!(h.ok("sync_config", json!({}))["vaults"], json!([]));
+    // Removing the local file doesn't release the first account's cloud destination.
+    assert_eq!(h.err("sync_download", args)["code"], "destination_linked");
+    assert_eq!(h.err("create_key_file", json!({"path":copy}))["code"], "destination_linked");
+    assert_eq!(h.err("save_vault_as", json!({"id":id,"path":copy}))["code"], "destination_linked");
+    assert!(!copy.exists());
     h.ok("sync_logout", json!({}));
     h.ok("sync_login", a);
     assert_eq!(

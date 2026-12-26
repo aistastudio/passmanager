@@ -116,7 +116,10 @@ impl Draft {
     }
 
     pub fn decrypt(&self, password: &str) -> AppResult<(OpenVault, Option<String>, bool)> {
-        let key = VaultKey::new(password);
+        self.decrypt_with_key(VaultKey::new(password))
+    }
+
+    pub(crate) fn decrypt_with_key(&self, key: VaultKey) -> AppResult<(OpenVault, Option<String>, bool)> {
         let mut db = Database::open(&mut &self.bytes[HEADER_BYTES..], key.database_key()).map_err(|error| {
             let error = AppError::from(error);
             if error.code == "wrong_password" {
@@ -178,17 +181,39 @@ impl RecoveryStore {
         store
     }
 
+    pub(crate) fn directory(&self) -> &Path {
+        &self.0
+    }
+
     fn path(&self, id: &str) -> PathBuf {
         self.0.join(format!("{}.draft", crate::sync::sha256_hex(id.as_bytes())))
     }
 
+    fn rotation_path(&self, id: &str) -> PathBuf {
+        self.path(id).with_extension("rotation")
+    }
+
     pub(crate) fn has(&self, id: &str) -> bool {
-        self.path(id).try_exists().unwrap_or(true)
+        self.path(id).try_exists().unwrap_or(true) || self.rotation_path(id).try_exists().unwrap_or(true)
     }
 
     pub(crate) fn load(&self, id: &str) -> AppResult<Option<Draft>> {
-        let path = self.path(id);
-        let metadata = match fs::symlink_metadata(&path) {
+        // A rotation can be interrupted on either side of the vault rename.
+        // Prefer the newly sealed draft only if the new vault bytes are there.
+        if let Some(draft) = Self::read(id, &self.rotation_path(id))?
+            && crate::fsutil::check_file(Path::new(id), &draft.source_hash).is_ok()
+        {
+            let latest = Self::read(id, &self.path(id))
+                .ok()
+                .flatten()
+                .filter(|latest| latest.source_hash == draft.source_hash);
+            return Ok(latest.or(Some(draft)));
+        }
+        Self::read(id, &self.path(id))
+    }
+
+    fn read(id: &str, path: &Path) -> AppResult<Option<Draft>> {
+        let metadata = match fs::symlink_metadata(path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(_) => return Err(recovery_error()),
@@ -196,7 +221,7 @@ impl RecoveryStore {
         if !metadata.is_file() || metadata.len() > MAX_RECOVERY_BYTES as u64 {
             return Err(recovery_error());
         }
-        let file = File::open(&path).map_err(|_| recovery_error())?;
+        let file = File::open(path).map_err(|_| recovery_error())?;
         let mut bytes = Vec::new();
         file.take(MAX_RECOVERY_BYTES as u64 + 1)
             .read_to_end(&mut bytes)
@@ -220,6 +245,43 @@ impl RecoveryStore {
     }
 
     pub(crate) fn write(&self, id: &str, draft: &Draft) -> AppResult<()> {
+        self.write_to(&self.path(id), draft)?;
+        self.cancel_rotation(id);
+        Ok(())
+    }
+
+    pub(crate) fn stage_rotation(&self, id: &str, current_hash: &str, draft: &Draft) -> AppResult<()> {
+        let path = self.rotation_path(id);
+        // Finalize a previous committed rotation before replacing its draft.
+        if Self::read(id, &path)?.is_some_and(|previous| previous.source_hash == current_hash) {
+            if Self::read(id, &self.path(id)).is_ok_and(|latest| {
+                latest.is_some_and(|latest| latest.source_hash == current_hash)
+            }) {
+                self.remove_file(&path)?;
+            } else {
+                fs::rename(&path, self.path(id)).map_err(|_| recovery_error())?;
+                self.sync_dir();
+            }
+        }
+        self.write_to(&path, draft)
+    }
+
+    pub(crate) fn cancel_rotation(&self, id: &str) {
+        let _ = self.remove_file(&self.rotation_path(id));
+    }
+
+    pub(crate) fn complete_rotation(&self, id: &str, keep_editor: bool) {
+        if keep_editor {
+            if fs::rename(self.rotation_path(id), self.path(id)).is_ok() {
+                self.sync_dir();
+            }
+        } else {
+            // The new draft continues to shadow the previous one if cleanup fails.
+            let _ = self.remove(id);
+        }
+    }
+
+    fn write_to(&self, path: &Path, draft: &Draft) -> AppResult<()> {
         let mut dir = fs::DirBuilder::new();
         dir.recursive(true);
         #[cfg(unix)]
@@ -228,13 +290,18 @@ impl RecoveryStore {
             dir.mode(0o700);
         }
         dir.create(&self.0).map_err(|_| recovery_error())?;
-        crate::fsutil::write_atomic(&self.path(id), &draft.bytes).map_err(|_| recovery_error())?;
+        crate::fsutil::write_atomic(path, &draft.bytes).map_err(|_| recovery_error())?;
         self.sync_dir();
         Ok(())
     }
 
     pub(crate) fn remove(&self, id: &str) -> AppResult<()> {
-        match fs::remove_file(self.path(id)) {
+        self.remove_file(&self.path(id))?;
+        self.remove_file(&self.rotation_path(id))
+    }
+
+    fn remove_file(&self, path: &Path) -> AppResult<()> {
+        match fs::remove_file(path) {
             Ok(()) => self.sync_dir(),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
             Err(_) => return Err(recovery_error()),
@@ -246,8 +313,7 @@ impl RecoveryStore {
     /// A crash before the commit marker restores the staged encrypted files.
     pub(crate) fn remove_many<'a>(&self, ids: impl Iterator<Item = &'a str>) -> AppResult<()> {
         let mut paths = Vec::new();
-        for id in ids {
-            let path = self.path(id);
+        for path in ids.flat_map(|id| [self.path(id), self.rotation_path(id)]) {
             match fs::symlink_metadata(&path) {
                 Ok(metadata) if metadata.is_file() || metadata.is_symlink() => paths.push(path),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
@@ -292,7 +358,10 @@ impl RecoveryStore {
             for staged in fs::read_dir(staging).map_err(|_| recovery_error())? {
                 let staged = staged.map_err(|_| recovery_error())?;
                 let name = staged.file_name();
-                let Some(hash) = name.to_str().and_then(|name| name.strip_suffix(".draft")) else {
+                let Some(hash) = name
+                    .to_str()
+                    .and_then(|name| name.strip_suffix(".draft").or_else(|| name.strip_suffix(".rotation")))
+                else {
                     continue;
                 };
                 if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
@@ -365,6 +434,100 @@ mod tests {
         registry
             .mutate(id, None, |registry| registry.create_group(id, &root, GROUP))
             .unwrap();
+    }
+
+    #[test]
+    fn credential_change_commits_unsaved_entries_and_reseals_editor_with_new_factors() {
+        let (dir, path, recovery, mut registry, id) = seed();
+        create_unsaved_group(&mut registry, &id);
+        let session = registry.snapshot(&id).unwrap().editor_session;
+        registry
+            .checkpoint_editor(&id, session, 1, Some(zeroize::Zeroizing::new(FORM.to_owned())))
+            .unwrap();
+        let key_path = dir.path().join("vault.keyx");
+        crate::vault::key::create_file(&key_path).unwrap();
+        let replacement = VaultKey::from_factors(None, Some(&key_path)).unwrap();
+        let prepared = registry
+            .begin_credential_change(&id)
+            .unwrap()
+            .prepare(VaultKey::new(PASSWORD), replacement.clone(), false)
+            .unwrap();
+        let updated = registry.commit_credential_change(&id, prepared, 1, |_| Ok(())).unwrap();
+        assert_eq!(updated.uses_key_file, Some(true));
+        assert!(!updated.dirty);
+        let updated = crate::vault::open_file_with_key(&path, replacement.clone()).unwrap();
+        assert!(updated.db.meta.master_key_changed.is_some());
+        assert!(updated.db.root().groups().any(|group| group.name == GROUP));
+        assert!(matches!(open_file(&path, PASSWORD), Err(error) if error.code == "wrong_password"));
+
+        let mut restarted = Registry::with_recovery(recovery);
+        restarted.add(&path).unwrap();
+        let (generation, _, draft) = restarted.begin_unlock(&id).unwrap();
+        let draft = draft.unwrap();
+        assert!(matches!(draft.decrypt(PASSWORD), Err(error) if error.code == "wrong_password"));
+        let snap = restarted
+            .finish_unlock(&id, generation, draft.decrypt_with_key(replacement).unwrap())
+            .unwrap();
+        assert_eq!(snap.editor_draft.as_deref(), Some(FORM));
+        assert!(!snap.vault.dirty);
+        assert!(!snap.recovery_conflict);
+    }
+
+    #[test]
+    fn interrupted_rotation_selects_the_draft_for_the_committed_vault() {
+        let (dir, path, recovery, mut registry, id) = seed();
+        create_unsaved_group(&mut registry, &id);
+        let original_hash = registry.source_hash(&id).unwrap().unwrap().to_owned();
+        let key_file = dir.path().join("vault.key");
+        fs::write(&key_file, [17; 32]).unwrap();
+        let replacement = VaultKey::from_factors(None, Some(&key_file)).unwrap();
+        let store = RecoveryStore::new(recovery);
+        let (mut next, _, _) = store.load(&id).unwrap().unwrap().decrypt(PASSWORD).unwrap();
+        next.key = replacement.clone();
+        let data = crate::vault::serialize_verified(&next.db, replacement.database_key()).unwrap();
+        next.source_hash = sha256_hex(&data);
+        let draft = Draft::seal(&id, &next, false, Some(FORM), None).unwrap();
+        store.stage_rotation(&id, &original_hash, &draft).unwrap();
+
+        // A crash before the rename restores the old unsaved database.
+        let before = store.load(&id).unwrap().unwrap();
+        assert!(before.decrypt(PASSWORD).unwrap().2);
+        assert!(matches!(before.decrypt_with_key(replacement.clone()), Err(error) if error.code == "wrong_password"));
+
+        // A crash after the rename restores the editor with the new key.
+        crate::fsutil::write_atomic(&path, &data).unwrap();
+        let after = store.load(&id).unwrap().unwrap();
+        assert!(matches!(after.decrypt(PASSWORD), Err(error) if error.code == "wrong_password"));
+        let (open, editor, dirty) = after.decrypt_with_key(replacement).unwrap();
+        assert_eq!(open.source_hash, next.source_hash);
+        assert_eq!(editor.as_deref(), Some(FORM));
+        assert!(!dirty);
+    }
+
+    #[test]
+    fn rejected_credential_change_preserves_the_original_file_and_draft() {
+        let (dir, path, recovery, mut registry, id) = seed();
+        create_unsaved_group(&mut registry, &id);
+        let original = fs::read(&path).unwrap();
+        let store = RecoveryStore::new(recovery);
+        let original_draft = fs::read(store.path(&id)).unwrap();
+        let key_file = dir.path().join("new.key");
+        fs::write(&key_file, [17; 32]).unwrap();
+        let replacement = VaultKey::for_new_credentials(None, Some(&key_file), &path, &[]).unwrap();
+        let prepared = registry
+            .begin_credential_change(&id)
+            .unwrap()
+            .prepare(VaultKey::new(PASSWORD), replacement, false)
+            .unwrap();
+        fs::write(&key_file, [18; 32]).unwrap();
+        let error = registry
+            .commit_credential_change(&id, prepared, 1, |key| key.check_selected_file(Some(&key_file), &path, &[]))
+            .unwrap_err();
+        assert_eq!(error.code, "key_file_changed");
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(fs::read(store.path(&id)).unwrap(), original_draft);
+        assert!(!store.rotation_path(&id).exists());
+        assert!(registry.is_dirty(&id));
     }
 
     #[test]

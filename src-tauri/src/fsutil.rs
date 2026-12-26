@@ -9,6 +9,12 @@ use crate::backups::PendingBackup;
 use crate::error::{AppError, AppResult};
 use crate::sync::sha256_hex;
 
+/// Both paths have canonical parents. The destination itself may no longer exist.
+pub(crate) fn same_destination(left: &Path, right: &Path) -> bool {
+    left == right || (cfg!(any(target_os = "macos", windows))
+        && left.to_string_lossy().to_lowercase() == right.to_string_lossy().to_lowercase())
+}
+
 /// Пишет файл через временный файл в той же папке и атомарный rename,
 /// чтобы при сбое исходный файл не оказался повреждённым.
 pub fn write_atomic(path: &Path, data: &[u8]) -> AppResult<()> {
@@ -89,6 +95,16 @@ pub fn replace_vault_checked(
     expected: &str,
     retention: usize,
 ) -> AppResult<Option<PathBuf>> {
+    replace_vault_checked_with(path, data, expected, retention, || Ok(()))
+}
+
+pub(crate) fn replace_vault_checked_with(
+    path: &Path,
+    data: &[u8],
+    expected: &str,
+    retention: usize,
+    before_replace: impl FnOnce() -> AppResult<()>,
+) -> AppResult<Option<PathBuf>> {
     let current = open_source(path)?;
     current
         .try_lock()
@@ -104,6 +120,7 @@ pub fn replace_vault_checked(
         let backup = PendingBackup::create(path, &before, expected, retention)?;
         drop(before);
         let _ = fs::set_permissions(temp, current.metadata()?.permissions());
+        before_replace()?;
         // Перепроверяем после записи копии: другой процесс мог заменить файл через rename.
         #[cfg(unix)]
         check_file(path, expected)?;
@@ -130,6 +147,16 @@ pub(crate) fn parent_dir(path: &Path) -> &Path {
     path.parent()
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
+}
+
+pub(crate) fn sync_parent(path: &Path) -> bool {
+    #[cfg(unix)]
+    return File::open(parent_dir(path)).and_then(|directory| directory.sync_all()).is_ok();
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        true
+    }
 }
 
 fn write<T>(path: &Path, data: &[u8], commit: impl FnOnce(&Path) -> AppResult<T>) -> AppResult<T> {

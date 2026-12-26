@@ -16,6 +16,7 @@ export interface VaultInfo {
   locked: boolean;
   dirty: boolean;
   volatileDraft?: boolean;
+  usesKeyFile?: boolean | null;
   format: string | null;
   canSave: boolean;
   needsUpgrade: boolean;
@@ -139,6 +140,11 @@ export interface PasswordFinding {
   accessId: string | null;
   weak: boolean;
   reused: boolean;
+  stale: boolean;
+  rotationOverdue: boolean;
+  rotationUpcoming: boolean;
+  sshKeyReused: boolean;
+  missingTotp: boolean;
   expired: boolean;
 }
 

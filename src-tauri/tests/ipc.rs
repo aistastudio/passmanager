@@ -62,6 +62,160 @@ fn window_dragging_is_allowed_by_acl() {
 }
 
 #[test]
+fn create_unlock_save_and_change_composite_vault_credentials() {
+    let webview = setup();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("vault.kdbx");
+    let key_file = directory.path().join("vault.keyx");
+    let generated = call(&webview, "create_key_file", json!({"path":key_file})).unwrap();
+    assert_eq!(generated.as_str().unwrap(), key_file.canonicalize().unwrap().to_str().unwrap());
+    let original_key = std::fs::read(&key_file).unwrap();
+    assert_eq!(
+        call(&webview, "create_key_file", json!({"path":key_file})).unwrap_err()["code"],
+        "key_file_create"
+    );
+    assert_eq!(std::fs::read(&key_file).unwrap(), original_key);
+
+    let initial = call(
+        &webview,
+        "create_vault",
+        json!({"path":path,"password":"first","keyFile":key_file,"name":"Composite"}),
+    )
+    .unwrap();
+    let id = initial["vault"]["id"].as_str().unwrap();
+    assert_eq!(initial["vault"]["usesKeyFile"], true);
+    call(&webview, "lock_vault", json!({"id":id})).unwrap();
+    assert_eq!(
+        call(&webview, "unlock_vault", json!({"id":id,"password":"first"})).unwrap_err()["code"],
+        "wrong_password"
+    );
+    assert_eq!(
+        call(&webview, "unlock_vault", json!({"id":id,"keyFile":path})).unwrap_err()["code"],
+        "key_file_same_as_vault"
+    );
+    assert_eq!(
+        call(&webview, "unlock_vault", json!({"id":id,"keyFile":key_file})).unwrap_err()["code"],
+        "wrong_password"
+    );
+    call(&webview, "unlock_vault", json!({"id":id,"password":"first","keyFile":key_file})).unwrap();
+
+    let initial_bytes = std::fs::read(&path).unwrap();
+    for (password, key, expected) in [
+        ("wrong", None, "wrong_password"),
+        ("first", Some("first"), "credentials_unchanged"),
+    ] {
+        let error = call(
+            &webview,
+            "change_vault_credentials",
+            json!({"id":id,"currentPassword":password,"currentKeyFile":key_file,"newPassword":key,"newKeyFile":key_file}),
+        )
+        .unwrap_err();
+        assert_eq!(error["code"], expected);
+        assert_eq!(std::fs::read(&path).unwrap(), initial_bytes);
+    }
+
+    call(
+        &webview,
+        "change_vault_credentials",
+        json!({"id":id,"currentPassword":"first","currentKeyFile":key_file,"newKeyFile":key_file}),
+    )
+    .unwrap();
+    let before_save = std::fs::read(&path).unwrap();
+    call(
+        &webview,
+        "create_group",
+        json!({"vaultId":id,"parentId":initial["root"]["id"],"name":"With key file"}),
+    )
+    .unwrap();
+    call(&webview, "save_vault", json!({"id":id,"allowUpgrade":false})).unwrap();
+    assert_ne!(std::fs::read(&path).unwrap(), before_save);
+    call(&webview, "lock_vault", json!({"id":id})).unwrap();
+    assert_eq!(
+        call(&webview, "unlock_vault", json!({"id":id,"password":"first","keyFile":key_file})).unwrap_err()["code"],
+        "wrong_password"
+    );
+    let reopened = call(&webview, "unlock_vault", json!({"id":id,"keyFile":key_file})).unwrap();
+    assert_eq!(reopened["root"]["children"][0]["name"], "With key file");
+
+    let rotated = call(
+        &webview,
+        "change_vault_credentials",
+        json!({"id":id,"currentKeyFile":key_file,"newPassword":"second"}),
+    )
+    .unwrap();
+    assert_eq!(rotated["usesKeyFile"], false);
+    call(&webview, "lock_vault", json!({"id":id})).unwrap();
+    assert_eq!(
+        call(&webview, "unlock_vault", json!({"id":id,"keyFile":key_file})).unwrap_err()["code"],
+        "wrong_password"
+    );
+    call(&webview, "unlock_vault", json!({"id":id,"password":"second"})).unwrap();
+}
+
+#[test]
+fn new_key_files_cannot_depend_on_managed_paths_or_vault_bytes() {
+    let directory = tempfile::tempdir().unwrap();
+    let recovery = directory.path().join("recovery");
+    let webview = setup_with_state(AppState::new(Registry::with_recovery(recovery.clone()), None));
+    let original = directory.path().join("vault.kdbx");
+    let created = call(&webview, "create_vault", json!({"path":original,"password":"first","name":"Original"})).unwrap();
+    let id = created["vault"]["id"].as_str().unwrap();
+    let bytes = std::fs::read(&original).unwrap();
+    let backup_dir = directory.path().join(".passmanager-backups").join("vault.kdbx");
+    std::fs::create_dir_all(&backup_dir).unwrap();
+    std::fs::create_dir_all(&recovery).unwrap();
+    let backup = backup_dir.join("managed-source");
+    let draft = recovery.join("managed-draft");
+    std::fs::write(&backup, [13; 32]).unwrap();
+    std::fs::write(&draft, [14; 32]).unwrap();
+    let other_db = directory.path().join("db-as-key.bin");
+    std::fs::write(&other_db, &bytes).unwrap();
+
+    for (key, expected) in [
+        (&backup, "key_file_managed"),
+        (&draft, "key_file_managed"),
+        (&other_db, "key_file_database"),
+    ] {
+        let error = call(
+            &webview,
+            "change_vault_credentials",
+            json!({"id":id,"currentPassword":"first","newKeyFile":key}),
+        )
+        .unwrap_err();
+        assert_eq!(error["code"], expected);
+        assert_eq!(std::fs::read(&original).unwrap(), bytes);
+    }
+    let new_vault = directory.path().join("new.kdbx");
+    let error = call(&webview, "create_vault", json!({"path":new_vault,"keyFile":backup,"name":"New"})).unwrap_err();
+    assert_eq!(error["code"], "key_file_managed");
+    assert!(!new_vault.exists());
+    let managed_destination = recovery.join("new.keyx");
+    assert_eq!(
+        call(&webview, "create_key_file", json!({"path":managed_destination})).unwrap_err()["code"],
+        "key_file_managed"
+    );
+    #[cfg(unix)]
+    {
+        let alias = directory.path().join("alias");
+        std::os::unix::fs::symlink(&backup_dir, &alias).unwrap();
+        let aliased_key = alias.join(backup.file_name().unwrap());
+        assert_eq!(
+            call(&webview, "change_vault_credentials", json!({"id":id,"currentPassword":"first","newKeyFile":aliased_key}))
+                .unwrap_err()["code"],
+            "key_file_managed"
+        );
+        assert_eq!(
+            call(&webview, "create_key_file", json!({"path":alias.join("new.keyx")})).unwrap_err()["code"],
+            "key_file_managed"
+        );
+    }
+    std::fs::remove_file(&original).unwrap();
+    let error = call(&webview, "create_key_file", json!({"path":original})).unwrap_err();
+    assert_eq!(error["code"], "key_file_same_as_vault");
+    assert!(!original.exists());
+}
+
+#[test]
 fn commands_work_over_ipc() {
     let webview = setup();
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/keepassxc31.kdbx");
@@ -609,7 +763,8 @@ fn metadata_report_and_copy_validate_over_ipc() {
     assert_eq!(report.as_array().unwrap().len(), 2);
     for id in ["1", "3"] {
         assert!(report.as_array().unwrap().contains(&json!({
-            "vaultId":vault,"entryId":entry,"accessId":id,"weak":true,"reused":true,"expired":true
+            "vaultId":vault,"entryId":entry,"accessId":id,"weak":true,"reused":true,"expired":true,
+            "stale":false,"rotationOverdue":false,"rotationUpcoming":false,"sshKeyReused":false,"missingTotp":false
         })));
     }
 
@@ -665,6 +820,94 @@ fn metadata_report_and_copy_validate_over_ipc() {
     assert_eq!(call(&ui, "password_report", json!({})).unwrap(), json!([]));
     call(&ui, "lock_vault", json!({"id":vault,"discardChanges":true})).unwrap();
     assert_eq!(call(&ui, "copy_entry_field", args).unwrap_err()["code"], "locked");
+}
+
+#[test]
+fn password_report_flags_specific_host_accounts_and_never_returns_credentials() {
+    let ui = setup();
+    let dir = tempfile::tempdir().unwrap();
+    let create_vault = |name| {
+        call(
+            &ui,
+            "create_vault",
+            json!({
+                "path": dir.path().join(name), "password": "master password", "name": name
+            }),
+        )
+        .unwrap()
+    };
+    let primary = create_vault("local.kdbx");
+    let secondary = create_vault("work.kdbx");
+    let shared_password = "p@ssphrase_SHARED_1234";
+    let private_key = "-----BEGIN OPENSSH PRIVATE KEY-----\nPRIVATE_FIXTURE_PLACEHOLDER\n-----END OPENSSH PRIVATE KEY-----";
+    let totp = "JBSWY3DPEHPK3PXP";
+    let due = chrono::Local::now().date_naive().to_string();
+    let upcoming = (chrono::Local::now().date_naive() + chrono::Days::new(30)).to_string();
+    let first = call(&ui, "create_entry", json!({
+        "vaultId": primary["vault"]["id"], "groupId": primary["root"]["id"], "input": {
+            "kind": "server", "title": "Host", "username": "root", "password": "password2026!", "tags": ["2FA-Required"],
+            "customFields": [
+                {"key": "Passmanager.Access.1.RotateAt", "value": due},
+                {"key": "Passmanager.Access.1.PrivateKey", "value": private_key},
+                {"key": "Passmanager.Access.3.Username", "value": "maintainer"},
+                {"key": "Passmanager.Access.3.Password", "value": shared_password},
+                {"key": "Passmanager.Access.3.RotateAt", "value": upcoming},
+                {"key": "Passmanager.Access.3.Totp", "value": totp},
+                {"key": "Passmanager.Access.3.PrivateKey", "value": private_key.replace('\n', "\r\n")}
+            ]
+        }
+    })).unwrap();
+    let login = call(
+        &ui,
+        "create_entry",
+        json!({
+            "vaultId": secondary["vault"]["id"], "groupId": secondary["root"]["id"],
+            "input": { "kind": "login", "title": "Cross-vault match", "password": shared_password }
+        }),
+    )
+    .unwrap();
+
+    let report = call(&ui, "password_report", json!({})).unwrap();
+    let rows = report.as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    let host_root = rows
+        .iter()
+        .find(|row| row["entryId"] == first["id"] && row["accessId"] == "1")
+        .unwrap();
+    assert_eq!(host_root["weak"], true);
+    assert_eq!(host_root["rotationOverdue"], true);
+    assert_eq!(host_root["missingTotp"], true);
+    assert_eq!(host_root["sshKeyReused"], true);
+    let maintainer = rows
+        .iter()
+        .find(|row| row["entryId"] == first["id"] && row["accessId"] == "3")
+        .unwrap();
+    assert_eq!(maintainer["rotationUpcoming"], true);
+    assert_eq!(maintainer["missingTotp"], false);
+    assert_eq!(maintainer["sshKeyReused"], true);
+    assert_eq!(maintainer["reused"], true);
+    let login = rows
+        .iter()
+        .find(|row| row["entryId"] == login["id"])
+        .unwrap();
+    assert_eq!(login["reused"], true);
+    assert_eq!(login["accessId"], Value::Null);
+    for row in rows {
+        assert!(row["vaultId"].is_string());
+        assert!(row["entryId"].is_string());
+        assert!(row.as_object().unwrap().iter().all(|(key, value)| {
+            matches!(key.as_str(), "vaultId" | "entryId" | "accessId") || value.is_boolean()
+        }));
+    }
+    let payload = report.to_string();
+    for secret in [
+        shared_password,
+        totp,
+        "PRIVATE_FIXTURE_PLACEHOLDER",
+        "password2026!",
+    ] {
+        assert!(!payload.contains(secret));
+    }
 }
 
 #[test]

@@ -1,3 +1,5 @@
+import { biometricLabel } from "../lib/biometrics";
+import { KeyFileField } from "./KeyFileField";
 import { backendMessage } from "../../i18n/messages";
 import { t } from "../i18n";
 import { useDisclosure } from "../hooks/useDisclosure";
@@ -11,13 +13,15 @@ import { Field, Input } from "./ui/Input";
 interface UnlockPanelProps {
   vault: VaultInfo;
   touchId?: TouchIdStatus;
-  onUnlock: (password: string) => Promise<string | null>;
+  onUnlock: (password: string, keyFile?: string) => Promise<string | null>;
   onUnlockTouchId: () => Promise<string | null>;
   onRemove: () => void;
   onDiscardDraft?: () => void;
 }
 
 export function UnlockPanel({ vault, touchId, onUnlock, onUnlockTouchId, onRemove, onDiscardDraft }: UnlockPanelProps) {
+  const [keyFile, setKeyFile] = useState<string>();
+  const [picking, setPicking] = useState(false);
   const [password, setPassword] = useState("");
   const [revealed, setRevealed] = useDisclosure();
   const [error, setError] = useState<string | null>(null);
@@ -25,15 +29,15 @@ export function UnlockPanel({ vault, touchId, onUnlock, onUnlockTouchId, onRemov
   const [busy, setBusy] = useState<"password" | "touchId" | null>(null);
   const request = useRef(false);
   const passwordInput = useRef<HTMLInputElement>(null);
-  const canUseTouchId = (!vault.missing || vault.dirty) && touchId?.supported && touchId.available && touchId.enabled;
+  const canUseTouchId = !keyFile && !vault.usesKeyFile && (!vault.missing || vault.dirty) && touchId?.supported && touchId.available && touchId.enabled;
 
   const unlock = async (method: "password" | "touchId") => {
-    if (request.current || (method === "touchId" && !canUseTouchId)) return;
+    if (picking || request.current || (method === "touchId" && !canUseTouchId)) return;
     request.current = true;
     setBusy(method);
     setError(null);
     setTouchIdError(null);
-    const message = await (method === "touchId" ? onUnlockTouchId() : onUnlock(password));
+    const message = await (method === "touchId" ? onUnlockTouchId() : onUnlock(password, keyFile));
     request.current = false;
     setBusy(null);
     if (message) {
@@ -46,7 +50,7 @@ export function UnlockPanel({ vault, touchId, onUnlock, onUnlockTouchId, onRemov
 
   const submit = (event: FormEvent) => {
     event.preventDefault();
-    if (password.length > 0) void unlock("password");
+    if (password.length > 0 || keyFile) void unlock("password");
   };
 
   useEffect(() => {
@@ -86,7 +90,7 @@ export function UnlockPanel({ vault, touchId, onUnlock, onUnlockTouchId, onRemov
           label={t("Мастер-пароль")}
           htmlFor="unlock-password"
           error={error && backendMessage(error)}
-          hint={t("Введите пароль, который вы задали при создании этой базы.")}
+          hint={t("Для базы только с ключ-файлом оставьте пароль пустым.")}
         >
           <div className="relative">
             <Input
@@ -117,11 +121,16 @@ export function UnlockPanel({ vault, touchId, onUnlock, onUnlockTouchId, onRemov
           </div>
         </Field>
 
+        <KeyFileField value={keyFile} onBusy={setPicking} disabled={!!busy || picking}
+          onChange={(file) => { setKeyFile(file); setError(null); }} />
+        {vault.usesKeyFile && !keyFile && <p className="text-xs text-muted-foreground">
+          {t("При последнем открытии использовался ключ-файл.")}
+        </p>}
         <Button
           type="submit"
           variant="primary"
           className="w-full"
-          disabled={!!busy || password.length === 0}
+          disabled={!!busy || picking || (!keyFile && password.length === 0)}
           aria-busy={busy === "password"}
         >
           {busy === "password" ? t("Расшифровываем…") : t("Разблокировать")}
@@ -136,7 +145,7 @@ export function UnlockPanel({ vault, touchId, onUnlock, onUnlockTouchId, onRemov
             onClick={() => void unlock("touchId")}
           >
             <Fingerprint className="h-4 w-4" aria-hidden="true" />
-            {busy === "touchId" ? t("Ожидаем Touch ID…") : t("Разблокировать с Touch ID")}
+            {busy === "touchId" ? biometricLabel("Ожидаем Touch ID…") : biometricLabel("Разблокировать с Touch ID")}
           </Button>
         )}
         {touchIdError && (

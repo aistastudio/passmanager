@@ -21,7 +21,8 @@ async function snapshots() {
 }
 
 function finding(vaultId: string, entryId: string, issues: Partial<PasswordFinding>): PasswordFinding {
-  return { vaultId, entryId, accessId: null, weak: false, reused: false, expired: false, ...issues };
+  return { vaultId, entryId, accessId: null, weak: false, reused: false, expired: false,
+    stale: false, rotationOverdue: false, rotationUpcoming: false, sshKeyReused: false, missingTotp: false, ...issues };
 }
 
 const github = finding("vault-personal", "e-github", { weak: true, reused: true });
@@ -72,6 +73,33 @@ test("the report renders only live snapshot entries, filters problems and naviga
   expect(screen.queryByText("GitHub")).toBeNull();
   click("Готово");
   expect(onClose).toHaveBeenCalledOnce();
+});
+
+test("credential checks filter by issue and keep the affected host access selectable", async () => {
+  const source = await snapshots();
+  vi.spyOn(api, "passwordReport").mockResolvedValue([
+    { ...github, stale: true, missingTotp: true },
+    { ...user, rotationUpcoming: true, sshKeyReused: true },
+    { ...user, accessId: "2", rotationOverdue: true },
+  ]);
+  const onSelect = vi.fn();
+  render(<PasswordReport snapshots={source} onClose={vi.fn()} onSelect={onSelect} />);
+
+  await screen.findByText("Ротация в ближайшие 30 дней");
+  click("Скоро ротация (1)");
+  expect(screen.queryByText("GitHub")).toBeNull();
+  expect(screen.getByText("Повтор SSH-ключа")).toBeTruthy();
+  click(/Открыть Прод-сервер.*Пользователь №9/);
+  expect(onSelect).toHaveBeenLastCalledWith("vault-work", "w-prod", "9");
+
+  click("Ротация просрочена (1)");
+  click(/Открыть Прод-сервер.*Пользователь №2/);
+  expect(onSelect).toHaveBeenLastCalledWith("vault-work", "w-prod", "2");
+
+  click("Без TOTP (1)");
+  expect(screen.getByText("Нет TOTP")).toBeTruthy();
+  expect(screen.getByText("Пароль без изменений год или дольше")).toBeTruthy();
+  expect(screen.queryByText("Прод-сервер")).toBeNull();
 });
 
 test("locked and removed snapshots do not retain navigable findings or outdated titles", async () => {

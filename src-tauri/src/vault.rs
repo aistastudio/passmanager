@@ -2,7 +2,6 @@ use crate::sync::sha256_hex;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::{DateTime, Datelike, Duration, NaiveDateTime};
@@ -17,11 +16,21 @@ use zeroize::Zeroizing;
 
 use crate::dto::{
     AttachmentInfo, CopyField, CustomField, EntryDetail, EntryInput, EntrySummary, ExpiryFilter, GroupDto, HistoryItem,
-    PasswordIssue, SearchAccess, SearchFilters, SearchHit, TotpCode, VaultInfo, VaultSnapshot,
+    SearchAccess, SearchFilters, SearchHit, TotpCode, VaultInfo, VaultSnapshot,
 };
 use crate::error::{AppError, AppResult};
 pub use crate::recovery::Draft;
 use crate::recovery::{MAX_EDITOR_BYTES, RecoveryStore};
+
+#[path = "vault_admin.rs"]
+pub(crate) mod admin;
+#[path = "vault_key.rs"]
+pub(crate) mod key;
+#[path = "bulk.rs"]
+pub(crate) mod bulk;
+pub use key::VaultKey;
+#[path = "vault_report.rs"]
+mod report;
 
 const LEGACY_TOTP_SEED: &str = "TOTP Seed";
 const LEGACY_TOTP_SETTINGS: &str = "TOTP Settings";
@@ -155,30 +164,6 @@ const STANDARD_FIELDS: [&str; 5] = [
     fields::NOTES,
 ];
 
-/// Одна очищаемая копия секрета для сеанса и его операций. Как и прежний
-/// DatabaseKey, живёт до блокировки и завершения начатых операций.
-/// Временный DatabaseKey создаём только при обращении к библиотеке KeePass.
-#[derive(Clone)]
-pub struct VaultKey(Arc<Zeroizing<String>>);
-
-impl VaultKey {
-    pub(crate) fn new(password: &str) -> Self {
-        Self::from_secret(Zeroizing::new(password.to_owned()))
-    }
-
-    pub(crate) fn from_secret(password: Zeroizing<String>) -> Self {
-        Self(Arc::new(password))
-    }
-
-    pub fn database_key(&self) -> DatabaseKey {
-        DatabaseKey::new().with_password(self.password())
-    }
-
-    pub(crate) fn password(&self) -> &str {
-        &self.0
-    }
-}
-
 /// Открытая база: расшифрованные данные и ключ, нужный для сохранения.
 #[derive(Clone)]
 pub struct OpenVault {
@@ -194,6 +179,7 @@ pub struct Vault {
     editor_session: Uuid,
     editor_sequence: u64,
     recovery_conflict: bool,
+    uses_key_file: Option<bool>,
     pub id: String,
     pub path: PathBuf,
     pub name: String,
@@ -207,6 +193,7 @@ pub struct Vault {
 impl Vault {
     fn set_open(&mut self, open: OpenVault, editor: Option<String>, dirty: bool, conflict: bool) {
         self.version = Some(open.db.config.version.clone());
+        self.uses_key_file = Some(open.key.uses_key_file());
         self.generation = Uuid::new_v4();
         self.editor_session = Uuid::new_v4();
         self.editor_sequence = 0;
@@ -230,6 +217,13 @@ impl Vault {
         self.generation = Uuid::new_v4();
     }
 
+    fn display_name(&self) -> &str {
+        self.open.as_ref()
+            .and_then(|open| open.db.meta.database_name.as_deref())
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or(&self.name)
+    }
+
     fn info(&self) -> VaultInfo {
         let target = target_minor();
         let (can_save, needs_upgrade) = match &self.version {
@@ -241,7 +235,7 @@ impl Vault {
         VaultInfo {
             id: self.id.clone(),
             path: self.path.to_string_lossy().to_string(),
-            name: self.name.clone(),
+            name: self.display_name().to_owned(),
             locked: self.open.is_none(),
             dirty: self.dirty,
             volatile_draft: self.draft.is_some(),
@@ -251,6 +245,7 @@ impl Vault {
             missing: !self.path.exists(),
             entry_count: self.open.as_ref().map(|o| visible_entry_count(&o.db)),
             group_count: self.open.as_ref().map(|o| o.db.num_groups()),
+            uses_key_file: self.uses_key_file,
         }
     }
 }
@@ -260,6 +255,19 @@ pub struct PreparedSave {
     pub data: Vec<u8>,
     pub revision: u64,
     pub previous_version: Option<DatabaseVersion>,
+}
+
+pub(crate) struct CredentialChange {
+    pub(crate) path: PathBuf,
+    generation: Uuid,
+    pub(crate) open: OpenVault,
+}
+
+pub(crate) struct PreparedCredentialChange {
+    generation: Uuid,
+    source_hash: String,
+    open: OpenVault,
+    data: Vec<u8>,
 }
 
 #[derive(Default)]
@@ -313,6 +321,19 @@ impl Registry {
         editor: Option<EditorCheckpoint>,
         apply: impl FnOnce(&mut Self) -> AppResult<T>,
     ) -> AppResult<T> {
+        if self.recovery.is_none() && editor.is_none() {
+            self.get(id)?;
+            return apply(self);
+        }
+        self.mutate_with_rollback(id, editor, apply)
+    }
+
+    fn mutate_with_rollback<T>(
+        &mut self,
+        id: &str,
+        editor: Option<EditorCheckpoint>,
+        apply: impl FnOnce(&mut Self) -> AppResult<T>,
+    ) -> AppResult<T> {
         let vault = self.get(id)?;
         if let Some(editor) = &editor {
             if vault.open.is_none()
@@ -321,9 +342,6 @@ impl Registry {
             {
                 return Err(stale());
             }
-        }
-        if self.recovery.is_none() && editor.is_none() {
-            return apply(self);
         }
         let previous = (
             vault.open.clone(),
@@ -449,6 +467,10 @@ impl Registry {
         self.vaults.iter().map(|v| v.path.clone()).collect()
     }
 
+    pub(crate) fn has_registered_path(&self, path: &Path) -> bool {
+        self.vaults.iter().any(|vault| crate::fsutil::same_destination(&vault.path, path))
+    }
+
     pub fn list(&self) -> Vec<VaultInfo> {
         self.vaults.iter().map(Vault::info).collect()
     }
@@ -476,6 +498,14 @@ impl Registry {
         self.get(id).ok()?.open.as_ref().map(|open| open.key.clone())
     }
 
+    pub(crate) fn uses_key_file(&self, id: &str) -> AppResult<Option<bool>> {
+        Ok(self.get(id)?.uses_key_file)
+    }
+
+    pub(crate) fn recovery_directory(&self) -> Option<&Path> {
+        self.recovery.as_ref().map(RecoveryStore::directory)
+    }
+
     pub fn is_dirty(&self, id: &str) -> bool {
         self.get(id).is_ok_and(|vault| vault.dirty || vault.editor.is_some())
     }
@@ -493,7 +523,21 @@ impl Registry {
     /// Регистрирует файл базы (пока заблокированной). Повторное добавление того же пути
     /// возвращает уже существующую запись.
     pub fn add(&mut self, path: &Path) -> AppResult<VaultInfo> {
-        let path = if path.is_absolute() && self.has_recovery(&path.to_string_lossy()) {
+        self.add_path(path, false)
+    }
+
+    pub(crate) fn add_saved_path(&mut self, path: &Path) -> AppResult<VaultInfo> {
+        self.add(path).or_else(|error| {
+            if path.is_absolute() && crate::backups::list_at(path).is_ok_and(|rows| !rows.is_empty()) {
+                self.add_path(path, true)
+            } else {
+                Err(error)
+            }
+        })
+    }
+
+    fn add_path(&mut self, path: &Path, backup_only: bool) -> AppResult<VaultInfo> {
+        let path = if backup_only || (path.is_absolute() && self.has_recovery(&path.to_string_lossy())) {
             path.to_owned()
         } else {
             fs::canonicalize(path).map_err(|_| AppError::new("io", format!("Файл недоступен: {}", path.display())))?
@@ -506,7 +550,7 @@ impl Registry {
         let dirty = self.has_recovery(&id);
         let version = match read_format(&path) {
             Ok(version @ (DatabaseVersion::KDB3(_) | DatabaseVersion::KDB4(_))) => Some(version),
-            _ if dirty => None,
+            _ if dirty || backup_only => None,
             Ok(_) => {
                 return Err(AppError::new(
                     "bad_format",
@@ -528,6 +572,7 @@ impl Registry {
             editor_session: Uuid::new_v4(),
             editor_sequence: 0,
             recovery_conflict: false,
+            uses_key_file: None,
             id,
             name,
             path,
@@ -581,6 +626,7 @@ impl Registry {
             editor_session: Uuid::new_v4(),
             editor_sequence: 0,
             recovery_conflict: false,
+            uses_key_file: Some(open.key.uses_key_file()),
             id,
             name,
             path,
@@ -693,6 +739,62 @@ impl Registry {
 
     pub fn source_hash(&self, id: &str) -> AppResult<Option<&str>> {
         Ok(self.get(id)?.open.as_ref().map(|o| o.source_hash.as_str()))
+    }
+
+    pub(crate) fn begin_credential_change(&self, id: &str) -> AppResult<CredentialChange> {
+        let vault = self.get(id)?;
+        let open = vault.open.clone().ok_or_else(AppError::locked)?;
+        Ok(CredentialChange {
+            path: vault.path.clone(),
+            generation: vault.generation,
+            open,
+        })
+    }
+
+    pub(crate) fn commit_credential_change(
+        &mut self,
+        id: &str,
+        prepared: PreparedCredentialChange,
+        retention: usize,
+        before_replace: impl FnOnce(&VaultKey) -> AppResult<()>,
+    ) -> AppResult<VaultInfo> {
+        self.check_generation(id, prepared.generation)?;
+        let vault = self.get(id)?;
+        let path = vault.path.clone();
+        crate::fsutil::check_file(&path, &prepared.source_hash)?;
+        let stage = self.recovery.as_ref().filter(|store| vault.editor.is_some() || store.has(id));
+        if let Some(store) = stage {
+            let editor = vault.editor.as_ref().map(|text| text.as_str());
+            let draft = Draft::seal(id, &prepared.open, false, editor, None)?;
+            store.stage_rotation(id, &prepared.source_hash, &draft)?;
+        }
+        let replaced = crate::fsutil::replace_vault_checked_with(
+            &path,
+            &prepared.data,
+            &prepared.source_hash,
+            retention,
+            || before_replace(&prepared.open.key),
+        );
+        if let Err(error) = replaced {
+            if let Some(store) = stage {
+                store.cancel_rotation(id);
+            }
+            return Err(error);
+        }
+        let durable = crate::fsutil::sync_parent(&path);
+        if let Some(store) = stage && durable {
+            store.complete_rotation(id, vault.editor.is_some());
+        }
+        let vault = self.get_mut(id)?;
+        vault.uses_key_file = Some(prepared.open.key.uses_key_file());
+        vault.version = Some(prepared.open.db.config.version.clone());
+        vault.open = Some(prepared.open);
+        vault.draft = None;
+        vault.dirty = false;
+        vault.recovery_conflict = false;
+        vault.revision += 1;
+        vault.generation = Uuid::new_v4();
+        Ok(vault.info())
     }
 
     pub fn lock(&mut self, id: &str) -> AppResult<VaultInfo> {
@@ -1030,37 +1132,18 @@ impl Registry {
         let vault = self.get_mut(id)?;
         let previous_version = vault.version.clone();
         let open = vault.open.as_mut().ok_or_else(AppError::locked)?;
-        let target = target_minor();
         crate::fsutil::check_file(&vault.path, &open.source_hash)?;
 
-        match open.db.config.version {
-            DatabaseVersion::KDB4(minor) if minor == target => {}
-            DatabaseVersion::KDB4(minor) if minor < target => {
-                if !allow_upgrade {
-                    return Err(AppError::new(
-                        "upgrade_required",
-                        "База в формате KDBX 4.0. Чтобы сохранить изменения, её нужно обновить до KDBX 4.1.",
-                    ));
+        prepare_in_place(&mut open.db, allow_upgrade)?;
+        let data = match serialize_verified(&open.db, open.key.database_key()) {
+            Ok(data) => data,
+            Err(error) => {
+                if let Some(version) = previous_version {
+                    open.db.config.version = version;
                 }
-                open.db
-                    .upgrade()
-                    .map_err(|e| AppError::new("save_failed", format!("Не удалось обновить формат базы: {e}")))?;
+                return Err(error);
             }
-            _ => {
-                return Err(AppError::new(
-                    "read_only",
-                    "База в формате KDBX 3.x — сохранение не поддерживается. Используйте «Сохранить как…», чтобы создать копию в формате KDBX 4.1.",
-                ));
-            }
-        }
-
-        let mut data = Vec::new();
-        if let Err(error) = open.db.save(&mut data, open.key.database_key()) {
-            if let Some(version) = previous_version {
-                open.db.config.version = version;
-            }
-            return Err(error.into());
-        }
+        };
         Ok(PreparedSave {
             path: vault.path.clone(),
             data,
@@ -1087,13 +1170,7 @@ impl Registry {
             vault.recovery_conflict = false;
             // Keep the pre-save record until the replacement's directory entry
             // is durable. A restart can reconcile the authenticated target hash.
-            #[cfg(unix)]
-            let synced = File::open(crate::fsutil::parent_dir(&vault.path))
-                .and_then(|dir| dir.sync_all())
-                .is_ok();
-            #[cfg(not(unix))]
-            let synced = true;
-            if synced {
+            if crate::fsutil::sync_parent(&vault.path) {
                 let _ = self.persist_recovery(id, None);
             }
         }
@@ -1135,11 +1212,10 @@ impl Registry {
             }
         }
 
-        let mut data = Vec::new();
-        db.save(&mut data, key.database_key())?;
+        let data = serialize_verified(&db, key.database_key())?;
 
         let new_id = dest.to_string_lossy().to_string();
-        if self.vaults.iter().any(|v| v.id == new_id) {
+        if self.has_registered_path(dest) {
             return Err(AppError::invalid("Этот файл уже открыт в приложении"));
         }
 
@@ -1156,6 +1232,7 @@ impl Registry {
             editor_session: Uuid::new_v4(),
             editor_sequence: 0,
             recovery_conflict: false,
+            uses_key_file: Some(key.uses_key_file()),
             id: new_id,
             name,
             path: dest.to_path_buf(),
@@ -1246,7 +1323,7 @@ impl Registry {
                 for access in matches {
                     hits.push(SearchHit {
                         vault_id: vault.id.clone(),
-                        vault_name: vault.name.clone(),
+                        vault_name: vault.display_name().to_owned(),
                         entry: summary.clone(),
                         access,
                     });
@@ -1257,71 +1334,6 @@ impl Registry {
             }
         }
         hits
-    }
-
-    /// Проверка паролей открытых баз. Значения используются только внутри этой функции.
-    pub fn password_report(&self) -> Vec<PasswordIssue> {
-        let now = Times::now();
-        let mut candidates = Vec::new();
-        let mut uses: HashMap<&str, usize> = HashMap::new();
-        let mut entries = Vec::new();
-        for vault in &self.vaults {
-            let Some(open) = &vault.open else { continue };
-            let bin = recycle_bin_id(&open.db);
-            for entry in open.db.iter_all_entries() {
-                if in_recycle_bin(&open.db, entry.parent().id(), bin) {
-                    continue;
-                }
-                entries.push((vault, entry));
-            }
-        }
-        for (vault, entry) in &entries {
-            let expired = expiry_matches(&entry.times, ExpiryFilter::Expired, now);
-            let entry_id = entry.id().uuid().to_string();
-            let ids = if resolved_kind(&entry) == "server" {
-                access_ids(&entry).into_iter().map(Some).collect()
-            } else {
-                vec![None]
-            };
-            let start = candidates.len();
-            for id in ids {
-                let Some(password) = account_field(&entry, id, fields::PASSWORD).filter(|s| !s.is_empty()) else {
-                    continue;
-                };
-                *uses.entry(password).or_default() += 1;
-                candidates.push((
-                    Some(password),
-                    PasswordIssue {
-                        vault_id: vault.id.clone(),
-                        entry_id: entry_id.clone(),
-                        access_id: id.map(str::to_string),
-                        weak: password.chars().count() < 12,
-                        reused: false,
-                        expired,
-                    },
-                ));
-            }
-            if expired && candidates.len() == start {
-                candidates.push((
-                    None,
-                    PasswordIssue {
-                        vault_id: vault.id.clone(),
-                        entry_id,
-                        access_id: None,
-                        weak: false,
-                        reused: false,
-                        expired: true,
-                    },
-                ));
-            }
-        }
-        candidates
-            .into_iter()
-            .filter_map(|(password, mut issue)| {
-                issue.reused = password.is_some_and(|p| uses[p] > 1);
-                (issue.weak || issue.reused || issue.expired).then_some(issue)
-            })
-            .collect()
     }
 
     pub fn entry_field_for_copy(
@@ -1463,7 +1475,10 @@ pub fn create_database(name: &str, password: &str) -> AppResult<(OpenVault, Vec<
     if password.is_empty() {
         return Err(AppError::invalid("Задайте мастер-пароль"));
     }
+    create_database_with_key(name, VaultKey::new(password))
+}
 
+pub(crate) fn create_database_with_key(name: &str, key: VaultKey) -> AppResult<(OpenVault, Vec<u8>)> {
     let mut db = Database::with_config(new_database_config());
     db.meta.generator = Some("Passmanager".to_string());
     db.meta.database_name = Some(name.to_string());
@@ -1472,9 +1487,7 @@ pub fn create_database(name: &str, password: &str) -> AppResult<(OpenVault, Vec<
     db.meta.settings_changed = Some(Times::now());
     db.root_mut().name = "Root".to_string();
 
-    let key = VaultKey::new(password);
-    let mut data = Vec::new();
-    db.save(&mut data, key.database_key())?;
+    let data = serialize_verified(&db, key.database_key())?;
     Ok((
         OpenVault {
             db,
@@ -1483,6 +1496,69 @@ pub fn create_database(name: &str, password: &str) -> AppResult<(OpenVault, Vec<
         },
         data,
     ))
+}
+
+impl CredentialChange {
+    pub(crate) fn prepare(
+        mut self,
+        current: VaultKey,
+        replacement: VaultKey,
+        allow_upgrade: bool,
+    ) -> AppResult<PreparedCredentialChange> {
+        prepare_in_place(&mut self.open.db, allow_upgrade)?;
+        let data = fs::read(&self.path)?;
+        if sha256_hex(&data) != self.open.source_hash {
+            return Err(AppError::new("external_change", "Файл изменился. Откройте базу заново."));
+        }
+        Database::parse(&data, current.database_key())?;
+        if Database::parse(&data, replacement.database_key()).is_ok() {
+            return Err(AppError::new("credentials_unchanged", "Задайте новый мастер-пароль или файл ключа."));
+        }
+        self.open.db.meta.master_key_changed = Some(Times::now());
+        let data = serialize_verified(&self.open.db, replacement.database_key())?;
+        let source_hash = std::mem::replace(&mut self.open.source_hash, sha256_hex(&data));
+        self.open.key = replacement;
+        Ok(PreparedCredentialChange {
+            generation: self.generation,
+            source_hash,
+            open: self.open,
+            data,
+        })
+    }
+}
+
+fn prepare_in_place(db: &mut Database, allow_upgrade: bool) -> AppResult<()> {
+    let target = target_minor();
+    match db.config.version {
+        DatabaseVersion::KDB4(minor) if minor == target => Ok(()),
+        DatabaseVersion::KDB4(minor) if minor < target && allow_upgrade => db
+            .upgrade()
+            .map_err(|error| AppError::new("save_failed", format!("Не удалось обновить формат базы: {error}"))),
+        DatabaseVersion::KDB4(minor) if minor < target => Err(AppError::new(
+            "upgrade_required",
+            "База в формате KDBX 4.0. Чтобы сохранить изменения, её нужно обновить до KDBX 4.1.",
+        )),
+        _ => Err(AppError::new(
+            "read_only",
+            "База в формате KDBX 3.x — сохранение не поддерживается. Используйте «Сохранить как…», чтобы создать копию в формате KDBX 4.1.",
+        )),
+    }
+}
+
+pub(crate) fn serialize_verified(db: &Database, key: DatabaseKey) -> AppResult<Vec<u8>> {
+    let error = || AppError::new("save_verification_failed", "Не удалось проверить сохранённую базу.");
+    let mut data = Vec::new();
+    db.save(&mut data, key.clone())?;
+    let reopened = Database::parse(&data, key).map_err(|_| error())?;
+    if reopened.config.version != db.config.version
+        || reopened.root().id() != db.root().id()
+        || reopened.num_groups() != db.num_groups()
+        || reopened.num_entries() != db.num_entries()
+        || reopened.num_attachments() != db.num_attachments()
+    {
+        return Err(error());
+    }
+    Ok(data)
 }
 
 /// Код по секрету или otpauth://-ссылке, введённым вручную (без записи в базу).
@@ -1520,13 +1596,15 @@ pub fn open_file(path: &Path, password: &str) -> AppResult<OpenVault> {
 }
 
 pub(crate) fn open_file_with_key(path: &Path, key: VaultKey) -> AppResult<OpenVault> {
-    let data = fs::read(path)?;
-    let mut reader = data.as_slice();
-    let db = Database::open(&mut reader, key.database_key())?;
+    open_bytes(&fs::read(path)?, key)
+}
+
+pub(crate) fn open_bytes(data: &[u8], key: VaultKey) -> AppResult<OpenVault> {
+    let db = Database::parse(data, key.database_key())?;
     Ok(OpenVault {
         db,
         key,
-        source_hash: sha256_hex(&data),
+        source_hash: sha256_hex(data),
     })
 }
 

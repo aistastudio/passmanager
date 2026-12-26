@@ -5,7 +5,7 @@ use std::time::Duration;
 use tauri::{AppHandle, State};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_opener::OpenerExt;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::AppState;
 use crate::dto::{
@@ -40,13 +40,19 @@ pub fn remove_vault(state: State<'_, AppState>, id: String) -> AppResult<Vec<Vau
 }
 
 #[tauri::command(async)]
-pub fn unlock_vault(state: State<'_, AppState>, id: String, password: String) -> AppResult<VaultSnapshot> {
+pub fn unlock_vault(
+    state: State<'_, AppState>,
+    id: String,
+    password: Option<String>,
+    key_file: Option<String>,
+) -> AppResult<VaultSnapshot> {
     // Расшифровка (KDF) выполняется вне блокировки, чтобы не блокировать другие базы.
-    let password = zeroize::Zeroizing::new(password);
+    let password = password.map(Zeroizing::new);
     let (generation, path, draft) = state.registry().begin_unlock(&id)?;
+    let key = vault_credentials(&path, password, key_file.as_deref())?;
     let opened = match draft {
-        Some(draft) => draft.decrypt(&password)?,
-        None => (vault::open_file(&path, &password)?, None, false),
+        Some(draft) => draft.decrypt_with_key(key)?,
+        None => (vault::open_file_with_key(&path, key)?, None, false),
     };
     state.registry().finish_unlock(&id, generation, opened)
 }
@@ -246,6 +252,7 @@ pub fn save_vault(state: State<'_, AppState>, id: String, allow_upgrade: bool) -
 #[tauri::command(async)]
 pub fn save_vault_as(state: State<'_, AppState>, id: String, path: String) -> AppResult<VaultInfo> {
     let dest = resolve_dest(Path::new(&path))?;
+    state.ensure_unlinked_destination(&dest)?;
     let mut registry = state.registry();
     let (prepared, info) = registry.prepare_save_as(&id, &dest)?;
 
@@ -392,26 +399,99 @@ pub fn open_url<R: tauri::Runtime>(app: AppHandle<R>, url: String) -> AppResult<
 pub fn create_vault(
     state: State<'_, AppState>,
     path: String,
-    mut password: String,
+    password: Option<String>,
     name: String,
+    key_file: Option<String>,
 ) -> AppResult<VaultSnapshot> {
+    let password = password.map(Zeroizing::new).filter(|password| !password.is_empty());
     let dest = resolve_dest(Path::new(&path))?;
     if dest.exists() {
-        password.zeroize();
         return Err(AppError::invalid("Файл с таким именем уже существует"));
     }
 
     // KDF выполняется вне блокировки, чтобы не блокировать другие базы.
-    let created = vault::create_database(name.trim(), &password);
-    password.zeroize();
-    let (open, data) = created?;
+    let managed = managed_key_paths(&state, &state.registry());
+    let key_file = key_file.as_deref().map(Path::new);
+    let key = vault::VaultKey::for_new_credentials(password, key_file, &dest, &managed)?;
+    let (open, data) = vault::create_database_with_key(name.trim(), key)?;
 
-    crate::fsutil::write_new(&dest, &data)?;
-
+    state.ensure_unlinked_destination(&dest)?;
     let mut registry = state.registry();
+    if registry.has_registered_path(&dest) {
+        return Err(AppError::invalid("Этот файл уже открыт в приложении"));
+    }
+    open.key.check_selected_file(key_file, &dest, &managed)?;
+    crate::fsutil::write_new(&dest, &data)?;
     let info = registry.install_new(dest, open)?;
     state.persist(&registry);
     registry.snapshot(&info.id)
+}
+
+#[tauri::command(async)]
+pub fn create_key_file(state: State<'_, AppState>, path: String) -> AppResult<String> {
+    let path = resolve_dest(Path::new(&path))?;
+    state.ensure_unlinked_destination(&path)?;
+    let registry = state.registry();
+    if registry.has_registered_path(&path) {
+        return Err(AppError::new("key_file_same_as_vault", "Выберите файл ключа отдельно от файла базы."));
+    }
+    vault::key::check_managed_location(&path, &managed_key_paths(&state, &registry))?;
+    vault::key::create_file(&path)?;
+    Ok(path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+pub async fn change_vault_credentials(
+    state: State<'_, AppState>,
+    id: String,
+    current_password: Option<String>,
+    current_key_file: Option<String>,
+    new_password: Option<String>,
+    new_key_file: Option<String>,
+    allow_upgrade: Option<bool>,
+) -> AppResult<VaultInfo> {
+    let current_password = current_password.map(Zeroizing::new);
+    let new_password = new_password.map(Zeroizing::new).filter(|password| !password.is_empty());
+    let _operation = state.sync_operation.lock().await;
+    let (change, managed) = {
+        let registry = state.registry();
+        (registry.begin_credential_change(&id)?, managed_key_paths(&state, &registry))
+    };
+    let source_hash = change.open.source_hash.clone();
+    let path = change.path.clone();
+    let (prepared, managed, new_key_file) = tauri::async_runtime::spawn_blocking(move || {
+        let current = vault_credentials(&change.path, current_password, current_key_file.as_deref())?;
+        let replacement = vault::VaultKey::for_new_credentials(
+            new_password,
+            new_key_file.as_deref().map(Path::new),
+            &change.path,
+            &managed,
+        )?;
+        let prepared = change.prepare(current, replacement, allow_upgrade.unwrap_or(false))?;
+        Ok::<_, AppError>((prepared, managed, new_key_file))
+    })
+    .await
+    .map_err(|_| AppError::internal("Не удалось изменить ключ базы."))??;
+    crate::sync::commands::check_credential_change(&state, &id, &source_hash).await?;
+
+    state.registry().commit_credential_change(&id, prepared, state.backup_retention(), |key| {
+        key.check_selected_file(new_key_file.as_deref().map(Path::new), &path, &managed)?;
+        state.forget_biometric(&id)
+    })
+}
+
+fn managed_key_paths(state: &AppState, registry: &vault::Registry) -> Vec<PathBuf> {
+    let mut paths: Vec<_> = registry.recovery_directory().map(Path::to_owned).into_iter().collect();
+    paths.extend(state.biometric_directory().map(Path::to_owned));
+    paths.extend(state.sync_path.clone());
+    if let Some(store) = &state.store_path {
+        paths.extend([store.clone(), store.with_file_name("backups.json"), store.with_file_name("profile.lock")]);
+    }
+    paths
+}
+
+fn vault_credentials(path: &Path, password: Option<Zeroizing<String>>, key_file: Option<&str>) -> AppResult<vault::VaultKey> {
+    vault::VaultKey::for_vault(password, key_file.map(Path::new), path)
 }
 
 /// Завершает приложение (после подтверждения о несохранённых изменениях).

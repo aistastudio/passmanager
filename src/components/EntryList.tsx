@@ -6,6 +6,7 @@ import {
   AlertTriangle,
   Ellipsis,
   Inbox,
+  ListChecks,
   Paperclip,
   Plus,
   ShieldCheck,
@@ -13,10 +14,12 @@ import {
 } from "lucide-react";
 
 import { cn } from "../lib/cn";
+import { bulkText, type BulkControls } from "../lib/bulk";
 import { groupPathLabel, pluralize } from "../lib/format";
 import type { QuickField, SearchHit } from "../lib/types";
 import { Button } from "./ui/Button";
 import { Skeleton } from "./ui/Skeleton";
+import { BulkEntryDialog } from "./BulkEntryDialog";
 
 export type ListItem = SearchHit;
 
@@ -36,6 +39,13 @@ interface EntryListProps {
   emptyDescription: string;
   onQuickCopy?: (item: ListItem, field: QuickField) => void;
   quickCopyDisabled?: boolean;
+  bulk?: BulkControls;
+}
+
+interface BulkSelection {
+  scope: string;
+  checked: Set<string>;
+  dialog: string[] | null;
 }
 
 function isSelectedItem(item: ListItem, selected: Selection | null) {
@@ -244,11 +254,43 @@ export function EntryList({
   emptyDescription,
   onQuickCopy,
   quickCopyDisabled = false,
+  bulk,
 }: EntryListProps) {
   const listRef = useRef<HTMLUListElement>(null);
+  const [bulkState, setBulkState] = useState<BulkSelection | null>(null);
+  const scope = bulk && !bulk.source.vault.locked
+    ? JSON.stringify([bulk.scope, bulk.source.vault.id, bulk.source.vault.path, bulk.source.editorSession])
+    : null;
+  const currentBulk = scope !== null && bulkState?.scope === scope ? bulkState : null;
+  const eligible = new Set(
+    bulk ? items.filter((item) => item.vaultId === bulk.source.vault.id && !item.access).map((item) => item.entry.id) : [],
+  );
+  const checked = currentBulk ? [...currentBulk.checked].filter((id) => eligible.has(id)) : [];
+  const { onActiveChange } = bulk ?? {};
+  const bulkActive = currentBulk !== null;
+
+  useEffect(() => {
+    setBulkState((previous) => previous?.scope === scope ? previous : null);
+  }, [scope]);
+
+  useEffect(() => {
+    if (!bulkActive) return;
+    onActiveChange?.(true);
+    return () => onActiveChange?.(false);
+  }, [bulkActive, onActiveChange, scope]);
+
+  function toggleChecked(id: string) {
+    if (bulk?.disabled || loading || !eligible.has(id)) return;
+    setBulkState((previous) => {
+      if (!previous || previous.scope !== scope || previous.dialog) return previous;
+      const next = new Set(previous.checked);
+      if (!next.delete(id)) next.add(id);
+      return { ...previous, checked: next };
+    });
+  }
 
   const onKeyDown = (event: KeyboardEvent<HTMLUListElement>) => {
-    if (items.length === 0) return;
+    if (items.length === 0 || currentBulk) return;
     if (
       event.target !== event.currentTarget &&
       (!(event.target instanceof HTMLButtonElement) || !event.target.hasAttribute("data-entry-select"))
@@ -270,29 +312,70 @@ export function EntryList({
   };
 
   return (
-    <section className="flex w-[clamp(282px,26vw,370px)] shrink-0 flex-col border-r border-border bg-card" aria-label={title}>
+    <section
+      className="flex w-[clamp(282px,26vw,370px)] shrink-0 flex-col border-r border-border bg-card"
+      aria-label={title}
+      onKeyDown={(event) => {
+        if (event.key !== "Escape" || !currentBulk || currentBulk.dialog) return;
+        event.preventDefault();
+        event.stopPropagation();
+        setBulkState(null);
+      }}
+    >
       <div className="flex h-16 shrink-0 items-center justify-between gap-2 px-4">
         <div className="min-w-0">
           <h1 className="truncate text-base font-semibold tracking-tight">{title}</h1>
           <p className="text-[11px] text-muted-foreground">
-            {loading
+            {currentBulk
+              ? bulkText("Выбрано — {0}", checked.length)
+              : loading
               ? "\u00A0"
               : isSearch && items.length >= 300
                 ? t("300 результатов · лимит поиска")
                 : `${items.length} ${pluralize(items.length, [t("запись"), t("записи"), t("записей")])}`}
           </p>
         </div>
-        {canCreate ? (
-          <Button
-            variant="primary"
-            size="sm"
-            onClick={onCreate}
-            title={/Mac/.test(navigator.platform) ? t("Новая запись (⌘N)") : t("Новая запись (Ctrl+N)")}
-          >
-            <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-            {t("Новая")}
-          </Button>
-        ) : null}
+        <div className="flex shrink-0 gap-1">
+          {currentBulk ? (
+            <>
+              <Button variant="ghost" size="sm" onClick={() => setBulkState(null)}>{t("Отмена")}</Button>
+              <Button
+                size="sm"
+                variant="primary"
+                disabled={!checked.length || bulk?.disabled || loading}
+                onClick={() => setBulkState({ ...currentBulk, dialog: checked })}
+              >
+                {bulkText("Действия…")}
+              </Button>
+            </>
+          ) : (
+            <>
+              {scope && eligible.size > 0 && (
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  aria-label={bulkText("Выбрать несколько")}
+                  title={bulkText("Выбрать несколько")}
+                  disabled={bulk?.disabled || loading}
+                  onClick={() => setBulkState({ scope, checked: new Set(), dialog: null })}
+                >
+                  <ListChecks className="size-4" aria-hidden />
+                </Button>
+              )}
+              {canCreate && (
+                <Button
+                  variant="primary"
+                  size="sm"
+                  onClick={onCreate}
+                  title={/Mac/.test(navigator.platform) ? t("Новая запись (⌘N)") : t("Новая запись (Ctrl+N)")}
+                >
+                  <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                  {t("Новая")}
+                </Button>
+              )}
+            </>
+          )}
+        </div>
       </div>
 
       {loading ? (
@@ -311,7 +394,7 @@ export function EntryList({
             <p className="text-sm font-medium">{emptyTitle}</p>
             <p className="text-xs leading-relaxed text-muted-foreground">{emptyDescription}</p>
           </div>
-          {canCreate ? (
+          {canCreate && !currentBulk ? (
             <Button variant="secondary" size="sm" onClick={onCreate}>
               {t("Создать запись")}
             </Button>
@@ -322,17 +405,29 @@ export function EntryList({
           {items.map((item) => {
             const { entry, access } = item;
             const locationLabel = showVault ? item.vaultName : entry.groupPath[entry.groupPath.length - 1];
-            const isSelected = isSelectedItem(item, selected);
-            const copyFields = isSearch && onQuickCopy ? quickCopyFields(item) : [];
+            const isSelected = currentBulk ? currentBulk.checked.has(entry.id) : isSelectedItem(item, selected);
+            const canCheck = currentBulk !== null && eligible.has(entry.id) && item.vaultId === bulk?.source.vault.id && !access;
+            const copyFields = !currentBulk && isSearch && onQuickCopy ? quickCopyFields(item) : [];
             return (
-              <li key={`${item.vaultId}:${entry.id}:${access?.id ?? ""}`} className="relative">
+              <li key={`${item.vaultId}:${entry.id}:${access?.id ?? ""}`} className={cn("relative", currentBulk && "flex items-center")}>
+                {canCheck && (
+                  <input
+                    type="checkbox"
+                    className="mx-2 size-4 shrink-0 accent-primary"
+                    aria-label={bulkText("Выбрать запись «{0}»", entry.title || t("Без названия"))}
+                    checked={isSelected}
+                    disabled={bulk?.disabled}
+                    onChange={() => toggleChecked(entry.id)}
+                  />
+                )}
                 <button
                   type="button"
                   data-entry-select
-                  onClick={() => onSelect(item)}
-                  aria-current={isSelected ? "true" : undefined}
+                  tabIndex={currentBulk ? -1 : undefined}
+                  onClick={() => currentBulk ? canCheck && toggleChecked(entry.id) : onSelect(item)}
+                  aria-current={isSelected && !currentBulk ? "true" : undefined}
                   className={cn(
-                    "relative w-full rounded-[4px] py-2.5 pl-[54px] text-left transition-colors duration-100",
+                    "relative w-full min-w-0 rounded-[4px] py-2.5 pl-[54px] text-left transition-colors duration-100",
                     copyFields.length ? "pr-10" : "pr-2.5",
                     "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                     isSelected ? "bg-accent text-accent-foreground" : "hover:bg-accent/60",
@@ -434,6 +529,16 @@ export function EntryList({
             );
           })}
         </ul>
+      )}
+      {bulk && currentBulk?.dialog && (
+        <BulkEntryDialog
+          bulk={bulk}
+          entryIds={currentBulk.dialog}
+          valid={currentBulk.dialog.every((id) => eligible.has(id))}
+          onClose={() => setBulkState((previous) =>
+            previous?.dialog === currentBulk.dialog ? { ...previous, dialog: null } : previous)}
+          onDone={() => setBulkState((previous) => previous?.dialog === currentBulk.dialog ? null : previous)}
+        />
       )}
     </section>
   );

@@ -14,6 +14,7 @@ use tauri::{Manager, WebviewWindow, WebviewWindowBuilder};
 #[derive(Default)]
 struct Fake {
     prompts: AtomicUsize,
+    forgotten: AtomicUsize,
     unavailable: AtomicBool,
     invalidated: AtomicBool,
     during_prompt: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -51,6 +52,11 @@ impl Provider for Fake {
             return Err(invalidated());
         }
         Ok(Zeroizing::new("test".into()))
+    }
+
+    fn forget(&self, binding: &[u8], blob: &[u8]) {
+        assert_eq!(binding, blob);
+        self.forgotten.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -269,6 +275,7 @@ fn cancellation_and_disable_win_against_late_success() {
         "touch_id_cancelled"
     );
     assert!(!h.record().exists());
+    assert_eq!(h.provider.forgotten.load(Ordering::SeqCst), 1);
     h.run("enable_touch_id");
     h.call("idle_lock", json!({"editorId":h.id,"editor":"saved draft"}))
         .unwrap();
@@ -286,6 +293,48 @@ fn cancellation_and_disable_win_against_late_success() {
     assert_eq!(unlock().unwrap_err()["code"], "touch_id_cancelled");
     assert_eq!(h.run("list_vaults")[0]["locked"], true);
     assert!(!h.record().exists());
+    assert_eq!(h.provider.forgotten.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn adding_a_key_file_revokes_fast_unlock_and_prevents_reenrollment() {
+    let h = Harness::new();
+    let (_, writable) = vault::create_database("writable vault", "test").unwrap();
+    fs::write(&h.id, writable).unwrap();
+    h.enable();
+    let file = h
+        .dir
+        .path()
+        .join("vault.keyx")
+        .to_string_lossy()
+        .into_owned();
+    h.call("create_key_file", json!({"path": file})).unwrap();
+    h.call(
+        "change_vault_credentials",
+        json!({
+            "id": h.id, "currentPassword": "test", "newPassword": "test", "newKeyFile": file
+        }),
+    )
+    .unwrap();
+    assert_eq!(h.provider.forgotten.load(Ordering::SeqCst), 1);
+    assert!(!h.record().exists());
+    assert_eq!(h.run("touch_id_status")["available"], false);
+    assert_eq!(
+        h.call("enable_touch_id", json!({"id": h.id})).unwrap_err()["code"],
+        "touch_id_key_file"
+    );
+    h.run("lock_vault");
+    assert_eq!(
+        h.call("unlock_vault_touch_id", json!({"id": h.id}))
+            .unwrap_err()["code"],
+        "touch_id_key_file"
+    );
+    h.call(
+        "unlock_vault",
+        json!({"id": h.id, "password": "test", "keyFile": file}),
+    )
+    .unwrap();
+    assert_eq!(h.provider.prompts.load(Ordering::SeqCst), 1);
 }
 
 #[test]

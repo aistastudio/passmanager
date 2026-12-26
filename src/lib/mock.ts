@@ -439,35 +439,43 @@ export function createMockApi(): Api {
     checkUpdate: async () => null,
     installUpdate: async () => { throw new Error("Только в приложении"); },
     passwordReport: async () => {
-      const rows: (PasswordFinding & { password: string })[] = [];
+      const rows: (PasswordFinding & { password: string; key: string })[] = [];
       const counts = new Map<string, number>();
+      const keys = new Map<string, number>();
+      const now = Math.floor(Date.now() / 1000);
+      const today = new Date();
+      today.setHours(0, 0, 0, 0);
+      const limit = new Date(today);
+      limit.setDate(limit.getDate() + 30);
       for (const vault of vaults) {
         if (vault.info.locked) continue;
         for (const entry of vault.entries) {
           if (inBin(vault, entry.groupId)) continue;
-          const expired = entry.expiresAt !== undefined && entry.expiresAt < Math.floor(Date.now() / 1000);
-          const accounts: { id: string | null; password: string }[] =
-            entry.kind === "server"
-              ? readDevice(entry.username, entry.password, entry.custom).accounts.filter((a) => a.password)
-              : [];
-          if (!accounts.length) accounts.push({ id: null, password: entry.password });
-          for (const { id, password } of accounts) {
+          const expired = entry.expiresAt !== undefined && entry.expiresAt < now;
+          const accounts = entry.kind === "server"
+            ? readDevice(entry.username, entry.password, entry.custom).accounts
+            : [{ id: null, password: entry.password, rotateAt: "", privateKey: "", totp: entry.totp }];
+          for (const { id, password, rotateAt, privateKey, totp } of accounts) {
+            const key = privateKey.trim().replace(/\r\n/g, "\n");
             if (password) counts.set(password, (counts.get(password) ?? 0) + 1);
+            if (key) keys.set(key, (keys.get(key) ?? 0) + 1);
+            const rotation = new Date(rotateAt + "T00:00:00");
             rows.push({
-              vaultId: vault.info.id,
-              entryId: entry.id,
-              accessId: id,
-              password,
-              weak: !!password && [...password].length < 12,
-              reused: false,
-              expired,
+              vaultId: vault.info.id, entryId: entry.id, accessId: id, password, key,
+              weak: !!password && ([...password].length < 12 || /^(.)\1+$|^(password|qwerty|123456)+[0-9!]*$/i.test(password)),
+              reused: false, expired, sshKeyReused: false,
+              rotationOverdue: rotation <= today,
+              rotationUpcoming: rotation > today && rotation <= limit,
+              stale: !!password && now - entry.modified >= 365 * DAY,
+              missingTotp: entry.tags.some((tag) => tag.toLowerCase() === "2fa-required") && !totp,
             });
           }
         }
       }
       return rows
-        .map(({ password, ...row }) => ({ ...row, reused: (counts.get(password) ?? 0) > 1 }))
-        .filter((row) => row.weak || row.reused || row.expired);
+        .map(({ password, key, ...row }) => ({ ...row, reused: (counts.get(password) ?? 0) > 1, sshKeyReused: (keys.get(key) ?? 0) > 1 }))
+        .filter((row) => row.weak || row.reused || row.expired || row.rotationOverdue || row.rotationUpcoming ||
+          row.stale || row.sshKeyReused || row.missingTotp);
     },
     setFavorite: async (vaultId, entryId, favorite) => {
       const vault = unlocked(vaultId);
@@ -533,7 +541,22 @@ export function createMockApi(): Api {
       return copy(vault.info);
     },
 
-    createVault: async (path, _password, name) => {
+    createKeyFile: async (path) => path,
+    revealVault: async () => fail("desktop_only", "Только в приложении"),
+    renameVault: async (id, name) => {
+      const vault = unlocked(id);
+      vault.info.name = name;
+      vault.info.dirty = true;
+      return snapshot(vault);
+    },
+    changeVaultCredentials: async (id, keys) => {
+      const vault = unlocked(id);
+      if (!keys.currentPassword && !keys.currentKeyFile) fail("wrong_password", "Неверный пароль");
+      vault.info.usesKeyFile = !!keys.newKeyFile;
+      vault.info.needsUpgrade = false;
+      return copy(vault.info);
+    },
+    createVault: async (path, _password, name, keyFile) => {
       const vault = makeVault(
         uid("vault"),
         name || "Новая база",
@@ -543,6 +566,7 @@ export function createMockApi(): Api {
         [],
       );
       vault.info.path = path;
+      vault.info.usesKeyFile = !!keyFile;
       vaults.push(vault);
       return snapshot(vault);
     },
@@ -554,9 +578,9 @@ export function createMockApi(): Api {
       return vaults.map((vault) => copy(vault.info));
     },
 
-    unlockVault: async (id, password) => {
+    unlockVault: async (id, password, keyFile) => {
       const vault = find(id);
-      if (password.trim() === "") fail("wrong_password", "Неверный пароль");
+      if (!keyFile && (vault.info.usesKeyFile || password.trim() === "")) fail("wrong_password", "Неверный пароль");
       vault.info.locked = false;
       const editorDraft = drafts.get(id);
       drafts.delete(id);
@@ -665,6 +689,47 @@ export function createMockApi(): Api {
       entry.groupId = groupId;
       touch(vault);
       return detail(vault, entry);
+    },
+
+    applyBulk: async ({ vaultId, entryIds, action }) => {
+      const source = unlocked(vaultId);
+      if (!entryIds.length || new Set(entryIds).size !== entryIds.length) fail("invalid_input", "Некорректный выбор");
+      const entries = entryIds.map((id) => entryOf(source, id));
+      if (entries.some((entry) => inBin(source, entry.groupId))) fail("invalid_input", "Запись находится в корзине");
+      const target = action.kind === "copy" ? unlocked(action.targetVaultId) : source;
+      if (action.kind === "copy" && target === source) fail("invalid_input", "Выберите другую открытую базу");
+      if ("groupId" in action
+          && (!target.groups.some((group) => group.id === action.groupId) || inBin(target, action.groupId))) {
+        fail("invalid_input", "Выберите группу вне корзины");
+      }
+
+      switch (action.kind) {
+        case "move":
+          entries.forEach((entry) => { entry.groupId = action.groupId; });
+          break;
+        case "tags":
+          for (const entry of entries) {
+            for (const raw of action.tags) {
+              const tag = raw.trim();
+              if (tag && !entry.tags.some((existing) => existing.toLowerCase() === tag.toLowerCase())) entry.tags.push(tag);
+            }
+          }
+          break;
+        case "copy":
+          target.entries.push(...entries.map((entry) => ({
+            ...copy(entry), id: uid("e"), groupId: action.groupId,
+          })));
+          break;
+        case "delete": {
+          const bin = source.groups.find((group) => group.isRecycleBin);
+          if (action.permanent !== !bin) fail("stale", "Режим удаления изменился");
+          if (bin) entries.forEach((entry) => { entry.groupId = bin.id; });
+          else source.entries = source.entries.filter((entry) => !entryIds.includes(entry.id));
+          break;
+        }
+      }
+      touch(target);
+      return snapshot(target);
     },
 
     restoreEntry: async (vaultId, entryId, index) => {

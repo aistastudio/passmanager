@@ -228,15 +228,18 @@ fn report_counts_only_visible_passwords_and_expiry() {
 
     let result = registry.password_report();
     let serialized = serde_json::to_value(&result).unwrap();
-    assert_eq!(result.len(), 4);
+    assert_eq!(result.len(), 5);
     for (vault, entry, access, weak, reused, expired) in [
         (&a, &login, None, false, true, false),
         (&b, &server, Some("1"), true, false, true),
         (&b, &server, Some("3"), false, true, true),
+        // A key-only account also inherits the host expiry. Its passphrase isn't a login password.
+        (&b, &server, Some("4"), false, false, true),
         (&a, &no_password, None, false, false, true),
     ] {
         assert!(serialized.as_array().unwrap().contains(&json!({
-            "vaultId":vault, "entryId":entry, "accessId":access, "weak":weak, "reused":reused, "expired":expired
+            "vaultId":vault, "entryId":entry, "accessId":access, "weak":weak, "reused":reused, "expired":expired,
+            "stale":false, "rotationOverdue":false, "rotationUpcoming":false, "sshKeyReused":false, "missingTotp":false
         })));
     }
     assert!(

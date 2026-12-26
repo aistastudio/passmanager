@@ -14,7 +14,7 @@ import {
   Plus,
   Pencil,
   Trash2,
-  X,
+  Ellipsis,
 } from "lucide-react";
 
 import { cn } from "../lib/cn";
@@ -40,7 +40,7 @@ interface SidebarProps {
   reportDisabled: boolean;
   onSelectVault: (id: string) => void;
   onSelectGroup: (id: string | null) => void;
-  onRemoveVault: (id: string) => void;
+  onVaultActions: (id: string) => void;
   onCreateGroup: (parentId: string) => void;
   onRenameGroup: (groupId: string, name: string) => void;
   onRestoreGroup: (group: GroupDto) => void;
@@ -79,7 +79,7 @@ export function Sidebar({
   reportDisabled,
   onSelectVault,
   onSelectGroup,
-  onRemoveVault,
+  onVaultActions,
   onCreateGroup,
   onRenameGroup,
   onDeleteGroup,
@@ -142,6 +142,10 @@ export function Sidebar({
                 <button
                   type="button"
                   onClick={() => onSelectVault(vault.id)}
+                  onContextMenu={(event) => {
+                    event.preventDefault();
+                    onVaultActions(vault.id);
+                  }}
                   aria-current={selected ? "true" : undefined}
                   title={[vault.path, status && syncTitle(status), status?.lastError && backendMessage(status.lastError), status?.lastCheckError && backendMessage(status.lastCheckError)]
                     .filter(Boolean)
@@ -189,12 +193,12 @@ export function Sidebar({
                 </button>
                 <button
                   type="button"
-                  onClick={() => onRemoveVault(vault.id)}
-                  aria-label={t("Убрать «{0}» из списка", vault.name)}
-                  title={t("Убрать из списка")}
-                  className="absolute top-1/2 right-1 -translate-y-1/2 rounded-sm p-1 text-muted-foreground opacity-0 transition-opacity duration-100 pointer-events-none group-hover:pointer-events-auto group-hover:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100 hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  onClick={() => onVaultActions(vault.id)}
+                  aria-label={t("Действия с базой «{0}»", vault.name)}
+                  title={t("Свойства и действия")} aria-haspopup="dialog"
+                  className="absolute top-1/2 right-1 -translate-y-1/2 rounded-sm p-1 text-muted-foreground opacity-75 transition-opacity duration-100 group-hover:opacity-100 focus-visible:opacity-100 hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
-                  <X className="h-3.5 w-3.5" aria-hidden="true" />
+                  <Ellipsis className="size-4" aria-hidden="true" />
                 </button>
               </li>
             );

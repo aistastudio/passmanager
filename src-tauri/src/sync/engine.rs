@@ -177,52 +177,32 @@ async fn sync_with_mode(
         return Ok(pending);
     }
     let remote = client.get_vault(&link.vault_id).await?;
+    validate_remote_id(&link.vault_id, &remote)?;
+    validate_revision(link, remote.revision, &remote.sha256)?;
 
     let local_changed = local_sha != link.synced_sha256;
     let remote_changed = remote.revision != link.base_revision;
-    if incoming_only && remote.revision < link.base_revision {
-        return Err(AppError::new(
-            "sync_integrity",
-            "Ревизия на сервере старше локальной. Проверьте состояние облака.",
-        ));
-    }
-    if incoming_only && !remote_changed && remote.sha256 != local_sha {
-        return Err(AppError::new(
-            "sync_integrity",
-            "Содержимое ревизии на сервере изменилось. Проверьте состояние облака.",
-        ));
-    }
 
     if !remote_changed {
         if !local_changed {
             return Ok(SyncOutcome::unchanged(SyncAction::UpToDate, link));
         }
-        return push(
-            client,
-            path,
-            link,
-            key,
-            local,
-            local_sha,
-            IfMatch::Revision(link.base_revision),
-        )
-        .await;
+        return push(client, path, link, key, local, local_sha, &remote).await;
     }
 
+    if remote.sha256 == local_sha {
+        return Ok(SyncOutcome {
+            action: SyncAction::UpToDate,
+            base_revision: remote.revision,
+            synced_sha256: local_sha,
+            ..SyncOutcome::unchanged(SyncAction::UpToDate, link)
+        });
+    }
     if !local_changed {
-        if remote.sha256 == local_sha {
-            // Другое устройство загрузило то же содержимое: файл менять не нужно.
-            return Ok(SyncOutcome {
-                action: SyncAction::UpToDate,
-                base_revision: remote.revision,
-                synced_sha256: local_sha,
-                ..SyncOutcome::unchanged(SyncAction::UpToDate, link)
-            });
-        }
-        return pull(client, local_sha, link, key, &remote, incoming_only).await;
+        return pull(client, local_sha, key, &remote, incoming_only).await;
     }
 
-    resolve_conflict(client, path, link, key, local, local_sha).await
+    resolve_conflict(client, path, link, key, local, local_sha, &remote).await
 }
 
 /// Подключает локальный файл к уже существующей базе в облаке: скачивает
@@ -230,27 +210,8 @@ async fn sync_with_mode(
 pub async fn adopt(client: &SyncClient, path: &Path, remote_id: &str, key: Option<VaultKey>) -> AppResult<SyncOutcome> {
     let expected = sha256_hex(&fs::read(path)?);
     let remote = client.get_vault(remote_id).await?;
-    let (revision, data) = client.download(remote_id, None).await?;
-    if sha256_hex(&data) != remote.sha256 {
-        return Err(AppError::new(
-            "sync_integrity",
-            "Скачанная ревизия не совпала с метаданными сервера",
-        ));
-    }
-
-    let (reopened, reload_failed) = reopen(&data, key);
-    Ok(SyncOutcome {
-        action: SyncAction::Pulled,
-        base_revision: revision,
-        synced_sha256: sha256_hex(&data),
-        reopened,
-        reload_failed,
-        merge: None,
-        conflict_copy: None,
-        backup: None,
-        replacement: Some((expected, data)),
-        warnings: Vec::new(),
-    })
+    validate_remote_id(remote_id, &remote)?;
+    pull(client, expected, key, &remote, false).await
 }
 
 /// Выбор относится только к показанной пользователю ревизии.
@@ -286,9 +247,7 @@ pub(crate) async fn resolve_choice_checked(
     }
     let local_sha = sha256_hex(&local);
     let remote = client.get_vault(&link.vault_id).await?;
-    if remote.id != link.vault_id {
-        return Err(AppError::new("sync_integrity", "Сервер вернул другую базу"));
-    }
+    validate_remote_id(&link.vault_id, &remote)?;
     validate_revision(link, remote.revision, &remote.sha256)?;
     validate()?;
     if remote.revision == link.base_revision && !use_remote {
@@ -306,12 +265,7 @@ pub(crate) async fn resolve_choice_checked(
             .upload(&link.vault_id, local, IfMatch::Revision(link.base_revision))
             .await?
         {
-            if vault.id != link.vault_id || vault.revision <= link.base_revision || vault.sha256 != local_sha {
-                return Err(AppError::new(
-                    "sync_integrity",
-                    "Сервер подтвердил другую ревизию или содержимое",
-                ));
-            }
+            validate_publication(link, &vault, link.base_revision, &local_sha)?;
             return Ok(SyncOutcome {
                 base_revision: vault.revision,
                 synced_sha256: local_sha,
@@ -320,15 +274,7 @@ pub(crate) async fn resolve_choice_checked(
         }
     }
 
-    let (revision, bytes) = client.download(&link.vault_id, None).await?;
-    let hash = sha256_hex(&bytes);
-    validate_revision(link, revision, &hash)?;
-    if revision < remote.revision || (revision == remote.revision && hash != remote.sha256) {
-        return Err(AppError::new(
-            "sync_integrity",
-            "Скачанная ревизия не совпала с метаданными сервера",
-        ));
-    }
+    let (revision, bytes, _) = download_latest(client, link, remote.revision, &remote.sha256).await?;
     validate()?;
     if revision == link.base_revision {
         if !use_remote {
@@ -391,6 +337,42 @@ fn validate_revision(link: &VaultSync, revision: i64, hash: &str) -> AppResult<(
         ));
     }
     Ok(())
+}
+
+fn validate_remote_id(expected: &str, remote: &RemoteVault) -> AppResult<()> {
+    if remote.id != expected {
+        return Err(AppError::new("sync_integrity", "Сервер вернул другую базу"));
+    }
+    Ok(())
+}
+
+fn validate_publication(link: &VaultSync, remote: &RemoteVault, previous: i64, hash: &str) -> AppResult<()> {
+    validate_remote_id(&link.vault_id, remote)?;
+    if remote.revision <= previous || remote.sha256 != hash {
+        return Err(AppError::new(
+            "sync_integrity",
+            "Сервер подтвердил другую ревизию или содержимое",
+        ));
+    }
+    Ok(())
+}
+
+async fn download_latest(
+    client: &SyncClient,
+    link: &VaultSync,
+    observed_revision: i64,
+    observed_hash: &str,
+) -> AppResult<(i64, Vec<u8>, String)> {
+    let (revision, bytes) = client.download(&link.vault_id, None).await?;
+    let hash = sha256_hex(&bytes);
+    validate_revision(link, revision, &hash)?;
+    if revision < observed_revision || (revision == observed_revision && hash != observed_hash) {
+        return Err(AppError::new(
+            "sync_integrity",
+            "Скачанная ревизия не совпала с метаданными сервера",
+        ));
+    }
+    Ok((revision, bytes, hash))
 }
 
 /// Проверка доступной без ключа структуры: заголовок, контрольная сумма KDBX4
@@ -504,54 +486,54 @@ async fn push(
     key: Option<VaultKey>,
     local: Vec<u8>,
     local_sha: String,
-    if_match: IfMatch,
+    remote: &RemoteVault,
 ) -> AppResult<SyncOutcome> {
-    match client.upload(&link.vault_id, local.clone(), if_match).await? {
-        PushOutcome::Created(vault) => Ok(SyncOutcome {
-            action: SyncAction::Pushed,
-            base_revision: vault.revision,
-            synced_sha256: local_sha,
-            ..SyncOutcome::unchanged(SyncAction::Pushed, link)
-        }),
-        PushOutcome::Conflict { .. } => resolve_conflict(client, path, link, key, local, local_sha).await,
+    check_kdbx(&local)?;
+    match client
+        .upload(&link.vault_id, local.clone(), IfMatch::Revision(link.base_revision))
+        .await?
+    {
+        PushOutcome::Created(vault) => {
+            validate_publication(link, &vault, link.base_revision, &local_sha)?;
+            Ok(SyncOutcome {
+                action: SyncAction::Pushed,
+                base_revision: vault.revision,
+                synced_sha256: local_sha,
+                ..SyncOutcome::unchanged(SyncAction::Pushed, link)
+            })
+        }
+        PushOutcome::Conflict { .. } => resolve_conflict(client, path, link, key, local, local_sha, remote).await,
     }
 }
 
 async fn pull(
     client: &SyncClient,
     expected: String,
-    link: &VaultSync,
     key: Option<VaultKey>,
     remote: &RemoteVault,
     incoming_only: bool,
 ) -> AppResult<SyncOutcome> {
-    let (revision, data) = client.download(&link.vault_id, Some(remote.revision)).await?;
-    if sha256_hex(&data) != remote.sha256 || revision != remote.revision {
+    let (revision, data) = client.download(&remote.id, Some(remote.revision)).await?;
+    let hash = sha256_hex(&data);
+    if hash != remote.sha256 || revision != remote.revision {
         return Err(AppError::new(
             "sync_integrity",
             "Скачанная ревизия не совпала с метаданными сервера",
         ));
     }
 
-    let (reopened, reload_failed) = reopen(&data, key);
-    if incoming_only {
-        // Фоновая операция не должна заменять работающий файл версией,
-        // которую уже не удалось открыть. Для запертой базы проверяем формат.
-        if reload_failed {
-            return Err(AppError::new(
-                "sync_integrity",
-                "Не удалось открыть новую ревизию прежним ключом. Проверьте файл в облаке.",
-            ));
-        }
-        let version = Database::get_version(&mut data.as_slice())?;
-        if !matches!(version, DatabaseVersion::KDB3(_) | DatabaseVersion::KDB4(_)) {
-            return Err(AppError::invalid("Неподдерживаемый формат базы"));
-        }
+    check_kdbx(&data)?;
+    let (reopened, reload_failed) = reopen_conflict(&data, key)?;
+    if incoming_only && reload_failed {
+        return Err(AppError::new(
+            "sync_integrity",
+            "Не удалось открыть новую ревизию прежним ключом. Проверьте файл в облаке.",
+        ));
     }
     Ok(SyncOutcome {
         action: SyncAction::Pulled,
         base_revision: revision,
-        synced_sha256: sha256_hex(&data),
+        synced_sha256: hash,
         reopened,
         reload_failed,
         merge: None,
@@ -573,9 +555,21 @@ async fn resolve_conflict(
     key: Option<VaultKey>,
     local: Vec<u8>,
     local_sha: String,
+    remote: &RemoteVault,
 ) -> AppResult<SyncOutcome> {
+    let mut observed_revision = remote.revision;
+    let mut observed_hash = remote.sha256.clone();
     for _ in 0..MERGE_ATTEMPTS {
-        let (remote_revision, remote_data) = client.download(&link.vault_id, None).await?;
+        let (remote_revision, remote_data, remote_sha) =
+            download_latest(client, link, observed_revision, &observed_hash).await?;
+        if remote_sha == local_sha {
+            return Ok(SyncOutcome {
+                action: SyncAction::UpToDate,
+                base_revision: remote_revision,
+                synced_sha256: local_sha,
+                ..SyncOutcome::unchanged(SyncAction::UpToDate, link)
+            });
+        }
 
         let Some(key) = key.clone() else {
             return keep_both(
@@ -601,8 +595,12 @@ async fn resolve_conflict(
             .upload(&link.vault_id, merged_data.clone(), IfMatch::Revision(remote_revision))
             .await?
         {
-            PushOutcome::Conflict { .. } => continue,
+            PushOutcome::Conflict { .. } => {
+                observed_revision = remote_revision;
+                observed_hash = remote_sha;
+            }
             PushOutcome::Created(vault) => {
+                validate_publication(link, &vault, remote_revision, &merged_sha)?;
                 return Ok(SyncOutcome {
                     action: SyncAction::Merged,
                     base_revision: vault.revision,
@@ -623,7 +621,7 @@ async fn resolve_conflict(
         }
     }
 
-    let (remote_revision, remote_data) = client.download(&link.vault_id, None).await?;
+    let (remote_revision, remote_data, _) = download_latest(client, link, observed_revision, &observed_hash).await?;
     keep_both(
         path,
         &remote_data,
@@ -681,9 +679,7 @@ fn merge(local: &[u8], remote: &[u8], key: &DatabaseKey) -> Result<Merged, Strin
         .map_err(|_| "Не удалось выполнить слияние".to_string())?;
 
     prepare_for_save(&mut base).map_err(|_| "Не удалось подготовить результат слияния к сохранению".to_string())?;
-    let mut data = Vec::new();
-    base.save(&mut data, key.clone())
-        .map_err(|_| "Не удалось сохранить результат слияния".to_string())?;
+    let data = crate::vault::serialize_verified(&base, key.clone()).map_err(|error| error.message)?;
 
     Ok(Merged {
         sha: sha256_hex(&data),
@@ -713,25 +709,6 @@ pub(crate) fn prepare_for_save(db: &mut Database) -> AppResult<()> {
 fn open_db(data: &[u8], key: &DatabaseKey) -> AppResult<Database> {
     let mut reader = data;
     Ok(Database::open(&mut reader, key.clone())?)
-}
-
-/// Расшифровывает новую ревизию тем же ключом. Если ключ не подошёл
-/// (мастер-пароль меняли на другом устройстве), базу придётся заблокировать.
-fn reopen(data: &[u8], key: Option<VaultKey>) -> (Option<OpenVault>, bool) {
-    let Some(key) = key else {
-        return (None, false);
-    };
-    match open_db(data, &key.database_key()) {
-        Ok(db) => (
-            Some(OpenVault {
-                db,
-                key,
-                source_hash: sha256_hex(data),
-            }),
-            false,
-        ),
-        Err(_) => (None, true),
-    }
 }
 
 fn report(log: &MergeLog) -> MergeReport {
@@ -807,6 +784,83 @@ mod tests {
         tampered[last_hmac] ^= 1;
         check_kdbx(&tampered).unwrap();
         assert!(reopen_conflict(&tampered, Some(VaultKey::new("fixture"))).is_err());
+    }
+
+    #[tokio::test]
+    async fn conflict_download_matching_local_bytes_cannot_rewind_the_revision() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let local = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.kdbx");
+        fs::write(&path, &local).unwrap();
+        let link = VaultSync {
+            vault_id: "vault-id".into(),
+            base_revision: 3,
+            synced_sha256: sha256_hex(b"saved base"),
+            ..VaultSync::default()
+        };
+        let remote = RemoteVault {
+            id: link.vault_id.clone(),
+            name: String::new(),
+            revision: 4,
+            size: local.len() as i64,
+            sha256: sha256_hex(b"latest"),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = SyncClient::new(
+            &format!("http://{}", listener.local_addr().unwrap()),
+            Some("test-token".into()),
+        )
+        .unwrap();
+        let stale_headers = format!("x-revision: 2\r\nx-content-sha256: {}\r\n", sha256_hex(&local));
+        let responses = [
+            (
+                "POST /v1/auth/refresh ",
+                String::new(),
+                br#"{"accessToken":"fixture"}"#.to_vec(),
+            ),
+            (
+                "GET /v1/vaults/vault-id ",
+                String::new(),
+                serde_json::to_vec(&remote).unwrap(),
+            ),
+            ("GET /v1/vaults/vault-id/blob ", stale_headers, local.clone()),
+        ];
+        let server = tokio::spawn(async move {
+            for (method, headers, body) in responses {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                assert!(line.starts_with(method), "{line}");
+                while !line.trim().is_empty() {
+                    line.clear();
+                    reader.read_line(&mut line).await.unwrap();
+                }
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n",
+                    body.len()
+                );
+                stream.write_all(header.as_bytes()).await.unwrap();
+                stream.write_all(&body).await.unwrap();
+            }
+        });
+
+        let outcome = sync(&client, &path, &link, None, false).await;
+        tokio::time::timeout(std::time::Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+        let Err(error) = outcome else {
+            panic!("accepted a stale conflict download")
+        };
+        assert_eq!(error.code, "sync_integrity");
+        assert_eq!(fs::read(path).unwrap(), local);
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
     }
 
     /// Локальная версия в формате KDBX 3.1, удалённая — та же база в 4.1:

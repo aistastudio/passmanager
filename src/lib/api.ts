@@ -1,3 +1,4 @@
+import type { BulkRequest } from "./bulk";
 import { getLanguage } from "../../i18n/language";
 import { t } from "../i18n";
 import { invoke } from "@tauri-apps/api/core";
@@ -31,7 +32,20 @@ import type {
 
 type EditorCheckpoint = { session: string; sequence: number };
 
+export interface VaultCredentials {
+  currentPassword: string;
+  currentKeyFile?: string;
+  newPassword: string;
+  newKeyFile?: string;
+  allowUpgrade: boolean;
+}
+
 export interface Api {
+  applyBulk(request: BulkRequest): Promise<VaultSnapshot>;
+  createKeyFile(path: string): Promise<string>;
+  renameVault(id: string, name: string): Promise<VaultSnapshot>;
+  revealVault(id: string): Promise<void>;
+  changeVaultCredentials(id: string, credentials: VaultCredentials): Promise<VaultInfo>;
   backupRetention(): Promise<number>;
   setBackupRetention(retention: number): Promise<void>;
   checkpointEditor(id: string, session: string, sequence: number, editor?: string): Promise<void>;
@@ -40,9 +54,9 @@ export interface Api {
   installUpdate(version: string): Promise<void>;
   listVaults(): Promise<VaultInfo[]>;
   addVault(path: string): Promise<VaultInfo>;
-  createVault(path: string, password: string, name: string): Promise<VaultSnapshot>;
+  createVault(path: string, password: string, name: string, keyFile?: string): Promise<VaultSnapshot>;
   removeVault(id: string): Promise<VaultInfo[]>;
-  unlockVault(id: string, password: string): Promise<VaultSnapshot>;
+  unlockVault(id: string, password: string, keyFile?: string): Promise<VaultSnapshot>;
   touchIdStatus(id: string): Promise<TouchIdStatus>;
   enableTouchId(id: string, password: string | undefined, epoch: string): Promise<void>;
   disableTouchId(id: string): Promise<void>;
@@ -124,6 +138,7 @@ export interface Api {
 }
 
 const tauriApi: Api = {
+  applyBulk: (request) => invoke<VaultSnapshot>("apply_bulk", { request }),
   backupRetention: () => invoke<number>("get_backup_retention"),
   setBackupRetention: (retention) => invoke<void>("set_backup_retention", { retention }),
   checkpointEditor: (id, session, sequence, editor) => invoke<void>("checkpoint_editor", { id, session, sequence, editor }),
@@ -132,9 +147,15 @@ const tauriApi: Api = {
   installUpdate: (version) => invoke("install_update", { version }),
   listVaults: () => invoke<VaultInfo[]>("list_vaults"),
   addVault: (path) => invoke<VaultInfo>("add_vault", { path }),
-  createVault: (path, password, name) => invoke<VaultSnapshot>("create_vault", { path, password, name }),
+  createKeyFile: (path) => invoke<string>("create_key_file", { path }),
+  renameVault: (id, name) => invoke<VaultSnapshot>("rename_vault", { id, name }),
+  revealVault: (id) => invoke<void>("reveal_vault", { id }),
+  changeVaultCredentials: (id, credentials) => invoke<VaultInfo>("change_vault_credentials", {
+    id, ...credentials, currentPassword: credentials.currentPassword || null, newPassword: credentials.newPassword || null,
+  }),
+  createVault: (path, password, name, keyFile) => invoke<VaultSnapshot>("create_vault", { path, password: password || null, name, keyFile }),
   removeVault: (id) => invoke<VaultInfo[]>("remove_vault", { id }),
-  unlockVault: (id, password) => invoke<VaultSnapshot>("unlock_vault", { id, password }),
+  unlockVault: (id, password, keyFile) => invoke<VaultSnapshot>("unlock_vault", { id, password: password || null, keyFile }),
   touchIdStatus: (id) => invoke<TouchIdStatus>("touch_id_status", { id }),
   enableTouchId: (id, password, epoch) => invoke<void>("enable_touch_id", { id, password, epoch, language: getLanguage() }),
   disableTouchId: (id) => invoke<void>("disable_touch_id", { id }),

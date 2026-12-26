@@ -8,6 +8,16 @@ In GitHub Actions, select **Desktop release**, choose a branch under **Run workf
 
 The [Checks workflow](../.github/workflows/checks.yml) runs the desktop Rust tests on both platforms with a dedicated PostgreSQL database on each runner. The macOS job also runs the Swift Touch ID tests with temporary software keys and checks vault interoperability with KeePassXC.
 
+## Rehearse a signed upgrade on macOS
+
+Build the new app with `APPLE_SIGNING_IDENTITY=- pnpm tauri build --ci --bundles app -- --locked`. Run the following in the repository root with a local 0.7.0 ZIP and the new app.
+
+```sh
+node scripts/check-local-upgrade.mjs path/to/Passmanager-0.7.0-macos-arm64.zip src-tauri/target/release/bundle/macos/Passmanager.app
+```
+
+The script verifies the two bundle versions and signatures, signs both update packages using a temporary Tauri key, then removes the private key. The integration test exercises the macOS updater against a disposable copy. It checks version and signature rejection, installs the new package, verifies its code signature and compares the executable. It never launches the app or publishes a release. For the release manifest checks, install Minisign and run `node --test scripts/check-desktop-release.mjs`.
+
 ## Configure release signing
 
 Generate a Tauri updater key pair on a trusted machine and keep a protected backup. Use the same key pair for successive releases so installed copies can verify updates.
@@ -31,7 +41,7 @@ The workflow signs updates with the Tauri updater key. The macOS app uses ad hoc
 ## Publish a stable release
 
 1. Update the desktop version in `package.json`, `src-tauri/tauri.conf.json` and `src-tauri/Cargo.toml`, and refresh `src-tauri/Cargo.lock`.
-2. After checks pass on the release commit, create and push a matching stable tag such as `v0.7.0`.
+2. After checks pass on the release commit, create and push a matching stable tag such as `v0.8.0`.
 3. Check that the **Desktop release** run published the release with the macOS DMG, Windows NSIS installer, macOS updater archive, both updater signatures, `latest.json` and `SHA256SUMS`.
 
 The tag starts both native builds. Publishing runs only after both updater signatures verify against the configured key and the signed version matches the tag. The manifest references versioned download URLs. The app fetches it from [the latest-release endpoint](https://github.com/aistastudio/passmanager/releases/latest/download/latest.json).
