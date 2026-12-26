@@ -1772,8 +1772,9 @@ function AppShell({
       />
 
       <div className="flex min-h-0 flex-1">
+        {/* Список приходит раньше снимков. Не даём начальному выбору затереть первый клик. */}
         <Sidebar
-          vaults={vaults}
+          vaults={initialized ? vaults : []}
           snapshots={snapshots}
           sync={syncByVault}
           view={view}

@@ -29,6 +29,25 @@ async function personal() {
   await screen.findByText("Почта");
   click(/^Личное/);
 }
+test("первый выбор базы доступен после загрузки снимков и не сбрасывается", async () => {
+  const snapshot = await api.vaultSnapshot("vault-personal");
+  let finish!: () => void;
+  const pending = new Promise<void>((resolve) => { finish = resolve; });
+  const load = vi.spyOn(api, "vaultSnapshot").mockImplementationOnce(async () => {
+    await pending;
+    return snapshot;
+  });
+  render(<App />);
+  await flush();
+  expect(load).toHaveBeenCalledWith("vault-personal");
+  expect(screen.getByText("Загружаем базы…")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: /^Работа$/ })).toBeNull();
+  await act(async () => { finish(); });
+  fireEvent.click(await screen.findByRole("button", { name: /^Работа$/ }));
+  await flush();
+  expect(screen.getByRole("heading", { name: "Работа" })).toBeTruthy();
+  expect(screen.getByLabelText("Мастер-пароль")).toBeTruthy();
+});
 test("из корзины можно вернуть запись в выбранную группу", async () => {
   await personal();
   click(/^Корзина/);
