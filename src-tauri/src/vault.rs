@@ -20,6 +20,8 @@ use crate::dto::{
     PasswordIssue, SearchAccess, SearchFilters, SearchHit, TotpCode, VaultInfo, VaultSnapshot,
 };
 use crate::error::{AppError, AppResult};
+pub use crate::recovery::Draft;
+use crate::recovery::{MAX_EDITOR_BYTES, RecoveryStore};
 
 const LEGACY_TOTP_SEED: &str = "TOTP Seed";
 const LEGACY_TOTP_SETTINGS: &str = "TOTP Settings";
@@ -178,69 +180,20 @@ impl VaultKey {
 }
 
 /// Открытая база: расшифрованные данные и ключ, нужный для сохранения.
+#[derive(Clone)]
 pub struct OpenVault {
     pub db: Database,
     pub key: VaultKey,
     pub source_hash: String,
 }
 
-#[derive(Clone)]
-pub struct Draft {
-    bytes: std::sync::Arc<[u8]>,
-    editor: Option<EntryId>,
-    source_hash: String,
-    version: DatabaseVersion,
-    dirty: bool,
-}
-
-impl Draft {
-    fn seal(open: &OpenVault, dirty: bool, editor: Option<&str>) -> AppResult<Self> {
-        // Только временная копия. Не добавляем черновик в настоящую историю KDBX.
-        let mut db = open.db.clone();
-        let version = db.config.version.clone();
-        crate::sync::engine::prepare_for_save(&mut db)?;
-        let editor = editor.map(|text| {
-            let mut root = db.root_mut();
-            let mut row = root.add_entry();
-            row.set_protected(fields::PASSWORD, text);
-            row.id()
-        });
-        let mut bytes = vec![];
-        db.save(&mut bytes, open.key.database_key())?;
-        Ok(Self {
-            bytes: bytes.into(),
-            editor,
-            source_hash: open.source_hash.clone(),
-            version,
-            dirty,
-        })
-    }
-
-    pub fn decrypt(&self, password: &str) -> AppResult<(OpenVault, Option<String>, bool)> {
-        let key = VaultKey::new(password);
-        let mut db = Database::open(&mut self.bytes.as_ref(), key.database_key())?;
-        db.config.version = self.version.clone();
-        let mut text = None;
-        if let Some(id) = self.editor {
-            let row = db.entry_mut(id).ok_or_else(|| AppError::not_found("черновик"))?;
-            text = row.get_password().map(str::to_owned);
-            row.remove();
-        }
-        Ok((
-            OpenVault {
-                db,
-                key,
-                source_hash: self.source_hash.clone(),
-            },
-            text,
-            self.dirty,
-        ))
-    }
-}
-
 pub struct Vault {
     generation: Uuid,
     draft: Option<Draft>,
+    editor: Option<Zeroizing<String>>,
+    editor_session: Uuid,
+    editor_sequence: u64,
+    recovery_conflict: bool,
     pub id: String,
     pub path: PathBuf,
     pub name: String,
@@ -252,6 +205,25 @@ pub struct Vault {
 }
 
 impl Vault {
+    fn set_open(&mut self, open: OpenVault, editor: Option<String>, dirty: bool, conflict: bool) {
+        self.version = Some(open.db.config.version.clone());
+        self.generation = Uuid::new_v4();
+        self.editor_session = Uuid::new_v4();
+        self.editor_sequence = 0;
+        self.editor = editor.map(Zeroizing::new);
+        self.open = Some(open);
+        self.dirty = dirty;
+        self.recovery_conflict = conflict;
+    }
+
+    fn lock_open(&mut self) {
+        self.generation = Uuid::new_v4();
+        self.editor_session = Uuid::new_v4();
+        self.editor = None;
+        self.open = None;
+        self.recovery_conflict = false;
+    }
+
     fn touch(&mut self) {
         self.dirty = true;
         self.revision += 1;
@@ -272,6 +244,7 @@ impl Vault {
             name: self.name.clone(),
             locked: self.open.is_none(),
             dirty: self.dirty,
+            volatile_draft: self.draft.is_some(),
             format: self.version.as_ref().map(|v| v.to_string()),
             can_save,
             needs_upgrade,
@@ -292,9 +265,186 @@ pub struct PreparedSave {
 #[derive(Default)]
 pub struct Registry {
     vaults: Vec<Vault>,
+    recovery: Option<RecoveryStore>,
+}
+
+#[derive(serde::Deserialize)]
+pub struct EditorCheckpoint {
+    session: Uuid,
+    sequence: u64,
 }
 
 impl Registry {
+    pub fn with_recovery(dir: PathBuf) -> Self {
+        Self {
+            recovery: Some(RecoveryStore::new(dir)),
+            ..Self::default()
+        }
+    }
+
+    fn persist_recovery(&self, id: &str, saved_hash: Option<&str>) -> AppResult<()> {
+        let Some(store) = &self.recovery else {
+            return Ok(());
+        };
+        let vault = self.get(id)?;
+        let open = vault.open.as_ref().ok_or_else(AppError::locked)?;
+        if vault.editor.as_ref().is_some_and(|text| text.len() > MAX_EDITOR_BYTES) {
+            return Err(AppError::new("recovery_too_large", "Черновик редактора слишком велик."));
+        }
+        if vault.dirty || vault.editor.is_some() {
+            let draft = Draft::seal(
+                id,
+                open,
+                vault.dirty,
+                vault.editor.as_deref().map(String::as_str),
+                saved_hash,
+            )?;
+            store.write(id, &draft)
+        } else {
+            store.remove(id)
+        }
+    }
+
+    /// A mutation is acknowledged only after its recovery record is replaced.
+    /// Keep the previous state available in case creating the record fails.
+    pub fn mutate<T>(
+        &mut self,
+        id: &str,
+        editor: Option<EditorCheckpoint>,
+        apply: impl FnOnce(&mut Self) -> AppResult<T>,
+    ) -> AppResult<T> {
+        let vault = self.get(id)?;
+        if let Some(editor) = &editor {
+            if vault.open.is_none()
+                || vault.editor_session != editor.session
+                || vault.editor_sequence >= editor.sequence
+            {
+                return Err(stale());
+            }
+        }
+        if self.recovery.is_none() && editor.is_none() {
+            return apply(self);
+        }
+        let previous = (
+            vault.open.clone(),
+            vault.generation,
+            vault.revision,
+            vault.dirty,
+            vault.editor.clone(),
+            vault.editor_sequence,
+        );
+        let result = apply(self).and_then(|output| {
+            if let Some(editor) = editor {
+                let vault = self.get_mut(id)?;
+                vault.editor = None;
+                vault.editor_sequence = editor.sequence;
+            }
+            self.persist_recovery(id, None)?;
+            Ok(output)
+        });
+        if result.is_err() {
+            let vault = self.get_mut(id)?;
+            (
+                vault.open,
+                vault.generation,
+                vault.revision,
+                vault.dirty,
+                vault.editor,
+                vault.editor_sequence,
+            ) = previous;
+        }
+        result
+    }
+
+    pub fn checkpoint_editor(
+        &mut self,
+        id: &str,
+        session: Uuid,
+        sequence: u64,
+        editor: Option<Zeroizing<String>>,
+    ) -> AppResult<()> {
+        let vault = self.get(id)?;
+        if vault.open.is_none() || vault.editor_session != session || sequence <= vault.editor_sequence {
+            return Err(stale());
+        }
+        if editor.as_ref().is_some_and(|text| text.len() > MAX_EDITOR_BYTES) {
+            return Err(AppError::new("recovery_too_large", "Черновик редактора слишком велик."));
+        }
+        if vault.editor == editor {
+            self.get_mut(id)?.editor_sequence = sequence;
+            return Ok(());
+        }
+        let previous = std::mem::replace(&mut self.get_mut(id)?.editor, editor);
+        if let Err(error) = self.persist_recovery(id, None) {
+            self.get_mut(id)?.editor = previous;
+            return Err(error);
+        }
+        let vault = self.get_mut(id)?;
+        vault.editor_sequence = sequence;
+        vault.generation = Uuid::new_v4();
+        Ok(())
+    }
+
+    pub fn checkpoint_before_save(&self, id: &str, hash: &str) -> AppResult<()> {
+        self.persist_recovery(id, Some(hash))
+    }
+
+    pub fn discard_open_recovery(&mut self) -> AppResult<Vec<VaultInfo>> {
+        if let Some(store) = &self.recovery {
+            store.remove_many(
+                self.vaults
+                    .iter()
+                    .filter(|vault| vault.open.is_some())
+                    .map(|vault| vault.id.as_str()),
+            )?;
+        }
+        for vault in &mut self.vaults {
+            if vault.open.is_some() {
+                vault.draft = None;
+            }
+        }
+        // Invalidate unlocks that were already in flight for locked vaults.
+        Ok(self.lock_all())
+    }
+
+    pub(crate) fn check_volatile_drafts(&self) -> AppResult<()> {
+        if self.vaults.iter().any(|vault| vault.draft.is_some()) {
+            return Err(AppError::new(
+                "volatile_draft",
+                "Черновик доступен только в памяти. Перед выходом разблокируйте базу и сохраните правки или удалите черновик.",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn prepare_clean_exit(&mut self) -> AppResult<()> {
+        if self.vaults.iter().any(|vault| vault.open.is_some() && vault.dirty) {
+            return Err(AppError::new("dirty", "Сначала сохраните изменения открытых баз"));
+        }
+        if let Some(store) = &self.recovery {
+            store.remove_many(
+                self.vaults
+                    .iter()
+                    .filter(|vault| vault.open.is_some() && vault.editor.is_some())
+                    .map(|vault| vault.id.as_str()),
+            )?;
+        }
+        self.lock_all();
+        Ok(())
+    }
+
+    pub fn discard_recovery(&mut self, id: &str) -> AppResult<VaultInfo> {
+        self.get(id)?;
+        if let Some(store) = &self.recovery {
+            store.remove(id)?;
+        }
+        let vault = self.get_mut(id)?;
+        vault.draft = None;
+        vault.lock_open();
+        vault.dirty = false;
+        Ok(vault.info())
+    }
+
     pub fn paths(&self) -> Vec<PathBuf> {
         self.vaults.iter().map(|v| v.path.clone()).collect()
     }
@@ -327,7 +477,13 @@ impl Registry {
     }
 
     pub fn is_dirty(&self, id: &str) -> bool {
-        self.get(id).map(|vault| vault.dirty).unwrap_or(false)
+        self.get(id).is_ok_and(|vault| vault.dirty || vault.editor.is_some())
+    }
+
+    pub fn has_open_changes(&self) -> bool {
+        self.vaults
+            .iter()
+            .any(|vault| vault.open.is_some() && (vault.dirty || vault.editor.is_some()))
     }
 
     pub fn name_of(&self, id: &str) -> String {
@@ -337,21 +493,28 @@ impl Registry {
     /// Регистрирует файл базы (пока заблокированной). Повторное добавление того же пути
     /// возвращает уже существующую запись.
     pub fn add(&mut self, path: &Path) -> AppResult<VaultInfo> {
-        let path =
-            fs::canonicalize(path).map_err(|_| AppError::new("io", format!("Файл недоступен: {}", path.display())))?;
+        let path = if path.is_absolute() && self.has_recovery(&path.to_string_lossy()) {
+            path.to_owned()
+        } else {
+            fs::canonicalize(path).map_err(|_| AppError::new("io", format!("Файл недоступен: {}", path.display())))?
+        };
         let id = path.to_string_lossy().to_string();
-
         if let Some(existing) = self.vaults.iter().find(|v| v.id == id) {
             return Ok(existing.info());
         }
 
-        let version = read_format(&path)?;
-        if matches!(version, DatabaseVersion::KDB(_) | DatabaseVersion::KDB2(_)) {
-            return Err(AppError::new(
-                "bad_format",
-                "Поддерживаются только файлы KDBX 3.x и 4.x",
-            ));
-        }
+        let dirty = self.has_recovery(&id);
+        let version = match read_format(&path) {
+            Ok(version @ (DatabaseVersion::KDB3(_) | DatabaseVersion::KDB4(_))) => Some(version),
+            _ if dirty => None,
+            Ok(_) => {
+                return Err(AppError::new(
+                    "bad_format",
+                    "Поддерживаются только файлы KDBX 3.x и 4.x",
+                ));
+            }
+            Err(error) => return Err(error),
+        };
 
         let name = path
             .file_stem()
@@ -361,12 +524,16 @@ impl Registry {
         let vault = Vault {
             generation: Uuid::new_v4(),
             draft: None,
+            editor: None,
+            editor_session: Uuid::new_v4(),
+            editor_sequence: 0,
+            recovery_conflict: false,
             id,
             name,
             path,
-            version: Some(version),
+            version,
             open: None,
-            dirty: false,
+            dirty,
             revision: 0,
         };
         let info = vault.info();
@@ -380,17 +547,17 @@ impl Registry {
             .iter()
             .position(|v| v.id == id)
             .ok_or_else(|| AppError::not_found("база"))?;
+        if let Some(store) = &self.recovery {
+            store.remove(id)?;
+        }
         self.vaults.remove(index);
         Ok(())
     }
 
     pub fn install(&mut self, id: &str, open: OpenVault) -> AppResult<VaultInfo> {
         let vault = self.get_mut(id)?;
-        vault.version = Some(open.db.config.version.clone());
-        vault.generation = Uuid::new_v4();
         vault.draft = None;
-        vault.open = Some(open);
-        vault.dirty = false;
+        vault.set_open(open, None, false, false);
         Ok(vault.info())
     }
 
@@ -410,6 +577,10 @@ impl Registry {
         let vault = Vault {
             generation: Uuid::new_v4(),
             draft: None,
+            editor: None,
+            editor_session: Uuid::new_v4(),
+            editor_sequence: 0,
+            recovery_conflict: false,
             id,
             name,
             path,
@@ -429,7 +600,7 @@ impl Registry {
 
     pub fn check_generation(&self, id: &str, generation: Uuid) -> AppResult<()> {
         if self.generation(id)? != generation {
-            return Err(AppError::new("stale", "Состояние базы изменилось. Повторите операцию."));
+            return Err(stale());
         }
         Ok(())
     }
@@ -439,7 +610,12 @@ impl Registry {
         if vault.open.is_some() {
             return Err(AppError::invalid("База уже открыта"));
         }
-        Ok((vault.generation, vault.path.clone(), vault.draft.clone()))
+        let draft = match (&vault.draft, &self.recovery) {
+            (Some(draft), _) => Some(draft.clone()),
+            (None, Some(store)) => store.load(id)?,
+            _ => None,
+        };
+        Ok((vault.generation, vault.path.clone(), draft))
     }
 
     pub fn finish_unlock(
@@ -450,29 +626,69 @@ impl Registry {
     ) -> AppResult<VaultSnapshot> {
         self.check_generation(id, generation)?;
         let (open, editor, dirty) = opened;
-        self.install(id, open)?;
-        self.get_mut(id)?.dirty = dirty;
+        let vault = self.get_mut(id)?;
+        let conflict = vault.dirty && crate::fsutil::check_file(&vault.path, &open.source_hash).is_err();
+        vault.draft = None;
+        vault.set_open(open, editor.clone(), dirty, conflict);
+        // Clear an already committed recovery record that survived a crash.
+        if !dirty && editor.is_none() {
+            let _ = self.persist_recovery(id, None);
+        }
         let mut snap = self.snapshot(id)?;
         snap.editor_draft = editor;
         Ok(snap)
     }
 
     pub fn idle_lock(&mut self, editor_id: Option<&str>, editor: Option<&str>) -> AppResult<Vec<VaultInfo>> {
-        for vault in &mut self.vaults {
-            vault.generation = Uuid::new_v4();
+        let mut sealed = Vec::new();
+        for vault in &self.vaults {
             let Some(open) = vault.open.as_ref() else { continue };
-            let text = editor.filter(|_| Some(vault.id.as_str()) == editor_id);
+            let text = if Some(vault.id.as_str()) == editor_id {
+                editor
+            } else {
+                vault.editor.as_deref().map(String::as_str)
+            };
             if vault.dirty || text.is_some() {
-                vault.draft = Some(Draft::seal(open, vault.dirty, text)?);
-                vault.dirty = true;
+                let draft = Draft::seal(&vault.id, open, vault.dirty, text, None)?;
+                sealed.push((
+                    vault.id.clone(),
+                    Some(draft),
+                    text.is_none_or(|text| text.len() <= MAX_EDITOR_BYTES),
+                ));
+            } else {
+                sealed.push((vault.id.clone(), None, true));
             }
-            vault.open = None;
+        }
+        for (id, draft, fits) in sealed {
+            let written = self.recovery.as_ref().is_some_and(|store| match &draft {
+                Some(draft) => fits && store.write(&id, draft).is_ok(),
+                None => store.remove(&id).is_ok(),
+            });
+            let has_recovery = self.has_recovery(&id);
+            let vault = self.get_mut(&id)?;
+            // Lock with the latest encrypted copy in memory if the disk is
+            // unavailable or the form exceeds the durable editor limit.
+            vault.draft = if written { None } else { draft };
+            vault.dirty = vault.draft.is_some() || has_recovery;
+        }
+        for vault in &mut self.vaults {
+            vault.lock_open();
         }
         Ok(self.list())
     }
 
-    pub(crate) fn draft_source_hash(&self, id: &str) -> AppResult<Option<&str>> {
-        Ok(self.get(id)?.draft.as_ref().map(|d| d.source_hash.as_str()))
+    fn has_recovery(&self, id: &str) -> bool {
+        self.recovery.as_ref().is_some_and(|store| store.has(id))
+    }
+
+    pub(crate) fn draft_source_hash(&self, id: &str) -> AppResult<Option<String>> {
+        let vault = self.get(id)?;
+        let draft = match (&vault.draft, &self.recovery) {
+            (Some(draft), _) => Some(draft.clone()),
+            (None, Some(store)) if vault.open.is_none() => store.load(id)?,
+            _ => None,
+        };
+        Ok(draft.map(|draft| draft.source_hash))
     }
 
     pub fn source_hash(&self, id: &str) -> AppResult<Option<&str>> {
@@ -481,19 +697,19 @@ impl Registry {
 
     pub fn lock(&mut self, id: &str) -> AppResult<VaultInfo> {
         let vault = self.get_mut(id)?;
-        vault.generation = Uuid::new_v4();
-        if vault.open.take().is_some() {
+        if vault.open.is_some() {
             vault.dirty = false;
         }
+        vault.lock_open();
         Ok(vault.info())
     }
 
     pub fn lock_all(&mut self) -> Vec<VaultInfo> {
         for vault in &mut self.vaults {
-            vault.generation = Uuid::new_v4();
-            if vault.open.take().is_some() {
+            if vault.open.is_some() {
                 vault.dirty = false;
             }
+            vault.lock_open();
         }
         self.list()
     }
@@ -517,6 +733,8 @@ impl Registry {
             entries,
             recycle_bin_enabled: db.meta.recyclebin_enabled == Some(true),
             editor_draft: None,
+            editor_session: vault.editor_session,
+            recovery_conflict: vault.recovery_conflict,
             recycle_bin_id: bin.map(|b| b.uuid().to_string()),
         })
     }
@@ -866,8 +1084,20 @@ impl Registry {
             vault.generation = Uuid::new_v4();
             vault.version = vault.open.as_ref().map(|o| o.db.config.version.clone());
             vault.dirty = false;
+            vault.recovery_conflict = false;
+            // Keep the pre-save record until the replacement's directory entry
+            // is durable. A restart can reconcile the authenticated target hash.
+            #[cfg(unix)]
+            let synced = File::open(crate::fsutil::parent_dir(&vault.path))
+                .and_then(|dir| dir.sync_all())
+                .is_ok();
+            #[cfg(not(unix))]
+            let synced = true;
+            if synced {
+                let _ = self.persist_recovery(id, None);
+            }
         }
-        Ok(vault.info())
+        Ok(self.get(id)?.info())
     }
 
     pub fn restore_version(&mut self, id: &str, version: Option<DatabaseVersion>) {
@@ -922,6 +1152,10 @@ impl Registry {
         let vault = Vault {
             generation: Uuid::new_v4(),
             draft: None,
+            editor: None,
+            editor_session: Uuid::new_v4(),
+            editor_sequence: 0,
+            recovery_conflict: false,
             id: new_id,
             name,
             path: dest.to_path_buf(),
@@ -1271,6 +1505,10 @@ fn totp_code_from_uri(uri: &str) -> AppResult<TotpCode> {
 }
 
 /// Читает версию формата из заголовка файла — без пароля.
+fn stale() -> AppError {
+    AppError::new("stale", "Состояние базы изменилось. Повторите операцию.")
+}
+
 pub fn read_format(path: &Path) -> AppResult<DatabaseVersion> {
     let mut file = File::open(path)?;
     Ok(Database::get_version(&mut file)?)

@@ -448,7 +448,7 @@ fn apply_download(
     generation: uuid::Uuid,
     outcome: &mut engine::SyncOutcome,
 ) -> AppResult<()> {
-    apply_download_locked(&mut state.registry(), id, generation, outcome)
+    apply_download_locked(&mut state.registry(), id, generation, outcome, state.backup_retention())
 }
 
 fn apply_download_locked(
@@ -456,6 +456,7 @@ fn apply_download_locked(
     id: &str,
     generation: uuid::Uuid,
     outcome: &mut engine::SyncOutcome,
+    backup_retention: usize,
 ) -> AppResult<()> {
     registry.check_generation(id, generation)?;
     if let Some((expected, _)) = &outcome.replacement {
@@ -466,7 +467,7 @@ fn apply_download_locked(
                 "Файл изменился. Откройте базу заново.",
             ));
         }
-        outcome.commit(&registry.path_of(id)?)?;
+        outcome.commit_with_retention(&registry.path_of(id)?, backup_retention)?;
         if let Some(open) = outcome.reopened.take() {
             registry.install(id, open)?;
         } else {
@@ -550,7 +551,7 @@ fn verify_distinct_files(path: &Path, copy: &Path) -> AppResult<()> {
 }
 
 // Для переноса облачной привязки удерживаем оба файловых замка до записи
-// состояния. Это также согласуется с replace_checked, который используется при сохранении базы.
+// состояния. Это также согласуется с проверкой при сохранении базы.
 fn lock_conflict_file(path: &Path, expected: &str) -> AppResult<fs::File> {
     use std::io::Read;
     let mut file = fs::File::open(path)?;
@@ -754,7 +755,7 @@ pub async fn sync_resolve(
         engine::resolve_choice_checked(&client, &snapshot.path, &link, key, use_remote, local, validate).await?;
     let mut registry = state.registry();
     validate_snapshot(&state, &registry, &snapshot)?;
-    apply_download_locked(&mut registry, &vault_id, snapshot.generation, &mut outcome)?;
+    apply_download_locked(&mut registry, &vault_id, snapshot.generation, &mut outcome, state.backup_retention())?;
     finish_status(&state, &vault_id, outcome)
 }
 

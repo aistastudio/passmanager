@@ -8,6 +8,7 @@ pub struct VaultInfo {
     pub name: String,
     pub locked: bool,
     pub dirty: bool,
+    pub volatile_draft: bool,
     pub format: Option<String>,
     /// Можно ли сохранять изменения в этот файл.
     pub can_save: bool,
@@ -61,6 +62,8 @@ pub struct VaultSnapshot {
     pub recycle_bin_enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub editor_draft: Option<String>,
+    pub editor_session: uuid::Uuid,
+    pub recovery_conflict: bool,
     pub recycle_bin_id: Option<String>,
 }
 

@@ -15,6 +15,7 @@ export interface VaultInfo {
   name: string;
   locked: boolean;
   dirty: boolean;
+  volatileDraft?: boolean;
   format: string | null;
   canSave: boolean;
   needsUpgrade: boolean;
@@ -58,6 +59,8 @@ export interface VaultSnapshot {
   recycleBinId: string | null;
   recycleBinEnabled: boolean;
   editorDraft?: string;
+  editorSession?: string;
+  recoveryConflict?: boolean;
 }
 
 export interface TouchIdStatus {

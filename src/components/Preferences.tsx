@@ -1,7 +1,9 @@
 import { backendMessage } from "../../i18n/messages";
 import { t } from "../i18n";
 import { useEffect, useRef, useState, type FormEvent } from "react";
+import { api } from "../lib/api";
 import type { TouchIdStatus, VaultInfo } from "../lib/types";
+import { UpdateSettings } from "./UpdateSettings";
 import { Button } from "./ui/Button";
 import { Dialog } from "./ui/Dialog";
 import { Field, Input } from "./ui/Input";
@@ -10,6 +12,7 @@ const key = "passmanager.preferences.v1";
 const defaults = { autoSave: true, backgroundSync: true, idleMinutes: 10, clipboardSeconds: 20 };
 const idle = [1, 3, 5, 10, 15, 30];
 const clipboard = [5, 10, 20, 30, 60];
+const backups = [1, 3, 5, 10, 20, 50];
 export type Preferences = typeof defaults;
 export type TouchIdChange = { kind: "disable" } | { kind: "enable"; password?: string };
 type ChangeTouchId = (id: string, change: TouchIdChange) => Promise<string | null>;
@@ -51,7 +54,41 @@ export function PreferencesDialog({
 }) {
   const [values, set] = useState(settings);
   const [error, setError] = useState("");
-  function save() {
+  const [backupRetention, setBackupRetention] = useState<number | null>(null);
+  const [savedBackupRetention, setSavedBackupRetention] = useState<number | null>(null);
+  const [backupLoadFailed, setBackupLoadFailed] = useState(false);
+  const [savingBackup, setSavingBackup] = useState(false);
+  const busy = touchIdBusy || savingBackup;
+  const backupChoices = backupRetention === null || backups.includes(backupRetention)
+    ? backups
+    : [...backups, backupRetention].sort((a, b) => a - b);
+
+  useEffect(() => {
+    let active = true;
+    void api.backupRetention().then((retention) => {
+      if (!active) return;
+      setBackupRetention(retention);
+      setSavedBackupRetention(retention);
+    }, () => {
+      if (active) setBackupLoadFailed(true);
+    });
+    return () => { active = false; };
+  }, []);
+
+  async function save() {
+    setError("");
+    if (backupRetention !== null && backupRetention !== savedBackupRetention) {
+      setSavingBackup(true);
+      try {
+        await api.setBackupRetention(backupRetention);
+        setSavedBackupRetention(backupRetention);
+      } catch {
+        setError(t("Не удалось сохранить настройки резервных копий."));
+        return;
+      } finally {
+        setSavingBackup(false);
+      }
+    }
     try {
       localStorage.setItem(key, JSON.stringify(values));
     } catch {
@@ -67,13 +104,13 @@ export function PreferencesDialog({
       title={t("Настройки")}
       description={t("Для всех баз на этом компьютере")}
       onClose={onClose}
-      busy={touchIdBusy}
+      busy={busy}
       footer={
         <>
-          <Button variant="ghost" onClick={onClose} disabled={touchIdBusy}>
+          <Button variant="ghost" onClick={onClose} disabled={busy}>
             {t("Отмена")}
           </Button>
-          <Button variant="primary" onClick={save} disabled={touchIdBusy}>
+          <Button variant="primary" onClick={() => void save()} disabled={busy}>
             {t("Применить")}
           </Button>
         </>
@@ -85,11 +122,11 @@ export function PreferencesDialog({
           <p className="text-xs text-muted-foreground">
             {t("У каждой базы свой мастер-пароль. Его задают при создании файла. Для существующей базы нужен её текущий пароль. Пароль от личного кабинета используется только для облака.")}
           </p>
-          <Button size="sm" onClick={onCreateVault} disabled={touchIdBusy}>
+          <Button size="sm" onClick={onCreateVault} disabled={busy}>
             {t("Создать базу с мастер-паролем")}
           </Button>
         </section>
-        <TouchIdPreferences vaults={vaults} statuses={touchIdStatuses} busy={touchIdBusy} onChange={onChangeTouchId} />
+        <TouchIdPreferences vaults={vaults} statuses={touchIdStatuses} busy={busy} onChange={onChangeTouchId} />
         <label className="flex items-start gap-3">
           <input
             type="checkbox"
@@ -141,6 +178,28 @@ export function PreferencesDialog({
             </label>
           ))}
         </div>
+        <section className="space-y-2 border-t border-border pt-4" aria-labelledby="local-backups-heading">
+          <h3 id="local-backups-heading" className="font-medium">{t("Локальные резервные копии")}</h3>
+          <label className="flex items-center justify-between gap-3">
+            {t("Копий на каждую базу")}
+            <select
+              className="rounded-md border border-input bg-background px-2 py-1.5"
+              value={backupRetention ?? ""}
+              disabled={backupRetention === null || busy}
+              onChange={(event) => setBackupRetention(Number(event.target.value))}
+            >
+              {backupRetention === null && <option value="">—</option>}
+              {backupChoices.map((choice) => <option key={choice} value={choice}>{choice}</option>)}
+            </select>
+          </label>
+          <p className="text-xs text-muted-foreground">
+            {t("Перед заменой файла сохраняется предыдущая зашифрованная версия. Откройте копию из папки .passmanager-backups рядом с базой через «Добавить базу».")}
+          </p>
+          {backupLoadFailed && (
+            <p role="alert" className="text-xs text-destructive">{t("Не удалось загрузить настройки резервных копий.")}</p>
+          )}
+        </section>
+        <UpdateSettings />
         {error && (
           <p role="alert" className="text-destructive">
             {error}

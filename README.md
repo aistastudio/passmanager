@@ -43,6 +43,12 @@ To explore the interface without Rust, run `pnpm dev`. This opens a browser demo
 
 Keep a backup before converting a file. Unlocking with a key file or YubiKey is currently unsupported. Keep your master password safe even if you enable Touch ID. Your cloud account cannot recover it.
 
+## Recovery and updates
+
+After a crash, unlock the vault to resume the last encrypted draft. The last keystrokes may be missing if the write was interrupted. Before replacing a vault, Passmanager keeps its previous encrypted file in `.passmanager-backups/<vault filename>/` beside the original. Settings lets you choose how many versions to keep. The default is 10. Copy a backup to a separate path before opening it.
+
+In releases configured for [signed updates](docs/release.md), select **Settings → App updates → Check for updates**. Save changes and lock all vaults before installing.
+
 ## Self-host
 
 Sync is optional. Docker Compose starts the API, website, account dashboard and admin panel together with PostgreSQL and MinIO. For a local trial, run the following from the repository root.

@@ -14,9 +14,10 @@ interface UnlockPanelProps {
   onUnlock: (password: string) => Promise<string | null>;
   onUnlockTouchId: () => Promise<string | null>;
   onRemove: () => void;
+  onDiscardDraft?: () => void;
 }
 
-export function UnlockPanel({ vault, touchId, onUnlock, onUnlockTouchId, onRemove }: UnlockPanelProps) {
+export function UnlockPanel({ vault, touchId, onUnlock, onUnlockTouchId, onRemove, onDiscardDraft }: UnlockPanelProps) {
   const [password, setPassword] = useState("");
   const [revealed, setRevealed] = useDisclosure();
   const [error, setError] = useState<string | null>(null);
@@ -65,7 +66,9 @@ export function UnlockPanel({ vault, touchId, onUnlock, onUnlockTouchId, onRemov
           </p>
           {vault.dirty && (
             <p className="text-sm text-warning">
-              {t("Есть зашифрованный черновик. Разблокируйте базу и сохраните изменения до выхода.")}
+              {vault.volatileDraft
+                ? t("Последние правки защищены только в памяти. Разблокируйте базу и сохраните их до выхода.")
+                : t("Есть зашифрованный черновик. Разблокируйте базу, чтобы продолжить работу.")}
             </p>
           )}
           {vault.format ? <p className="font-mono text-[11px] text-muted-foreground">{vault.format}</p> : null}
@@ -142,7 +145,12 @@ export function UnlockPanel({ vault, touchId, onUnlock, onUnlockTouchId, onRemov
           </p>
         )}
 
-        <div className="text-center">
+        <div className="flex flex-wrap justify-center gap-1">
+          {vault.dirty && onDiscardDraft && (
+            <Button type="button" variant="ghost" size="sm" disabled={!!busy} onClick={onDiscardDraft}>
+              {t("Удалить черновик")}
+            </Button>
+          )}
           <Button variant="ghost" size="sm" disabled={!!busy} onClick={onRemove} className="text-muted-foreground">
             <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
             {t("Убрать из списка")}

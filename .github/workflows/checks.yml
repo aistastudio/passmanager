@@ -30,6 +30,76 @@ jobs:
       - run: pnpm build
       - run: pnpm --dir admin build
       - run: pnpm test
+      - name: Test release packaging and signature verification
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y minisign
+          node --test scripts/check-desktop-release.mjs
+
+  desktop:
+    name: Desktop tests (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, windows-2025]
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: npm install --global pnpm@12.30.1
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - name: Set up Rust
+        run: |
+          rustup toolchain install 1.94.0 --profile minimal
+          rustup override set 1.94.0
+      - name: Start disposable PostgreSQL on macOS
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          brew install postgresql@17
+          pg_bin="$(brew --prefix postgresql@17)/bin"
+          pg_data="$RUNNER_TEMP/passmanager-postgres"
+          "$pg_bin/initdb" -D "$pg_data" -U passmanager --auth=trust
+          "$pg_bin/pg_ctl" -D "$pg_data" -l "$RUNNER_TEMP/postgres.log" -o "-h 127.0.0.1 -p 55432" -w start
+          "$pg_bin/createdb" -h 127.0.0.1 -p 55432 -U passmanager passmanager_ci
+          echo "DATABASE_URL=postgres://passmanager@127.0.0.1:55432/passmanager_ci" >> "$GITHUB_ENV"
+      - name: Start disposable PostgreSQL on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Set-Service postgresql-x64-17 -StartupType Manual
+          Start-Service postgresql-x64-17
+          $env:PGPASSWORD = 'root'
+          & "$env:PGBIN\createdb.exe" -h 127.0.0.1 -U postgres passmanager_ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "DATABASE_URL=postgres://postgres:root@127.0.0.1:5432/passmanager_ci" >> $env:GITHUB_ENV
+      - name: Test desktop Rust and sync integration
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+      - name: Test native Touch ID provider with temporary software keys
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          xcrun swiftc -parse-as-library -O -module-cache-path "$RUNNER_TEMP/swift-module-cache" \
+            src-tauri/native/TouchID.swift src-tauri/native/TouchIDTests.swift -o "$RUNNER_TEMP/touch-id-tests"
+          "$RUNNER_TEMP/touch-id-tests"
+      - name: Test KeePassXC interoperability
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          brew install --cask keepassxc
+          export PATH="/Applications/KeePassXC.app/Contents/MacOS:$PATH"
+          keepassxc-cli --version
+          cargo test --locked --manifest-path src-tauri/Cargo.toml --test keepassxc_cli -- --ignored
 
   server:
     runs-on: ubuntu-latest

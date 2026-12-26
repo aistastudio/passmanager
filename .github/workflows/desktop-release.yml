@@ -1,0 +1,111 @@
+name: Desktop release
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Bundle (${{ matrix.target }})
+    if: github.event_name == 'workflow_dispatch' || github.repository == 'aistastudio/passmanager'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            bundles: app,dmg
+          - runner: windows-2025
+            target: x86_64-pc-windows-msvc
+            bundles: nsis
+    defaults:
+      run:
+        shell: bash
+    env:
+      APPLE_SIGNING_IDENTITY: '-'
+      CARGO_TARGET_DIR: ${{ github.workspace }}/src-tauri/target
+      PASSMANAGER_UPDATER_PUBLIC_KEY: ${{ github.event_name == 'push' && vars.PASSMANAGER_UPDATER_PUBLIC_KEY || '' }}
+      TARGET: ${{ matrix.target }}
+      BUNDLES: ${{ matrix.bundles }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Configure this release
+        run: node scripts/desktop-release.mjs configure "$RUNNER_TEMP/desktop-release.json"
+      - run: npm install --global pnpm@12.30.1
+      - run: pnpm install --frozen-lockfile
+      - name: Set up Rust
+        run: |
+          rustup toolchain install 1.94.0 --profile minimal --target "$TARGET"
+          rustup override set 1.94.0
+      - name: Build Tauri executable
+        run: pnpm tauri build --config "$RUNNER_TEMP/desktop-release.json" --target "$TARGET" --no-bundle -- --locked
+      - name: Package preview installer
+        if: github.event_name == 'workflow_dispatch'
+        run: pnpm tauri bundle --config "$RUNNER_TEMP/desktop-release.json" --target "$TARGET" --bundles "$BUNDLES"
+      - name: Package installer and sign updater artifacts
+        if: github.event_name == 'push'
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if [[ -z "$TAURI_SIGNING_PRIVATE_KEY" ]]; then
+            echo "::error::Set the TAURI_SIGNING_PRIVATE_KEY Actions secret for tagged releases."
+            exit 1
+          fi
+          pnpm tauri bundle --config "$RUNNER_TEMP/desktop-release.json" --target "$TARGET" --bundles "$BUNDLES"
+      - name: Stage release assets
+        run: node scripts/desktop-release.mjs collect "$TARGET" "$CARGO_TARGET_DIR/$TARGET/release/bundle" release-assets
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: passmanager-${{ matrix.target }}
+          path: release-assets/
+          if-no-files-found: error
+
+  publish:
+    name: Publish to GitHub Releases
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'aistastudio/passmanager'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: passmanager-*
+          path: release-assets
+          merge-multiple: true
+      - name: Verify updater signatures and generate release metadata
+        env:
+          PASSMANAGER_UPDATER_PUBLIC_KEY: ${{ vars.PASSMANAGER_UPDATER_PUBLIC_KEY }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y minisign
+          node scripts/desktop-release.mjs manifest release-assets
+      - name: Publish verified release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" release-assets/* --verify-tag --generate-notes --repo "$GITHUB_REPOSITORY"

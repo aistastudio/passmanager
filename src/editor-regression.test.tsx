@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import App from "./App";
 import { api } from "./lib/api";
@@ -215,7 +215,7 @@ test("manual mode applies changes in memory without writing the file", async () 
   click("Применить");
   await flush();
   expect(save).not.toHaveBeenCalled();
-  expect(screen.getByText("Изменения в памяти. Сохраните базу на диск.")).toBeTruthy();
+  expect(screen.getByText("Изменения в зашифрованном черновике. Сохраните базу на диск.")).toBeTruthy();
   expect((await api.listVaults()).find((item) => item.id === "vault-personal")?.dirty).toBe(true);
 });
 
@@ -254,7 +254,7 @@ test("an old read-only database preserves edits for an explicit saved copy", asy
   click("Применить");
   await flush();
   expect(save).not.toHaveBeenCalled();
-  expect(screen.getByText("Изменения в памяти. Сохраните копию в формате KDBX 4.1.")).toBeTruthy();
+  expect(screen.getByText("Изменения в зашифрованном черновике. Сохраните копию в формате KDBX 4.1.")).toBeTruthy();
   expect(screen.getByRole("button", { name: "Сохранить как KDBX 4.1…" })).toBeTruthy();
 });
 
@@ -318,4 +318,60 @@ test("late password generation keeps the new value masked in an unfocused window
   fireEvent.blur(window);
   await act(async () => deliver());
   expect(screen.getByDisplayValue("test-generated-123").getAttribute("type")).toBe("password");
+});
+
+
+test("editor checkpoints resume after restart and explicit discard clears the recovered form", async () => {
+  const id = "vault-personal";
+  const snapshot = api.vaultSnapshot;
+  vi.spyOn(api, "vaultSnapshot").mockImplementation(async (id) => ({
+    ...(await snapshot(id)), editorSession: "session-before-restart",
+  }));
+  const checkpoint = vi.spyOn(api, "checkpointEditor");
+  await openMail();
+  change("Пароль", "unsent-after-crash");
+  await waitFor(() => expect(checkpoint).toHaveBeenCalledOnce());
+  const [vaultId, session, sequence, serialized] = checkpoint.mock.calls[0]!;
+  expect([vaultId, session, sequence]).toEqual([id, "session-before-restart", 1]);
+  expect(JSON.parse(serialized!).password).toBe("unsent-after-crash");
+  cleanup();
+
+  await api.lockVault(id, true);
+  const unlock = api.unlockVault;
+  vi.spyOn(api, "unlockVault").mockImplementation(async (id, password) => ({
+    ...(await unlock(id, password)), editorSession: "session-after-restart", editorDraft: serialized,
+  }));
+  render(<App />);
+  fireEvent.click(await screen.findByRole("button", { name: "Личное" }));
+  fireEvent.change(screen.getByLabelText("Мастер-пароль"), { target: { value: "demo" } });
+  click("Разблокировать");
+  await screen.findByDisplayValue("unsent-after-crash");
+  click("Отмена");
+  click("Отбросить");
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(checkpoint).toHaveBeenLastCalledWith(id, "session-after-restart", expect.any(Number));
+  expect((await api.entryDetail(id, "e-mail")).password).not.toBe("unsent-after-crash");
+});
+
+test("submitting the editor supersedes an in-flight recovery checkpoint", async () => {
+  const id = "vault-personal";
+  const snapshot = api.vaultSnapshot;
+  vi.spyOn(api, "vaultSnapshot").mockImplementation(async (id) => ({
+    ...(await snapshot(id)), editorSession: "submission-session",
+  }));
+  let finishCheckpoint!: () => void;
+  const checkpoint = vi.spyOn(api, "checkpointEditor").mockImplementationOnce(() =>
+    new Promise((resolve) => { finishCheckpoint = resolve; }),
+  );
+  const update = vi.spyOn(api, "updateEntry");
+  await openMail();
+  change("Название", "Восстановленная почта");
+  await waitFor(() => expect(checkpoint).toHaveBeenCalledOnce());
+  fireEvent.click(within(dialog()).getByRole("button", { name: "Сохранить" }));
+  await waitFor(() => expect(update).toHaveBeenCalledOnce());
+  expect(update.mock.calls[0]?.[0]).toBe(id);
+  expect(update.mock.calls[0]?.[4]).toEqual({ session: "submission-session", sequence: 2 });
+  await act(async () => finishCheckpoint());
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect((await api.entryDetail(id, "e-mail")).title).toBe("Восстановленная почта");
 });

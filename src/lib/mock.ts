@@ -430,7 +430,14 @@ export function createMockApi(): Api {
   const drafts = new Map<string, string>();
   const copy = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
 
+  let retention = 10;
   const mock: Api = {
+    backupRetention: async () => retention,
+    setBackupRetention: async (value) => { retention = value; },
+    checkpointEditor: async () => {},
+    updateInfo: async () => ({ current: "demo", enabled: false }),
+    checkUpdate: async () => null,
+    installUpdate: async () => { throw new Error("Только в приложении"); },
     passwordReport: async () => {
       const rows: (PasswordFinding & { password: string })[] = [];
       const counts = new Map<string, number>();

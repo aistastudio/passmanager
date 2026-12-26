@@ -4,7 +4,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import App from "./App";
 import { api, dialogs } from "./lib/api";
 import { createMockApi } from "./lib/mock";
-import { loadSettings } from "./components/Preferences";
+import { loadSettings, PreferencesDialog } from "./components/Preferences";
 
 beforeEach(() => {
   vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
@@ -103,6 +103,42 @@ test("настройки переживают перезапуск, ручной
     await vi.advanceTimersByTimeAsync(60_001);
   });
   expect(screen.getByLabelText("Мастер-пароль")).toBeTruthy();
+});
+test("глубина локальных резервных копий меняется только после применения настроек", async () => {
+  const setRetention = vi.spyOn(api, "setBackupRetention");
+  function openSettings() {
+    const dialog = render(
+      <PreferencesDialog
+        open
+        settings={loadSettings()}
+        onSave={vi.fn()}
+        onClose={() => dialog.unmount()}
+        onCreateVault={vi.fn()}
+        vaults={[]}
+        touchIdStatuses={{}}
+        touchIdBusy={false}
+        onChangeTouchId={async () => null}
+      />,
+    );
+  }
+  openSettings();
+  await flush();
+  const retention = () => screen.getByLabelText<HTMLSelectElement>("Копий на каждую базу");
+  expect(retention().value).toBe("10");
+  fireEvent.change(retention(), { target: { value: "3" } });
+  click("Отмена");
+  expect(setRetention).not.toHaveBeenCalled();
+
+  openSettings();
+  await flush();
+  fireEvent.change(retention(), { target: { value: "5" } });
+  click("Применить");
+  await flush();
+  expect(setRetention).toHaveBeenCalledWith(5);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  openSettings();
+  await flush();
+  expect(retention().value).toBe("5");
 });
 test("секрет снова скрыт при уходе из окна", async () => {
   await personal();

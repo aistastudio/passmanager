@@ -1,12 +1,15 @@
+mod backups;
 pub mod commands;
 pub mod dto;
 pub mod error;
 pub mod fsutil;
 pub mod password;
+mod recovery;
 pub mod store;
 pub mod sync;
 pub mod totp;
 mod touch_id;
+mod updates;
 pub mod vault;
 mod wallet;
 
@@ -22,11 +25,13 @@ use vault::Registry;
 
 pub struct AppState {
     registry: Mutex<Registry>,
+    backup_retention: Mutex<usize>,
     touch_id: Option<touch_id::TouchId>,
     store_path: Option<PathBuf>,
     sync: Mutex<SyncState>,
     session_access: Mutex<sync::session::SessionAccess>,
     sync_operation: tauri::async_runtime::Mutex<()>,
+    install_operation: tauri::async_runtime::Mutex<()>,
     conflict_tokens: Mutex<sync::conflict::ConflictTokens>,
     status_cache: sync::state::StatusCache,
     sync_path: Option<PathBuf>,
@@ -51,14 +56,17 @@ impl AppState {
         sync_path: Option<PathBuf>,
         credentials: Arc<dyn CredentialStore>,
     ) -> Self {
+        let backup_retention = backups::load_retention(store_path.as_deref());
         let sync = sync_path.as_deref().map(SyncState::load).unwrap_or_default();
         Self {
             registry: Mutex::new(registry),
+            backup_retention: Mutex::new(backup_retention),
             touch_id: None,
             store_path,
             sync: Mutex::new(sync),
             session_access: Default::default(),
             sync_operation: Default::default(),
+            install_operation: Default::default(),
             conflict_tokens: Default::default(),
             status_cache: Default::default(),
             sync_path,
@@ -109,6 +117,12 @@ impl AppState {
 /// команд можно было проверить в интеграционных тестах на тестовом рантайме.
 pub fn with_handlers<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
     builder.invoke_handler(tauri::generate_handler![
+        backups::get_backup_retention,
+        backups::set_backup_retention,
+        commands::checkpoint_editor,
+        updates::update_info,
+        updates::check_update,
+        updates::install_update,
         commands::list_vaults,
         commands::add_vault,
         commands::create_vault,
@@ -262,9 +276,37 @@ fn guarded_macos_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Re
     Menu::with_items(app, &[&application, &file, &edit, &view, &window, &help])
 }
 
+// A second process must never clear another writer's recovery record.
+// Keep the handle alive throughout the process. The OS releases its lock
+// after a crash. Never unlink the file while a competing process may use it.
+struct ProfileLock(std::fs::File);
+
+impl ProfileLock {
+    fn acquire(dir: &std::path::Path) -> Result<Self, std::fs::TryLockError> {
+        std::fs::create_dir_all(dir).map_err(std::fs::TryLockError::Error)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).truncate(false).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options
+                .mode(0o600)
+                .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+        }
+        let lock = Self(
+            options
+                .open(dir.join("profile.lock"))
+                .map_err(std::fs::TryLockError::Error)?,
+        );
+        lock.0.try_lock()?;
+        Ok(lock)
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init());
@@ -275,21 +317,33 @@ pub fn run() {
         }
     });
     with_handlers(builder.setup(|app| {
-        let config_dir = app.path().app_config_dir().ok();
-        let store_path = config_dir.as_ref().map(|dir| dir.join("vaults.json"));
-        let sync_path = config_dir.as_deref().map(sync::commands::state_path);
-
-        let mut registry = Registry::default();
-        if let Some(path) = &store_path {
-            for vault_path in store::load(path) {
-                // Недоступные файлы просто не попадают в список.
-                let _ = registry.add(&vault_path);
+        let directory = app.path().app_config_dir()?;
+        match ProfileLock::acquire(&directory) {
+            Ok(lock) => { app.manage(lock); }
+            Err(error) => {
+                use tauri_plugin_dialog::DialogExt;
+                let message = match error {
+                    std::fs::TryLockError::WouldBlock => "Passmanager уже запущен. Перейдите к открытому окну.\nPassmanager is already running. Switch to its open window.",
+                    _ => "Нет доступа к папке настроек Passmanager.\nCannot access the Passmanager settings folder.",
+                };
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.hide();
+                }
+                let handle = app.handle().clone();
+                app.dialog().message(message).title("Passmanager").show(move |_| handle.exit(1));
+                return Ok(());
             }
+        }
+        let store_path = directory.join("vaults.json");
+        let sync_path = sync::commands::state_path(&directory);
+        let mut registry = Registry::with_recovery(directory.join("recovery"));
+        for vault_path in store::load(&store_path) {
+            let _ = registry.add(&vault_path);
         }
         let mut state = AppState::with_credentials(
             registry,
-            store_path,
-            sync_path,
+            Some(store_path),
+            Some(sync_path),
             Arc::new(KeyringStore::new("dev.passmanager.app.sync")),
         );
         state.touch_id = touch_id::TouchId::system(app.path().app_local_data_dir().ok());
@@ -312,7 +366,7 @@ pub fn run() {
     .expect("error while building tauri application")
     .run(|app, event| {
         if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
-            if !app.state::<AppState>().take_confirmed_exit(code) {
+            if app.try_state::<AppState>().is_some_and(|state| !state.take_confirmed_exit(code)) {
                 api.prevent_exit();
                 request_close(app);
             }
@@ -323,6 +377,20 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_one_process_can_manage_drafts_in_a_profile() {
+        let directory = tempfile::tempdir().unwrap();
+        let other_profile = tempfile::tempdir().unwrap();
+        let first = ProfileLock::acquire(directory.path()).unwrap();
+        assert!(matches!(
+            ProfileLock::acquire(directory.path()),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        assert!(ProfileLock::acquire(other_profile.path()).is_ok());
+        drop(first);
+        assert!(ProfileLock::acquire(directory.path()).is_ok());
+    }
 
     #[test]
     fn exit_requires_one_shot_confirmation_from_quit_command() {

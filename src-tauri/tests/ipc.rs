@@ -13,10 +13,14 @@ use passmanager_lib::AppState;
 use passmanager_lib::vault::Registry;
 
 fn setup() -> WebviewWindow<MockRuntime> {
+    setup_with_state(AppState::new(Registry::default(), None))
+}
+
+fn setup_with_state(state: AppState) -> WebviewWindow<MockRuntime> {
     // Настоящий контекст (а не mock_context): в нём есть ACL из capabilities и манифест
     // команд, сгенерированный tauri-build, поэтому проверяются и права доступа.
     let app = passmanager_lib::with_handlers(mock_builder())
-        .manage(AppState::new(Registry::default(), None))
+        .manage(state)
         .build(tauri::generate_context!())
         .expect("приложение собирается");
     match app.get_webview_window("main") {
@@ -784,4 +788,135 @@ fn wallet_reference_rejects_bad_checksum_missing_words_and_invalid_index() {
     }
     let error = call(&ui, "wallet_addresses", json!({"phrase":"","index":2147483648u32})).unwrap_err();
     assert_eq!(error["code"], "invalid_input");
+}
+
+#[test]
+fn saves_keep_configured_local_encrypted_backups() {
+    use std::fs;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("config/vaults.json");
+    let webview = setup_with_state(AppState::new(Registry::default(), Some(store.clone())));
+    assert_eq!(call(&webview, "get_backup_retention", json!({})).unwrap(), json!(10));
+    call(&webview, "set_backup_retention", json!({"retention": 2})).unwrap();
+    assert_eq!(
+        call(&webview, "set_backup_retention", json!({"retention": 0})).unwrap_err()["code"],
+        "invalid_input"
+    );
+    assert_eq!(call(&webview, "get_backup_retention", json!({})).unwrap(), json!(2));
+
+    let path = dir.path().join("source.kdbx");
+    let vault = call(
+        &webview,
+        "create_vault",
+        json!({"path": path, "password": "backup-test", "name": "Backup"}),
+    )
+    .unwrap();
+    let id = vault["vault"]["id"].as_str().unwrap();
+    let root = vault["root"]["id"].as_str().unwrap();
+    let backups = dir.path().join(".passmanager-backups");
+    let copy = dir.path().join("copy.kdbx");
+    let save_as = json!({"id": id, "path": copy});
+    call(&webview, "save_vault_as", save_as.clone()).unwrap();
+    let copy_bytes = fs::read(&copy).unwrap();
+    assert!(call(&webview, "save_vault_as", save_as).is_err());
+    assert_eq!(fs::read(&copy).unwrap(), copy_bytes);
+    assert!(!backups.exists());
+
+    let mut previous = Vec::new();
+    for name in ["First edit", "Second edit", "Third edit"] {
+        previous.push(fs::read(&path).unwrap());
+        call(
+            &webview,
+            "create_group",
+            json!({"vaultId": id, "parentId": root, "name": name}),
+        )
+        .unwrap();
+        call(&webview, "save_vault", json!({"id": id, "allowUpgrade": false})).unwrap();
+    }
+
+    let paths = fs::read_dir(backups.join("source.kdbx"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "kdbx"))
+        .collect::<Vec<_>>();
+    assert_eq!(paths.len(), 2);
+    let contents = paths.iter().map(fs::read).collect::<Result<Vec<_>, _>>().unwrap();
+    assert!(contents.contains(&previous[1]) && contents.contains(&previous[2]));
+    for backup in paths {
+        assert!(passmanager_lib::vault::open_file(&backup, "backup-test").is_ok());
+    }
+    let restarted = setup_with_state(AppState::new(Registry::default(), Some(store)));
+    assert_eq!(call(&restarted, "get_backup_retention", json!({})).unwrap(), json!(2));
+}
+
+#[test]
+fn restart_recovers_editor_and_entry_mutation_supersedes_late_checkpoints() {
+    use keepass::{config::KdfConfig, db::Database};
+    use passmanager_lib::vault::new_database_config;
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("vault.kdbx");
+    let recovery = temp.path().join("recovery");
+    let mut config = new_database_config();
+    config.kdf_config = KdfConfig::Aes { rounds: 10 };
+    Database::with_config(config)
+        .save(
+            &mut std::fs::File::create(&path).unwrap(),
+            keepass::DatabaseKey::new().with_password("test"),
+        )
+        .unwrap();
+    let ui = setup_with_state(AppState::new(Registry::with_recovery(recovery.clone()), None));
+    let added = call(&ui, "add_vault", json!({"path":path})).unwrap();
+    let id = added["id"].as_str().unwrap();
+    let unlocked = call(&ui, "unlock_vault", json!({"id":id,"password":"test"})).unwrap();
+    let serialized = r#"{"title":"unsubmitted"}"#;
+    call(
+        &ui,
+        "checkpoint_editor",
+        json!({
+            "id":id,"session":unlocked["editorSession"],"sequence":1,"editor":serialized
+        }),
+    )
+    .unwrap();
+    assert!(
+        call(&ui, "vault_snapshot", json!({"id":id}))
+            .unwrap()
+            .get("editorDraft")
+            .is_none()
+    );
+    drop(ui);
+
+    let mut restarted = Registry::with_recovery(recovery.clone());
+    let recovered = restarted.add(&path).unwrap();
+    assert!(recovered.locked && recovered.dirty);
+    let ui = setup_with_state(AppState::new(restarted, None));
+    let unlocked = call(&ui, "unlock_vault", json!({"id":id,"password":"test"})).unwrap();
+    assert_eq!(unlocked["editorDraft"], serialized);
+    let session = &unlocked["editorSession"];
+    call(
+        &ui,
+        "create_entry",
+        json!({
+            "vaultId":id,"groupId":unlocked["root"]["id"],"input":{"title":"applied","password":"secret"},
+            "editorCheckpoint":{"session":session,"sequence":3}
+        }),
+    )
+    .unwrap();
+    let late = call(
+        &ui,
+        "checkpoint_editor",
+        json!({"id":id,"session":session,"sequence":2,"editor":serialized}),
+    )
+    .unwrap_err();
+    assert_eq!(late["code"], "stale");
+    drop(ui);
+
+    let mut restarted = Registry::with_recovery(recovery);
+    assert!(restarted.add(&path).unwrap().dirty);
+    let ui = setup_with_state(AppState::new(restarted, None));
+    let unlocked = call(&ui, "unlock_vault", json!({"id":id,"password":"test"})).unwrap();
+    assert!(unlocked.get("editorDraft").is_none());
+    assert_eq!(unlocked["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(unlocked["entries"][0]["title"], "applied");
 }

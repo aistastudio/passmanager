@@ -45,6 +45,14 @@ import type {
   VaultSyncStatus,
 } from "./lib/types";
 
+const EDITOR_CHECKPOINT_MS = 300;
+
+type EditorRecovery = {
+  id: string;
+  session: string;
+  text?: string;
+};
+
 const isMac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
 
 interface ConfirmState {
@@ -147,7 +155,7 @@ export default function App() {
         if (recovered) draft = JSON.parse(recovered);
         if (submission && !(await submission.catch(() => t("Ошибка применения правок")))) draft = null;
         pending.current = draft;
-        await api.idleLock(draft?.state.vaultId, draft ? JSON.stringify(draft) : undefined);
+        await api.idleLock(draft?.state.vaultId, draft && draftChanged(draft) ? JSON.stringify(draft) : undefined);
         pending.current = null;
         setBlocking(false);
       } catch {
@@ -246,6 +254,13 @@ function AppShell({
   const hitSnapshots = useRef(snapshots);
   const [searching, setSearching] = useState(false);
   const [editor, setEditor] = useState<EditorState | null>(null);
+  const [editorClosing, setEditorClosing] = useState(false);
+  const editorSequence = useRef(0);
+  const desiredCheckpoint = useRef<EditorRecovery | null>(null);
+  const lastCheckpoint = useRef<EditorRecovery | null>(null);
+  const checkpointTimer = useRef<number | null>(null);
+  const checkpointRequest = useRef(false);
+  const checkpointFailed = useRef(false);
   const [groupDialog, setGroupDialog] = useState<GroupDialogState | null>(null);
   const [groupName, setGroupName] = useState("");
   const [confirm, setConfirm] = useState<ConfirmState | null>(null);
@@ -285,6 +300,48 @@ function AppShell({
     },
     [toast],
   );
+
+  const scheduleCheckpoint = useCallback(function schedule() {
+    if (checkpointTimer.current !== null || checkpointRequest.current || expiredSession.current) return;
+    checkpointTimer.current = window.setTimeout(() => {
+      checkpointTimer.current = null;
+      const draft = desiredCheckpoint.current;
+      if (!draft || expiredSession.current) return;
+      desiredCheckpoint.current = null;
+      checkpointRequest.current = true;
+      const sequence = ++editorSequence.current;
+      void api.checkpointEditor(draft.id, draft.session, sequence, draft.text).then(() => {
+        checkpointFailed.current = false;
+      }).catch((cause) => {
+        if (expiredSession.current || (isAppError(cause) && cause.code === "stale")) return;
+        if (!checkpointFailed.current) notifyError(t("Не удалось сохранить черновик редактора"), cause);
+        checkpointFailed.current = true;
+      }).finally(() => {
+        checkpointRequest.current = false;
+        if (desiredCheckpoint.current) schedule();
+      });
+    }, EDITOR_CHECKPOINT_MS);
+  }, [notifyError]);
+
+  const queueCheckpoint = useCallback((draft: EditorDraft) => {
+    const id = draft.state.vaultId;
+    const session = snapshotsRef.current[id]?.editorSession;
+    if (!session || expiredSession.current || submissionRef.current) return;
+    const text = draftChanged(draft) ? JSON.stringify(draft) : undefined;
+    const previous = lastCheckpoint.current;
+    if (previous?.id === id && previous.session === session ? previous.text === text : text === undefined) return;
+    lastCheckpoint.current = { id, session, text };
+    desiredCheckpoint.current = lastCheckpoint.current;
+    scheduleCheckpoint();
+  }, [scheduleCheckpoint]);
+
+  const cancelCheckpoint = useCallback(() => {
+    if (checkpointTimer.current !== null) window.clearTimeout(checkpointTimer.current);
+    checkpointTimer.current = null;
+    desiredCheckpoint.current = null;
+    lastCheckpoint.current = null;
+  }, []);
+  useEffect(() => cancelCheckpoint, [cancelCheckpoint]);
 
   // IPC уже применил изменение. Ошибка чтения снимка не должна допускать
   // повтор мутации (особенно удаления из корзины) или отменять запись на диск.
@@ -845,6 +902,10 @@ function AppShell({
     (id: string, allowUpgrade = false, changeTitle?: string): Promise<void> => {
       const vault = vaults.find((item) => item.id === id);
       if (!vault || vault.locked) return Promise.resolve();
+      if (snapshotsRef.current[id]?.recoveryConflict) {
+        toast.push({ variant: "info", title: t("Исходный файл изменился или недоступен. Сохраните восстановленные изменения в отдельную копию.") });
+        return Promise.resolve();
+      }
       setSaving(true);
       const previous = saveQueue.current;
       const task = (async () => {
@@ -913,15 +974,15 @@ function AppShell({
   const persistChange = useCallback(
     async (id: string, title: string) => {
       const vault = vaults.find((item) => item.id === id);
-      if (settings.autoSave && vault?.canSave) {
+      if (settings.autoSave && vault?.canSave && !snapshotsRef.current[id]?.recoveryConflict) {
         await save(id, false, title);
       } else {
         toast.push({
           variant: "info",
           title,
           description: vault?.canSave
-            ? t("Изменения в памяти. Сохраните базу на диск.")
-            : t("Изменения в памяти. Сохраните копию в формате KDBX 4.1."),
+            ? t("Изменения в зашифрованном черновике. Сохраните базу на диск.")
+            : t("Изменения в зашифрованном черновике. Сохраните копию в формате KDBX 4.1."),
         });
       }
     },
@@ -1059,7 +1120,7 @@ function AppShell({
       toast.push({ variant: "success", title: t("База открыта") });
       return null;
     } catch (cause) {
-      if (!withTouchId) return isAppError(cause) ? cause.message : errorMessage(cause);
+      if (!withTouchId || (isAppError(cause) && cause.code === "recovery_failed")) return errorMessage(cause);
       if (!expiredSession.current) void refreshTouchId();
       return touchIdUnlockMessage(cause);
     } finally {
@@ -1169,11 +1230,43 @@ function AppShell({
     [selection, detail, updatingEntry],
   );
 
+  const closeEditor = useCallback(() => {
+    if (!editor || submissionRef.current) return;
+    cancelCheckpoint();
+    const id = editor.vaultId;
+    const session = snapshotsRef.current[id]?.editorSession;
+    const close = () => {
+      setEditor(null);
+      setRestored(null);
+    };
+    if (!session) {
+      close();
+      return;
+    }
+    setEditorClosing(true);
+    const task = api.checkpointEditor(id, session, ++editorSequence.current).then(() => {
+      close();
+      return null;
+    }).catch((cause) => {
+      notifyError(t("Не удалось удалить черновик редактора"), cause);
+      return errorMessage(cause);
+    });
+    submissionRef.current = task;
+    void task.then((failure) => {
+      submissionRef.current = null;
+      setEditorClosing(false);
+      if (failure && draftRef.current) queueCheckpoint(draftRef.current);
+    });
+  }, [editor, cancelCheckpoint, notifyError, queueCheckpoint]);
+
   const submitEditor = useCallback(
     (input: EntryInput, groupId: string): Promise<string | null> => {
       if (!editor) return Promise.resolve(t("Редактор закрыт"));
       if (submissionRef.current) return submissionRef.current;
       const { vaultId } = editor;
+      cancelCheckpoint();
+      const session = snapshotsRef.current[vaultId]?.editorSession;
+      const checkpoint = session ? [{ session, sequence: ++editorSequence.current }] as const : [] as const;
       // После удаления доступа номера полей KDBX меняются. Переводим id
       // активной строки формы в её номер в записываемой версии базы.
       const draft = draftRef.current;
@@ -1186,12 +1279,13 @@ function AppShell({
         try {
           changed =
             editor.mode === "create"
-              ? await api.createEntry(vaultId, groupId, input)
+              ? await api.createEntry(vaultId, groupId, input, ...checkpoint)
               : await api.updateEntry(
                   vaultId,
                   editor.entry.id,
                   input,
                   groupId !== editor.entry.groupId ? groupId : undefined,
+                  ...checkpoint,
                 );
         } catch (cause) {
           return errorMessage(cause);
@@ -1211,12 +1305,13 @@ function AppShell({
         return null;
       })();
       submissionRef.current = task;
-      void task.finally(() => {
+      void task.then((failure) => {
         if (submissionRef.current === task) submissionRef.current = null;
+        if (failure && draftRef.current) queueCheckpoint(draftRef.current);
       });
       return task;
     },
-    [editor, snapshots, reload, selectVault, notifyError, persistChange],
+    [editor, snapshots, reload, selectVault, persistChange, cancelCheckpoint, queueCheckpoint],
   );
 
   const requestDeleteEntry = useCallback(() => {
@@ -1497,7 +1592,7 @@ function AppShell({
     const epoch = closeEpoch.current;
     void (async () => {
       try {
-        const dirty = (await api.listVaults()).some((vault) => vault.dirty);
+        const dirty = (await api.listVaults()).some((vault) => !vault.locked && vault.dirty);
         if (expiredSession.current || epoch !== closeEpoch.current) return;
         if (submissionRef.current || saveQueue.current || backgroundRef.current || syncingRef.current.size) {
           toast.push({ variant: "info", title: t("Дождитесь завершения сохранения") });
@@ -1507,12 +1602,16 @@ function AppShell({
           setConfirm({
             title: t("Закрыть приложение?"),
             description:
-              t("Есть несохранённые изменения в редакторе или базах. Вернитесь к работе, чтобы сохранить их, или подтвердите выход без сохранения."),
+              t("Есть несохранённые изменения в редакторе или открытых базах. Вернитесь к работе, чтобы сохранить их, или подтвердите выход с удалением этих черновиков."),
             confirmLabel: t("Закрыть без сохранения"),
             destructive: true,
-            action: () => api.quit(),
+            action: () => {
+              cancelCheckpoint();
+              return api.quit(true);
+            },
           });
         } else {
+          cancelCheckpoint();
           await api.quit();
         }
       } catch (cause) {
@@ -1734,23 +1833,29 @@ function AppShell({
           )}
           {vaults
             .filter((v) => v.dirty && (isSearching || v.id !== activeVault?.id))
-            .map((v) => (
-              <div
+            .map((v) => {
+              const canSave = v.canSave && !snapshots[v.id]?.recoveryConflict;
+              return <div
                 key={v.id}
                 className="flex items-center justify-between gap-2 border-b border-border bg-warning/10 px-3 py-1 text-xs"
               >
                 <span className="truncate">
-                  {v.name} · {v.locked ? t("черновик до выхода из приложения") : t("изменения не сохранены на диск")}
+                  {v.name} · {v.locked ? t("зашифрованный черновик") : t("изменения не сохранены на диск")}
                 </span>
                 <Button
                   size="sm"
                   disabled={saving}
-                  onClick={() => (v.locked ? selectVault(v.id) : void (v.canSave ? save(v.id) : saveAs(v.id)))}
+                  onClick={() => (v.locked ? selectVault(v.id) : void (canSave ? save(v.id) : saveAs(v.id)))}
                 >
-                  {v.locked ? t("Разблокировать") : v.canSave ? t("Сохранить базу") : t("Сохранить копию")}
+                  {v.locked ? t("Разблокировать") : canSave ? t("Сохранить базу") : t("Сохранить копию")}
                 </Button>
-              </div>
-            ))}
+              </div>;
+            })}
+          {activeSnapshot?.recoveryConflict && (
+            <p role="status" className="border-b border-border bg-warning/10 px-3 py-2 text-xs">
+              {t("Исходный файл изменился или недоступен. Сохраните восстановленные изменения в отдельную копию.")}
+            </p>
+          )}
           {!isSearching && activeVault && !activeVault.locked ? (
             <div className="flex h-11 shrink-0 items-center gap-2 border-b border-border bg-background px-3">
               <LockOpen className="h-4 w-4 shrink-0 text-primary" aria-hidden="true" />
@@ -1784,7 +1889,7 @@ function AppShell({
                     variant={activeVault.dirty ? "primary" : "secondary"}
                     size="sm"
                     onClick={() => void save(activeVault.id)}
-                    disabled={saving || !activeVault.dirty}
+                    disabled={saving || !activeVault.dirty || activeSnapshot?.recoveryConflict}
                     aria-busy={saving}
                     title={isMac ? t("Сохранить (⌘S)") : t("Сохранить (Ctrl+S)")}
                   >
@@ -1833,6 +1938,13 @@ function AppShell({
                 onUnlock={(password) => unlockVault(activeVault.id, password)}
                 onUnlockTouchId={() => unlockVault(activeVault.id)}
                 onRemove={() => requestRemoveVault(activeVault.id)}
+                onDiscardDraft={() => setConfirm({
+                  title: t("Удалить зашифрованный черновик?"),
+                  description: t("Несохранённые изменения в черновике будут удалены."),
+                  confirmLabel: t("Удалить черновик"),
+                  destructive: true,
+                  action: async () => { await lock(activeVault.id, true); },
+                })}
               />
             ) : !anyUnlocked ? (
               <NoUnlocked vaults={vaults} onSelect={selectVault} />
@@ -1900,10 +2012,9 @@ function AppShell({
           autoSave={settings.autoSave}
           canSave={vaults.find((vault) => vault.id === editor.vaultId)?.canSave ?? false}
           groups={editor ? (snapshots[editor.vaultId]?.root ?? null) : null}
-          onClose={() => {
-            setEditor(null);
-            setRestored(null);
-          }}
+          closing={editorClosing}
+          onDraftChange={queueCheckpoint}
+          onClose={closeEditor}
           onSubmit={submitEditor}
         />
       )}

@@ -29,7 +29,15 @@ import type {
   WalletAddress,
 } from "./types";
 
+type EditorCheckpoint = { session: string; sequence: number };
+
 export interface Api {
+  backupRetention(): Promise<number>;
+  setBackupRetention(retention: number): Promise<void>;
+  checkpointEditor(id: string, session: string, sequence: number, editor?: string): Promise<void>;
+  updateInfo(): Promise<{ current: string; enabled: boolean }>;
+  checkUpdate(): Promise<string | null>;
+  installUpdate(version: string): Promise<void>;
   listVaults(): Promise<VaultInfo[]>;
   addVault(path: string): Promise<VaultInfo>;
   createVault(path: string, password: string, name: string): Promise<VaultSnapshot>;
@@ -55,8 +63,8 @@ export interface Api {
     expected: AccessMatch | null,
   ): Promise<void>;
   entryDetail(vaultId: string, entryId: string): Promise<EntryDetail>;
-  createEntry(vaultId: string, groupId: string, input: EntryInput): Promise<EntryDetail>;
-  updateEntry(vaultId: string, entryId: string, input: EntryInput, groupId?: string): Promise<EntryDetail>;
+  createEntry(vaultId: string, groupId: string, input: EntryInput, editorCheckpoint?: EditorCheckpoint): Promise<EntryDetail>;
+  updateEntry(vaultId: string, entryId: string, input: EntryInput, groupId?: string, editorCheckpoint?: EditorCheckpoint): Promise<EntryDetail>;
   deleteEntry(vaultId: string, entryId: string): Promise<void>;
   moveEntry(vaultId: string, entryId: string, groupId: string): Promise<EntryDetail>;
   restoreEntry(vaultId: string, entryId: string, index: number): Promise<EntryDetail>;
@@ -77,7 +85,7 @@ export interface Api {
   generatePassword(options: PasswordOptions): Promise<string>;
   copySecret(text: string, clearAfterSecs?: number): Promise<void>;
   openUrl(url: string): Promise<void>;
-  quit(): Promise<void>;
+  quit(discardChanges?: boolean): Promise<void>;
   syncConfig(): Promise<SyncConfigInfo>;
   syncSetServer(url: string): Promise<SyncConfigInfo>;
   syncServerConfig(): Promise<SyncServerConfig>;
@@ -116,6 +124,12 @@ export interface Api {
 }
 
 const tauriApi: Api = {
+  backupRetention: () => invoke<number>("get_backup_retention"),
+  setBackupRetention: (retention) => invoke<void>("set_backup_retention", { retention }),
+  checkpointEditor: (id, session, sequence, editor) => invoke<void>("checkpoint_editor", { id, session, sequence, editor }),
+  updateInfo: () => invoke("update_info"),
+  checkUpdate: () => invoke("check_update"),
+  installUpdate: (version) => invoke("install_update", { version }),
   listVaults: () => invoke<VaultInfo[]>("list_vaults"),
   addVault: (path) => invoke<VaultInfo>("add_vault", { path }),
   createVault: (path, password, name) => invoke<VaultSnapshot>("create_vault", { path, password, name }),
@@ -135,9 +149,10 @@ const tauriApi: Api = {
   copyEntryField: (vaultId, entryId, accessId, field, clearAfterSecs, expected) =>
     invoke<void>("copy_entry_field", { vaultId, entryId, accessId, field, clearAfterSecs, expected }),
   entryDetail: (vaultId, entryId) => invoke<EntryDetail>("entry_detail", { vaultId, entryId }),
-  createEntry: (vaultId, groupId, input) => invoke<EntryDetail>("create_entry", { vaultId, groupId, input }),
-  updateEntry: (vaultId, entryId, input, groupId) =>
-    invoke<EntryDetail>("update_entry", { vaultId, entryId, input, groupId }),
+  createEntry: (vaultId, groupId, input, editorCheckpoint) =>
+    invoke<EntryDetail>("create_entry", { vaultId, groupId, input, ...(editorCheckpoint && { editorCheckpoint }) }),
+  updateEntry: (vaultId, entryId, input, groupId, editorCheckpoint) =>
+    invoke<EntryDetail>("update_entry", { vaultId, entryId, input, groupId, ...(editorCheckpoint && { editorCheckpoint }) }),
   deleteEntry: (vaultId, entryId) => invoke<void>("delete_entry", { vaultId, entryId }),
   moveEntry: (vaultId, entryId, groupId) => invoke<EntryDetail>("move_entry", { vaultId, entryId, groupId }),
   restoreEntry: (vaultId, entryId, index) => invoke<EntryDetail>("restore_entry", { vaultId, entryId, index }),
@@ -159,7 +174,7 @@ const tauriApi: Api = {
   generatePassword: (options) => invoke<string>("generate_password", { options }),
   copySecret: (text, clearAfterSecs) => invoke<void>("copy_secret", { text, clearAfterSecs }),
   openUrl: (url) => invoke<void>("open_url", { url }),
-  quit: () => invoke<void>("quit_app"),
+  quit: (discardChanges) => invoke<void>("quit_app", discardChanges ? { discardChanges } : undefined),
   syncConfig: () => invoke<SyncConfigInfo>("sync_config"),
   syncSetServer: (url) => invoke<SyncConfigInfo>("sync_set_server", { url }),
   syncServerConfig: () => invoke<SyncServerConfig>("sync_server_config"),

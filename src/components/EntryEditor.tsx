@@ -85,6 +85,8 @@ interface EntryEditorProps {
   groups: GroupDto | null;
   autoSave: boolean;
   canSave: boolean;
+  closing?: boolean;
+  onDraftChange?: (draft: EditorDraft) => void;
   onClose: () => void;
   /** Возвращает текст ошибки или null при успехе. */
   onSubmit: (input: EntryInput, groupId: string) => Promise<string | null>;
@@ -251,7 +253,10 @@ export function EntryEditor({
   draftRef,
   autoSave,
   canSave,
+  closing = false,
+  onDraftChange,
 }: EntryEditorProps) {
+  const [loadedState, setLoadedState] = useState<EditorState | null>(null);
   const [title, setTitle] = useState("");
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
@@ -308,32 +313,24 @@ export function EntryEditor({
     setKind(initial.kind);
     setGroupId(initial.groupId);
     setDiscardPrompt(false);
+    setLoadedState(state);
   }, [state, restored]);
 
   useLayoutEffect(() => {
-    draftRef.current = state
-      ? {
-          state,
-          title,
-          username,
-          password,
-          url,
-          notes,
-          totp,
-          tagsText,
-          expiryDate,
-          kind,
-          typedValues,
-          customFields,
-          groupId,
-          device,
-          activeAccount,
-        }
-      : null;
+    if (!state || loadedState !== state) return;
+    const draft: EditorDraft = {
+      state, title, username, password, url, notes, totp, tagsText, expiryDate,
+      kind, typedValues, customFields, groupId, device, activeAccount,
+    };
+    draftRef.current = draft;
+    onDraftChange?.(draft);
     return () => {
       draftRef.current = null;
     };
-  });
+  }, [
+    state, loadedState, title, username, password, url, notes, totp, tagsText, expiryDate,
+    kind, typedValues, customFields, groupId, device, activeAccount, draftRef, onDraftChange,
+  ]);
 
   if (!state) return null;
 
@@ -344,7 +341,7 @@ export function EntryEditor({
   const typedFieldsForKind = fieldsForKind(kind);
   const seedWords = (typedValues[SEED_PHRASE_KEY] ?? "").split(/\s+/).filter(Boolean).length;
   const requestClose = () => {
-    if (submitting.current || reading) return;
+    if (submitting.current || reading || closing) return;
     if (discardPrompt) setDiscardPrompt(false);
     else if (draftChanged(draftRef.current)) setDiscardPrompt(true);
     else onClose();
@@ -567,7 +564,7 @@ export function EntryEditor({
     <Dialog
       open
       onClose={requestClose}
-      busy={busy || reading}
+      busy={busy || reading || closing}
       size="lg"
       title={isEdit ? t("Изменить запись") : t("Новая запись")}
       description={
@@ -581,15 +578,15 @@ export function EntryEditor({
         <>
           {discardPrompt ? (
             <>
-              <Button variant="ghost" onClick={() => setDiscardPrompt(false)}>
+              <Button variant="ghost" disabled={closing} onClick={() => setDiscardPrompt(false)}>
                 {t("Продолжить редактирование")}
               </Button>
-              <Button variant="destructive" onClick={onClose}>
+              <Button variant="destructive" disabled={closing} onClick={onClose}>
                 {t("Отбросить")}
               </Button>
             </>
           ) : (
-            <Button variant="ghost" onClick={requestClose} disabled={busy}>
+            <Button variant="ghost" onClick={requestClose} disabled={busy || closing}>
               {t("Отмена")}
             </Button>
           )}
@@ -597,15 +594,15 @@ export function EntryEditor({
             type="submit"
             form="entry-form"
             variant="primary"
-            disabled={busy || reading || Boolean(switchTo)}
-            aria-busy={busy || reading}
+            disabled={busy || reading || closing || Boolean(switchTo)}
+            aria-busy={busy || reading || closing}
           >
             {busy ? t("Сохраняем…") : isEdit ? (autoSave && canSave ? t("Сохранить") : t("Применить")) : t("Создать")}
           </Button>
         </>
       }
     >
-      <form id="entry-form" onSubmit={(event) => void submit(event)} className="space-y-4" noValidate inert={busy}>
+      <form id="entry-form" onSubmit={(event) => void submit(event)} className="space-y-4" noValidate inert={busy || closing}>
         {errors.form ? (
           <p role="alert" className="rounded-md bg-destructive/10 px-3 py-2 text-xs text-destructive">
             {errors.form}

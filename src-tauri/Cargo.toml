@@ -1,6 +1,6 @@
 [package]
 name = "passmanager"
-version = "0.1.0"
+version = "0.7.0"
 license = "MIT"
 description = "Passmanager — менеджер паролей для файлов .kdbx"
 authors = ["Passmanager contributors"]
@@ -47,6 +47,10 @@ percent-encoding = "2"
 passmanager-sync-protocol = { path = "../sync-protocol" }
 # Токен устройства и ключ шифрования названий — в системном хранилище ключей.
 keyring = "4"
+tauri-plugin-updater = "2.14.1"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "process"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3.7"

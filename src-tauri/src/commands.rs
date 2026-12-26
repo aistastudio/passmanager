@@ -5,7 +5,7 @@ use std::time::Duration;
 use tauri::{AppHandle, State};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_opener::OpenerExt;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::AppState;
 use crate::dto::{
@@ -54,16 +54,16 @@ pub fn unlock_vault(state: State<'_, AppState>, id: String, password: String) ->
 #[tauri::command(async)]
 pub fn lock_vault(state: State<'_, AppState>, id: String, discard_changes: Option<bool>) -> AppResult<VaultInfo> {
     let mut registry = state.registry();
-    if discard_changes != Some(true)
-        && registry
-            .list()
-            .iter()
-            .any(|vault| vault.id == id && !vault.locked && vault.dirty)
-    {
+    if discard_changes != Some(true) && registry.source_hash(&id)?.is_some() && registry.is_dirty(&id) {
         return Err(AppError::new("dirty", "Сначала сохраните изменения базы"));
     }
+
     state.cancel_biometric(Some(&id));
-    registry.lock(&id)
+    if discard_changes == Some(true) {
+        registry.discard_recovery(&id)
+    } else {
+        registry.lock(&id)
+    }
 }
 
 #[tauri::command(async)]
@@ -82,11 +82,28 @@ pub fn idle_lock(
 #[tauri::command(async)]
 pub fn lock_all_vaults(state: State<'_, AppState>, discard_changes: Option<bool>) -> AppResult<Vec<VaultInfo>> {
     let mut registry = state.registry();
-    if discard_changes != Some(true) && registry.list().iter().any(|vault| !vault.locked && vault.dirty) {
+    if discard_changes != Some(true) && registry.has_open_changes() {
         return Err(AppError::new("dirty", "Сначала сохраните изменения открытых баз"));
     }
     state.cancel_biometric(None);
-    Ok(registry.lock_all())
+    if discard_changes == Some(true) {
+        registry.discard_open_recovery()
+    } else {
+        Ok(registry.lock_all())
+    }
+}
+
+#[tauri::command(async)]
+pub fn checkpoint_editor(
+    state: State<'_, AppState>,
+    id: String,
+    session: uuid::Uuid,
+    sequence: u64,
+    editor: Option<String>,
+) -> AppResult<()> {
+    state
+        .registry()
+        .checkpoint_editor(&id, session, sequence, editor.map(Zeroizing::new))
 }
 
 #[tauri::command(async)]
@@ -105,8 +122,11 @@ pub fn create_entry(
     vault_id: String,
     group_id: String,
     input: EntryInput,
+    editor_checkpoint: Option<vault::EditorCheckpoint>,
 ) -> AppResult<EntryDetail> {
-    state.registry().create_entry(&vault_id, &group_id, &input)
+    state.registry().mutate(&vault_id, editor_checkpoint, |registry| {
+        registry.create_entry(&vault_id, &group_id, &input)
+    })
 }
 
 #[tauri::command(async)]
@@ -116,20 +136,25 @@ pub fn update_entry(
     entry_id: String,
     group_id: Option<String>,
     input: EntryInput,
+    editor_checkpoint: Option<vault::EditorCheckpoint>,
 ) -> AppResult<EntryDetail> {
-    state
-        .registry()
-        .update_and_move(&vault_id, &entry_id, &input, group_id.as_deref())
+    state.registry().mutate(&vault_id, editor_checkpoint, |registry| {
+        registry.update_and_move(&vault_id, &entry_id, &input, group_id.as_deref())
+    })
 }
 
 #[tauri::command(async)]
 pub fn set_favorite(state: State<'_, AppState>, vault_id: String, entry_id: String, favorite: bool) -> AppResult<()> {
-    state.registry().set_favorite(&vault_id, &entry_id, favorite)
+    state.registry().mutate(&vault_id, None, |registry| {
+        registry.set_favorite(&vault_id, &entry_id, favorite)
+    })
 }
 
 #[tauri::command(async)]
 pub fn delete_entry(state: State<'_, AppState>, vault_id: String, entry_id: String) -> AppResult<()> {
-    state.registry().delete_entry(&vault_id, &entry_id)
+    state
+        .registry()
+        .mutate(&vault_id, None, |registry| registry.delete_entry(&vault_id, &entry_id))
 }
 
 #[tauri::command(async)]
@@ -139,7 +164,9 @@ pub fn move_entry(
     entry_id: String,
     group_id: String,
 ) -> AppResult<EntryDetail> {
-    state.registry().move_entry(&vault_id, &entry_id, &group_id)
+    state.registry().mutate(&vault_id, None, |registry| {
+        registry.move_entry(&vault_id, &entry_id, &group_id)
+    })
 }
 
 #[tauri::command(async)]
@@ -149,7 +176,9 @@ pub fn restore_entry(
     entry_id: String,
     index: usize,
 ) -> AppResult<EntryDetail> {
-    state.registry().restore_entry(&vault_id, &entry_id, index)
+    state.registry().mutate(&vault_id, None, |registry| {
+        registry.restore_entry(&vault_id, &entry_id, index)
+    })
 }
 
 #[tauri::command(async)]
@@ -159,7 +188,9 @@ pub fn create_group(
     parent_id: String,
     name: String,
 ) -> AppResult<VaultSnapshot> {
-    state.registry().create_group(&vault_id, &parent_id, &name)
+    state.registry().mutate(&vault_id, None, |registry| {
+        registry.create_group(&vault_id, &parent_id, &name)
+    })
 }
 
 #[tauri::command(async)]
@@ -169,7 +200,9 @@ pub fn rename_group(
     group_id: String,
     name: String,
 ) -> AppResult<VaultSnapshot> {
-    state.registry().rename_group(&vault_id, &group_id, &name)
+    state.registry().mutate(&vault_id, None, |registry| {
+        registry.rename_group(&vault_id, &group_id, &name)
+    })
 }
 
 #[tauri::command(async)]
@@ -179,22 +212,30 @@ pub fn restore_group(
     group_id: String,
     parent_id: String,
 ) -> AppResult<VaultSnapshot> {
-    state.registry().restore_group(&vault_id, &group_id, &parent_id)
+    state.registry().mutate(&vault_id, None, |registry| {
+        registry.restore_group(&vault_id, &group_id, &parent_id)
+    })
 }
 
 #[tauri::command(async)]
 pub fn delete_group(state: State<'_, AppState>, vault_id: String, group_id: String) -> AppResult<VaultSnapshot> {
-    state.registry().delete_group(&vault_id, &group_id)
+    state
+        .registry()
+        .mutate(&vault_id, None, |registry| registry.delete_group(&vault_id, &group_id))
 }
 
 #[tauri::command(async)]
 pub fn save_vault(state: State<'_, AppState>, id: String, allow_upgrade: bool) -> AppResult<VaultInfo> {
     let mut registry = state.registry();
     let prepared = registry.prepare_save(&id, allow_upgrade)?;
-    let hash = registry.source_hash(&id)?.ok_or_else(AppError::locked)?;
-
-    match crate::fsutil::replace_checked(&prepared.path, &prepared.data, hash) {
-        Ok(()) => registry.mark_saved_hash(&id, prepared.revision, crate::sync::sha256_hex(&prepared.data)),
+    let saved_hash = crate::sync::sha256_hex(&prepared.data);
+    let write = (|| {
+        registry.checkpoint_before_save(&id, &saved_hash)?;
+        let hash = registry.source_hash(&id)?.ok_or_else(AppError::locked)?;
+        crate::fsutil::replace_vault_checked(&prepared.path, &prepared.data, hash, state.backup_retention())
+    })();
+    match write {
+        Ok(_) => registry.mark_saved_hash(&id, prepared.revision, saved_hash),
         Err(error) => {
             registry.restore_version(&id, prepared.previous_version);
             Err(error)
@@ -260,8 +301,9 @@ pub fn add_attachment(
     entry_id: String,
     path: String,
 ) -> AppResult<EntryDetail> {
-    let mut registry = state.registry();
-    registry.add_attachment(&vault_id, &entry_id, Path::new(&path))
+    state.registry().mutate(&vault_id, None, |registry| {
+        registry.add_attachment(&vault_id, &entry_id, Path::new(&path))
+    })
 }
 
 #[tauri::command(async)]
@@ -284,7 +326,9 @@ pub fn remove_attachment(
     entry_id: String,
     name: String,
 ) -> AppResult<EntryDetail> {
-    state.registry().remove_attachment(&vault_id, &entry_id, &name)
+    state.registry().mutate(&vault_id, None, |registry| {
+        registry.remove_attachment(&vault_id, &entry_id, &name)
+    })
 }
 
 #[tauri::command(async)]
@@ -372,9 +416,24 @@ pub fn create_vault(
 
 /// Завершает приложение (после подтверждения о несохранённых изменениях).
 #[tauri::command(async)]
-pub fn quit_app<R: tauri::Runtime>(app: AppHandle<R>, state: State<'_, AppState>) {
+pub fn quit_app<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    discard_changes: Option<bool>,
+) -> AppResult<()> {
+    state.cancel_biometric(None);
+    {
+        let mut registry = state.registry();
+        registry.check_volatile_drafts()?;
+        if discard_changes == Some(true) {
+            registry.discard_open_recovery()?;
+        } else {
+            registry.prepare_clean_exit()?;
+        }
+    }
     state.confirm_exit();
     app.exit(0);
+    Ok(())
 }
 
 /// Приводит путь назначения к абсолютному: файл может ещё не существовать,

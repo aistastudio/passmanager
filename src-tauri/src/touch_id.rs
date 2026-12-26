@@ -220,7 +220,9 @@ impl AppState {
     // Вызывать под блокировкой реестра, чтобы ожидающая операция не
     // установила сеанс или привязку после удаления базы.
     pub(crate) fn forget_biometric(&self, id: &str) -> AppResult<()> {
-        let Some(device) = &self.touch_id else { return Ok(()) };
+        let Some(device) = &self.touch_id else {
+            return Ok(());
+        };
         device.cancel(Some(id));
         if device.entry(id)?.is_none() {
             return Ok(());
@@ -281,21 +283,21 @@ pub(crate) async fn enable_touch_id(
     let (generation, path, source_hash, key) = {
         let registry = state.registry();
         attempt.while_active(|| Ok(()))?;
-        let hash = registry.source_hash(&id)?.or(registry.draft_source_hash(&id)?);
+        let hash = match registry.source_hash(&id)? {
+            Some(hash) => Some(hash.to_owned()),
+            None => registry.draft_source_hash(&id)?,
+        };
         let key = match password {
-            Some(value) if value.is_empty() => return Err(AppError::invalid("Введите мастер-пароль базы.")),
+            Some(value) if value.is_empty() => {
+                return Err(AppError::invalid("Введите мастер-пароль базы."));
+            }
             Some(value) => vault::VaultKey::from_secret(value),
             None => registry.key_of(&id).ok_or_else(AppError::locked)?,
         };
         if device.entry(&id)?.is_some() {
             return Err(AppError::invalid("Сначала отключите прежнюю привязку Touch ID."));
         }
-        (
-            registry.generation(&id)?,
-            registry.path_of(&id)?,
-            hash.map(str::to_owned),
-            key,
-        )
+        (registry.generation(&id)?, registry.path_of(&id)?, hash, key)
     };
 
     // Проверяем файл до показа системного диалога. Для закрытой базы не

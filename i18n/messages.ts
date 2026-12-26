@@ -2,6 +2,15 @@ import { getLanguage } from "./language";
 
 // Native and server errors share codes across distinct messages. Keep the wire format unchanged.
 const errors: Record<string, string> = {
+  "Черновик доступен только в памяти. Перед выходом разблокируйте базу и сохраните правки или удалите черновик.": "A draft is only available in memory. Unlock the vault and save the changes or discard the draft before quitting.",
+  "Не удалось получить или проверить обновление.": "Could not retrieve or verify the update.",
+  "Перед установкой сохраните изменения и заблокируйте все базы.": "Save changes and lock all vaults before installing.",
+  "Дождитесь завершения текущей операции": "Wait for the current operation to finish",
+  "Не удалось сохранить настройки резервных копий.": "Could not save backup settings.",
+  "Не удалось создать резервную копию базы.": "Could not back up the vault.",
+  "Число резервных копий должно быть от 1 до 50.": "The number of backups must be between 1 and 50.",
+  "Не удалось прочитать или записать зашифрованный черновик.": "Could not read or write the encrypted draft.",
+  "Черновик редактора слишком велик.": "The editor draft is too large.",
   "Облачная синхронизация доступна только в приложении": "Cloud sync is only available in the desktop app",
   "Только в приложении": "Desktop app only",
   "Нет заголовка X-Admin-Request": "Missing X-Admin-Request header",

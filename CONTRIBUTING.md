@@ -29,7 +29,14 @@ cargo install wasm-bindgen-cli --version 0.2.114 --locked --root ./server/target
 ./scripts/check.sh
 ```
 
-To check the deployment image, run `docker compose config --quiet` and `docker compose build server`. The GitHub workflow checks the UI, sync protocol and Docker build. Native integration tests run through the local script. Successful Touch ID authentication requires a manual check on a compatible Mac.
+Run the cross-editor check with KeePassXC installed. Set `KEEPASSXC_CLI_OVERRIDE` if its CLI is outside the standard macOS bundle and your PATH. The release packaging tests need Minisign for signature verification.
+
+```sh
+cargo test --locked --manifest-path src-tauri/Cargo.toml --test keepassxc_cli -- --ignored
+node --test scripts/check-desktop-release.mjs
+```
+
+To check the deployment image, run `docker compose config --quiet` and `docker compose build server`. GitHub Actions checks the UI, sync protocol and Docker build, and runs desktop integration tests with a dedicated PostgreSQL database on both macOS and Windows. Successful Touch ID authentication requires a manual check on a compatible Mac. See [desktop releases](docs/release.md) for installer previews and publishing.
 
 The only tracked vault is a synthetic [KeePassXC fixture](src-tauri/tests/fixtures/keepassxc31.kdbx) with the public password `test`. The [fixture script](scripts/make_fixture.sh) replaces it. Run it only when intentionally changing the fixture.
 

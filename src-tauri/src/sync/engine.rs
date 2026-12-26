@@ -13,7 +13,7 @@ use keepass::{CURRENT_TARGET_DATABASE_VERSION, DatabaseKey, DatabaseVersion};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, AppResult};
-use crate::fsutil::{replace_checked, write_new};
+use crate::fsutil::{replace_vault_checked, write_new};
 use crate::sync::client::{IfMatch, PushOutcome, RemoteVault, SyncClient};
 use crate::sync::sha256_hex;
 use crate::sync::state::VaultSync;
@@ -89,18 +89,19 @@ pub struct SyncOutcome {
 
 impl SyncOutcome {
     pub fn commit(&mut self, path: &Path) -> AppResult<()> {
+        self.commit_with_retention(path, crate::backups::DEFAULT_RETENTION)
+    }
+
+    pub(crate) fn commit_with_retention(&mut self, path: &Path, retention: usize) -> AppResult<()> {
         if let Some((expected, data)) = self.replacement.take() {
-            let current = fs::read(path)?;
-            if sha256_hex(&current) != expected {
-                return Err(AppError::new(
-                    "external_change",
-                    "Файл изменился во время синхронизации",
-                ));
-            }
-            if current != data {
-                self.backup = Some(backup_file(path, &current)?);
-                replace_checked(path, &data, &expected)?;
-            }
+            self.backup =
+                replace_vault_checked(path, &data, &expected, retention).map_err(|error| {
+                    if error.code == "external_change" {
+                        AppError::new("external_change", "Файл изменился во время синхронизации")
+                    } else {
+                        error
+                    }
+                })?;
         }
         Ok(())
     }
@@ -770,14 +771,6 @@ fn sibling_path(path: &Path, label: &str, stamp: &str) -> AppResult<PathBuf> {
         counter += 1;
     }
     Ok(candidate)
-}
-
-/// Резервная копия файла перед заменой.
-fn backup_file(path: &Path, data: &[u8]) -> AppResult<PathBuf> {
-    let stamp = Local::now().format("%d.%m.%Y %H-%M-%S").to_string();
-    let backup = sibling_path(path, "backup", &stamp)?;
-    write_new(&backup, data)?;
-    Ok(backup)
 }
 
 /// Копия удалённой версии при конфликте.
