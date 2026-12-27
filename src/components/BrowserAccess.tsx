@@ -1,0 +1,343 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Monitor, X } from "lucide-react";
+import { browserAccess, browserText as t, type BrowserRequest, type BrowserStatus } from "../lib/browser";
+import type { VaultInfo } from "../lib/types";
+import { Button } from "./ui/Button";
+import { Dialog } from "./ui/Dialog";
+import { Field, Input } from "./ui/Input";
+
+export function BrowserPreferences() {
+  const [status, setStatus] = useState<BrowserStatus | null>(null);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const updating = useRef(false);
+  const statusRead = useRef(0);
+
+  useEffect(() => {
+    let active = true;
+    let unsubscribe: (() => void) | undefined;
+    function refresh() {
+      if (updating.current) return;
+      const version = ++statusRead.current;
+      const current = () => active && version === statusRead.current;
+      void browserAccess.status().then((next) => {
+        if (current()) {
+          setStatus(next);
+          setError("");
+        }
+      }, () => {
+        if (current()) setError(t("Не удалось загрузить настройки доступа из браузера."));
+      });
+    }
+    refresh();
+    void browserAccess.onChange(refresh).then((stop) => {
+      if (active) unsubscribe = stop;
+      else stop();
+    }).catch(() => undefined);
+    return () => {
+      active = false;
+      unsubscribe?.();
+    };
+  }, []);
+
+  async function update(change: () => Promise<BrowserStatus>) {
+    if (updating.current) return;
+    updating.current = true;
+    statusRead.current++;
+    setBusy(true);
+    setError("");
+    try {
+      setStatus(await change());
+    } catch {
+      setError(t("Не удалось изменить доступ из браузера."));
+      await browserAccess.status().then(setStatus, () => undefined);
+    } finally {
+      updating.current = false;
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section className="space-y-2 border-t border-border pt-4" aria-labelledby="browser-access-heading">
+      <h3 id="browser-access-heading" className="font-medium">{t("Доступ из браузера")}</h3>
+      <p className="text-xs text-muted-foreground">
+        {t("Локальная связь с расширением Passmanager для Chrome, Edge и Brave. Изменения вступают в силу сразу.")}
+      </p>
+      {status ? (
+        <>
+          <p aria-live="polite" className="text-xs text-muted-foreground">{t("Связанных сеансов браузера: {0}", status.paired)}</p>
+          {!status.enabled && status.cleanup && (
+            <p role="alert" className="text-xs text-destructive">
+              {t("Доступ из браузера выключен. Требуется завершить удаление настроек связи.")}
+            </p>
+          )}
+          <div className="flex flex-wrap gap-2">
+            <Button size="sm" disabled={busy} onClick={() => void update(() => browserAccess.enable(!status.enabled))}>
+              {status.enabled ? t("Отключить доступ") : t("Включить доступ")}
+            </Button>
+            {status.enabled && (
+              <Button size="sm" variant="ghost" disabled={busy} onClick={() => void update(browserAccess.revoke)}>
+                {t("Отозвать все связи")}
+              </Button>
+            )}
+            {!status.enabled && status.cleanup && (
+              <Button size="sm" disabled={busy} onClick={() => void update(() => browserAccess.enable(false))}>
+                {t("Повторить удаление")}
+              </Button>
+            )}
+          </div>
+        </>
+      ) : !error && <p role="status" className="text-xs text-muted-foreground">{t("Загружаем настройки доступа…")}</p>}
+      {error && <p role="alert" className="text-xs text-destructive">{error}</p>}
+    </section>
+  );
+}
+
+type Inbox = { request: BrowserRequest; expires: number; vaults: VaultInfo[] };
+
+export function useBrowserRequest(vaults: VaultInfo[], blocked: boolean, sessionActive: () => boolean) {
+  const [inbox, setInbox] = useState<Inbox | null>(null);
+  const [review, setReview] = useState<{ id: string; vaults: VaultInfo[] } | null>(null);
+  const [error, setError] = useState<"pair" | "request" | null>(null);
+  const [responding, setResponding] = useState(false);
+  const response = useRef(false);
+  const retiredRequest = useRef<string | null>(null);
+  const sequence = useRef(0);
+  const refresh = useCallback(async () => {
+    if (!browserAccess.available()) return;
+    const read = ++sequence.current;
+    try {
+      const request = await browserAccess.pending();
+      if (read !== sequence.current) return;
+      if (!request || request.id === retiredRequest.current || request.secondsLeft <= 0) {
+        setInbox(null);
+        return;
+      }
+      const expires = Date.now() + request.secondsLeft * 1000;
+      setInbox((previous) => ({
+        request,
+        expires: previous?.request.id === request.id ? Math.min(previous.expires, expires) : expires,
+        vaults,
+      }));
+    } catch {
+      if (read === sequence.current) setInbox(null);
+    }
+  }, [vaults]);
+  const refreshRef = useRef(refresh);
+  refreshRef.current = refresh;
+
+  useEffect(() => {
+    void refresh();
+    return () => { sequence.current++; };
+  }, [refresh]);
+
+  useEffect(() => {
+    if (!browserAccess.available()) return;
+    let active = true;
+    let unsubscribe: (() => void) | undefined;
+    const changed = () => { if (active) void refreshRef.current(); };
+    void browserAccess.onChange(changed).then((stop) => {
+      if (!active) {
+        stop();
+        return;
+      }
+      unsubscribe = stop;
+      changed();
+    }).catch(() => undefined);
+    window.addEventListener("focus", changed);
+    return () => {
+      active = false;
+      unsubscribe?.();
+      window.removeEventListener("focus", changed);
+    };
+  }, []);
+
+  const requestId = inbox?.request.id;
+  const expires = inbox?.expires;
+  useEffect(() => {
+    if (!requestId || expires === undefined) return;
+    const timer = window.setTimeout(() => {
+      retiredRequest.current = requestId;
+      setInbox((current) => current?.request.id === requestId ? null : current);
+      setReview((current) => current?.id === requestId ? null : current);
+      void refreshRef.current();
+    }, Math.max(0, expires - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [requestId, expires]);
+
+  const request = inbox?.request ?? null;
+  const needsUnlock = !vaults.some((vault) => !vault.locked);
+  const loadingChoices = request?.action !== "pair" && inbox?.vaults !== vaults;
+  const canReview = !!request && !blocked && (
+    request.action === "pair" || (!needsUnlock && !loadingChoices && request.choices.length > 0)
+  );
+  const reviewing = canReview && review?.id === request?.id && (request?.action === "pair" || review?.vaults === vaults);
+  useEffect(() => {
+    if (!reviewing) setReview(null);
+  }, [reviewing]);
+
+  async function respond(choice: string | null, code: string | null) {
+    if (!inbox || response.current || blocked || !sessionActive() || Date.now() >= inbox.expires) return;
+    if ((choice !== null || code !== null) && !reviewing) return;
+    const { id } = inbox.request;
+    response.current = true;
+    setResponding(true);
+    setError(null);
+    try {
+      await browserAccess.respond(id, choice, code);
+    } catch {
+      if (sessionActive()) setError(code !== null ? "pair" : "request");
+    } finally {
+      response.current = false;
+      if (sessionActive()) {
+        retiredRequest.current = id;
+        setResponding(false);
+        setReview((current) => current?.id === id ? null : current);
+        setInbox((current) => current?.request.id === id ? null : current);
+        void refreshRef.current();
+      }
+    }
+  }
+
+  return {
+    request, needsUnlock, loadingChoices, blocked, canReview, reviewing, responding, error, respond,
+    openReview: () => {
+      if (!canReview || !request) return;
+      setError(null);
+      setReview({ id: request.id, vaults });
+    },
+    closeReview: () => setReview(null),
+    dismissError: () => setError(null),
+  };
+}
+
+type RequestState = ReturnType<typeof useBrowserRequest>;
+
+function requestTitle(request: BrowserRequest) {
+  if (request.action === "pair") return t("Связать расширение Passmanager");
+  return request.action === "totp" ? t("Заполнить одноразовый код (TOTP)") : t("Заполнить логин и пароль");
+}
+
+export function BrowserRequestBanner({ state }: { state: RequestState }) {
+  const { request, error } = state;
+  return (
+    <>
+      {request && (
+        <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-2 border-b border-border bg-muted/50 px-4 py-2 text-sm">
+          <Monitor aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
+          <div className="min-w-0 flex-1" role="status">
+            <p className="font-medium">{requestTitle(request)}</p>
+            {request.origin && <bdi dir="ltr" className="font-mono break-all text-xs">{request.origin}</bdi>}
+            {request.action !== "pair" && (
+              state.needsUnlock ? <p className="text-xs text-muted-foreground">{t("Разблокируйте базу, чтобы продолжить.")}</p>
+                : !state.loadingChoices && request.choices.length === 0 && (
+                  <p className="text-xs text-muted-foreground">{t("В открытых базах нет подходящих записей.")}</p>
+                )
+            )}
+          </div>
+          {!state.blocked && (
+            <div className="flex shrink-0 items-center gap-2">
+              <Button size="sm" variant="ghost" disabled={state.responding} onClick={() => void state.respond(null, null)}>
+                {t("Отклонить")}
+              </Button>
+              {state.canReview && (
+                <Button size="sm" disabled={state.responding} onClick={state.openReview}>{t("Просмотреть запрос")}</Button>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+      {error && (
+        <div className="flex shrink-0 items-center gap-3 border-b border-border bg-muted/50 px-4 py-2">
+          <p role="alert" className="flex-1 text-sm text-destructive">
+            {error === "pair" ? t("Код не совпал или срок запроса истёк. Начните связывание заново в расширении.")
+              : t("Не удалось обработать запрос. Повторите действие в расширении.")}
+          </p>
+          <Button size="icon" variant="ghost" onClick={state.dismissError} aria-label={t("Скрыть сообщение")}>
+            <X className="size-4" aria-hidden="true" />
+          </Button>
+        </div>
+      )}
+    </>
+  );
+}
+
+export function BrowserRequestDialog({ state }: { state: RequestState }) {
+  const [code, setCode] = useState("");
+  const [selected, setSelected] = useState<string | null>(null);
+  const request = state.request;
+  if (!request || !state.reviewing) return null;
+  const pair = request.action === "pair";
+  const validCode = /^[a-f0-9]{6}$/i.test(code);
+  const validChoice = request.choices.some((choice) => choice.id === selected);
+  const approved = pair ? validCode : validChoice;
+  return (
+    <Dialog
+      open
+      title={requestTitle(request)}
+      onClose={state.closeReview}
+      busy={state.responding}
+      footer={(
+        <>
+          <Button size="sm" variant="ghost" disabled={state.responding} onClick={() => void state.respond(null, null)}>
+            {t("Отклонить")}
+          </Button>
+          <Button
+            size="sm"
+            variant="primary"
+            type="submit"
+            form="browser-request-form"
+            disabled={!approved || state.responding}
+          >
+            {pair ? t("Подтвердить связь") : t("Разрешить заполнение")}
+          </Button>
+        </>
+      )}
+    >
+      <form className="space-y-3" id="browser-request-form" onSubmit={(event) => {
+        event.preventDefault();
+        if (approved) void state.respond(pair ? null : selected, pair ? code.toLowerCase() : null);
+      }}>
+        {pair ? (
+          <>
+            <p className="text-sm text-muted-foreground">{t("Введите код из шести символов, который показан в открытом вами расширении Passmanager.")}</p>
+            <Field label={t("Код связывания")} htmlFor="browser-pairing-code">
+              <Input
+                id="browser-pairing-code"
+                autoComplete="off"
+                spellCheck={false}
+                maxLength={6}
+                className="font-mono"
+                value={code}
+                onChange={(event) => setCode(event.target.value)}
+                disabled={state.responding}
+                data-autofocus
+              />
+            </Field>
+          </>
+        ) : (
+          <>
+            <bdi dir="ltr" className="block font-mono break-all text-sm">{request.origin}</bdi>
+            <p className="text-sm text-muted-foreground">{t("Выберите запись для этого сайта.")}</p>
+            <fieldset disabled={state.responding} className="space-y-2">
+              <legend className="sr-only">{t("Запись")}</legend>
+              {request.choices.map(({ id, title, username, vault, path, group }) => (
+                <label key={id} className="flex items-start gap-3 rounded-md border border-border p-3 text-sm">
+                  <input type="radio" name="browser-entry" className="mt-1" checked={id === selected} onChange={() => setSelected(id)} />
+                  <div className="min-w-0 break-words">
+                    <bdi className="block font-medium">{title || t("Без названия")}</bdi>
+                    {username && <bdi className="block">{username}</bdi>}
+                    <div className="text-xs text-muted-foreground">
+                      <bdi>{vault}</bdi>{group && <> · <bdi>{group}</bdi></>}
+                      {path && <bdi className="block">{path}</bdi>}
+                    </div>
+                  </div>
+                </label>
+              ))}
+            </fieldset>
+          </>
+        )}
+      </form>
+    </Dialog>
+  );
+}

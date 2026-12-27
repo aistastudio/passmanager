@@ -1,4 +1,5 @@
 mod backups;
+mod browser;
 pub mod commands;
 pub mod dto;
 pub mod error;
@@ -25,6 +26,7 @@ use vault::Registry;
 
 pub struct AppState {
     registry: Mutex<Registry>,
+    browser: browser::Browser,
     backup_retention: Mutex<usize>,
     touch_id: Option<touch_id::TouchId>,
     store_path: Option<PathBuf>,
@@ -60,6 +62,7 @@ impl AppState {
         let sync = sync_path.as_deref().map(SyncState::load).unwrap_or_default();
         Self {
             registry: Mutex::new(registry),
+            browser: Default::default(),
             backup_retention: Mutex::new(backup_retention),
             touch_id: None,
             store_path,
@@ -133,6 +136,11 @@ impl AppState {
 /// команд можно было проверить в интеграционных тестах на тестовом рантайме.
 pub fn with_handlers<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
     builder.invoke_handler(tauri::generate_handler![
+        browser::browser_status,
+        browser::browser_enable,
+        browser::browser_revoke,
+        browser::browser_pending,
+        browser::browser_respond,
         backups::get_backup_retention,
         backups::set_backup_retention,
         commands::checkpoint_editor,
@@ -329,6 +337,10 @@ impl ProfileLock {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // A native messaging child only relays one framed request. Never start a second GUI.
+    if browser::host_mode() {
+        return;
+    }
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_opener::init())
@@ -376,6 +388,7 @@ pub fn run() {
         let parent = None;
         state.touch_id = touch_id::TouchId::system(app.path().app_local_data_dir().ok(), parent);
         app.manage(state);
+        browser::restore(app.handle());
 
         // Только фронтенд знает, есть ли правки в ещё не применённой форме.
         // Он проверяет черновик и базы, затем вызывает quit_app.

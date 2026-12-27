@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
 const { version } = JSON.parse(await readFile(join(root, 'src-tauri/tauri.conf.json'), 'utf8'))
-const oldZip = resolve(process.argv[2] || join(root, 'src-tauri/target/builds/0.7.0-preview/Passmanager-0.7.0-macos-arm64.zip'))
+const oldZip = resolve(process.argv[2] || join(root, 'src-tauri/target/builds/0.8.0-preview/Passmanager-0.8.0-macos-arm64.zip'))
 const newApp = resolve(process.argv[3] || join(root, 'src-tauri/target/release/bundle/macos/Passmanager.app'))
 assert.equal(process.platform, 'darwin', 'This rehearsal uses the macOS installer')
 const dir = await mkdtemp(join(tmpdir(), 'passmanager-upgrade-'))
@@ -23,7 +23,7 @@ try {
   run('ditto', ['-x', '-k', oldZip, join(dir, 'old')])
   run('ditto', [newApp, join(dir, 'new/Passmanager.app')])
   run('pnpm', ['exec', 'tauri', 'signer', 'generate', '--ci', '--write-keys', key])
-  for (const [stage, expected] of [['old', '0.7.0'], ['new', version]]) {
+  for (const [stage, expected] of [['old', '0.8.0'], ['new', version]]) {
     const bundle = join(dir, stage, 'Passmanager.app')
     const actual = run('plutil', ['-extract', 'CFBundleShortVersionString', 'raw', join(bundle, 'Contents/Info.plist')]).trim()
     assert.equal(actual, expected)

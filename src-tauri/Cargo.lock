@@ -4160,18 +4160,20 @@ dependencies = [
 
 [[package]]
 name = "passmanager"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "base64 0.22.1",
  "bip39",
  "bitcoin",
  "chacha20poly1305",
  "chrono",
+ "dirs",
  "ed25519-dalek",
  "getrandom 0.3.4",
  "hex",
  "keepass",
  "keyring",
+ "libc",
  "passmanager-sync-protocol",
  "passmanager-sync-server",
  "percent-encoding",
@@ -4195,6 +4197,7 @@ dependencies = [
  "tokio",
  "uuid",
  "windows",
+ "windows-registry",
  "zeroize",
 ]
 

@@ -1,0 +1,95 @@
+:root {
+  color-scheme: light dark;
+  font: 14px/1.45 system-ui, sans-serif;
+  --surface: #f7f8fa;
+  --raised: #fff;
+  --text: #252b35;
+  --muted: #4a586b;
+  --border: #c9d0dc;
+  --accent: #405673;
+  --on-accent: #fff;
+  --hover: #344963;
+  --focus: #405673;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --surface: #222832;
+    --raised: #2a3240;
+    --text: #edf0f5;
+    --muted: #c3cedd;
+    --border: #58667a;
+    --accent: #c3d2e7;
+    --on-accent: #1d2b3f;
+    --hover: #d7e2f2;
+    --focus: #c3d2e7;
+  }
+}
+
+* { box-sizing: border-box; }
+[hidden] { display: none; }
+
+body {
+  width: 312px;
+  margin: 0;
+  padding: 16px;
+  background: var(--surface);
+  color: var(--text);
+}
+
+header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+header img { flex: none; }
+header div { min-width: 0; }
+h1 { margin: 0; font-size: 16px; }
+p { margin: 0; }
+#site { color: var(--muted); overflow-wrap: anywhere; }
+.actions { display: grid; gap: 8px; }
+
+button {
+  min-height: 38px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 7px 10px;
+  background: var(--raised);
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+}
+
+button:not(:disabled) { cursor: pointer; }
+button:not(:disabled):hover { border-color: var(--focus); }
+button:disabled { opacity: .58; }
+button:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+
+body:not(.paired) #connect,
+body.paired #login {
+  background: var(--accent);
+  color: var(--on-accent);
+  border-color: var(--accent);
+}
+
+body:not(.paired) #connect:not(:disabled):hover,
+body.paired #login:not(:disabled):hover { background: var(--hover); }
+
+#pairing {
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--raised);
+}
+
+#pair-code {
+  display: block;
+  margin-top: 4px;
+  font: 700 24px/1.2 ui-monospace, monospace;
+  letter-spacing: .12em;
+}
+
+#status { margin-top: 10px; color: var(--muted); }

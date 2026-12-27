@@ -35,7 +35,7 @@ fn signed_upgrade_in_private_directory() {
         .plugins
         .0
         .insert("updater".into(), config["plugins"]["updater"].clone());
-    context.package_info_mut().version = "0.7.0".parse().unwrap();
+    context.package_info_mut().version = "0.8.0".parse().unwrap();
     let app = tauri::test::mock_builder()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .build(context)
@@ -60,8 +60,8 @@ fn signed_upgrade_in_private_directory() {
     };
     let old = fs::read(source.join("old.tar.gz")).unwrap();
     let new = fs::read(source.join("new.tar.gz")).unwrap();
+    assert!(release("0.8.0", "old").is_none());
     assert!(release("0.7.0", "old").is_none());
-    assert!(release("0.6.0", "old").is_none());
     let version = env!("CARGO_PKG_VERSION");
     assert!(release(version, "old").unwrap().install(&old).is_err());
     let next = release(version, "new").unwrap();

@@ -1,0 +1,249 @@
+// @vitest-environment jsdom
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { setLanguage } from "../i18n/language";
+import App from "./App";
+import { api } from "./lib/api";
+import { browserAccess, type BrowserRequest } from "./lib/browser";
+import { createMockApi } from "./lib/mock";
+
+const pairing: BrowserRequest = { id: "pair", action: "pair", origin: null, choices: [], secondsLeft: 60 };
+const login: BrowserRequest = {
+  id: "login", action: "login", origin: "https://example.test:7443", secondsLeft: 60,
+  choices: [{ id: "opaque", title: "Test account", username: "test@example.test", vault: "Work", path: "/vaults/work.kdbx", group: "Web / Mail" }],
+};
+const listeners = new Set<() => void>();
+const flush = () => act(async () => {});
+const click = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
+let pending: BrowserRequest | null;
+
+function publish(request: BrowserRequest | null) {
+  return act(async () => {
+    pending = request;
+    listeners.forEach((listener) => listener());
+  });
+}
+
+beforeEach(() => {
+  setLanguage("ru");
+  vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
+  Object.assign(api, createMockApi());
+  pending = null;
+  vi.spyOn(browserAccess, "available").mockReturnValue(true);
+  vi.spyOn(browserAccess, "status").mockResolvedValue({ enabled: false, paired: 0, cleanup: false });
+  vi.spyOn(browserAccess, "onChange").mockImplementation(async (listener) => {
+    listeners.add(listener);
+    return () => { listeners.delete(listener); };
+  });
+  vi.spyOn(browserAccess, "pending").mockImplementation(async () => pending);
+  vi.spyOn(browserAccess, "respond").mockImplementation(async () => {
+    pending = null;
+    listeners.forEach((listener) => listener());
+  });
+});
+
+afterEach(() => {
+  cleanup();
+  setLanguage("ru");
+  localStorage.clear();
+  listeners.clear();
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+test("наружный запрос не мешает другому диалогу и связывается только после ввода и отправки кода", async () => {
+  render(<App />);
+  await flush();
+  click("Настройки");
+  await publish(pairing);
+  expect(screen.getAllByRole("dialog")).toHaveLength(1);
+  expect(screen.queryByRole("button", { name: "Просмотреть запрос" })).toBeNull();
+  click("Отмена");
+  click("Просмотреть запрос");
+  const dialog = screen.getByRole("dialog", { name: "Связать расширение Passmanager" });
+  const submit = within(dialog).getByRole<HTMLButtonElement>("button", { name: "Подтвердить связь" });
+  expect(submit.disabled).toBe(true);
+  const code = within(dialog).getByLabelText("Код связывания");
+  fireEvent.change(code, { target: { value: "abcdeG" } });
+  expect(submit.disabled).toBe(true);
+  fireEvent.change(code, { target: { value: "aB12Cd" } });
+  expect(browserAccess.respond).not.toHaveBeenCalled();
+  fireEvent.click(submit);
+  await flush();
+  expect(browserAccess.respond).toHaveBeenCalledExactlyOnceWith("pair", null, "ab12cd");
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+test("неудачное связывание завершает запрос и показывает локализованную ошибку", async () => {
+  vi.mocked(browserAccess.respond).mockRejectedValueOnce("invalid");
+  pending = pairing;
+  render(<App />);
+  await flush();
+  click("Просмотреть запрос");
+  fireEvent.change(screen.getByLabelText("Код связывания"), { target: { value: "abcdef" } });
+  click("Подтвердить связь");
+  await flush();
+  expect(screen.getByRole("alert").textContent).toContain("Код не совпал или срок запроса истёк");
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Просмотреть запрос" })).toBeNull();
+});
+
+test.each([
+  ["login", "Заполнить логин и пароль"],
+  ["totp", "Заполнить одноразовый код (TOTP)"],
+] as const)("%s ждёт обычной разблокировки и требует выбора записи для точного origin", async (action, title) => {
+  await api.lockAllVaults();
+  pending = { ...login, action };
+  vi.mocked(browserAccess.pending).mockImplementation(async () => {
+    const vaults = await api.listVaults();
+    if (pending && pending.action !== "pair" && vaults.every((vault) => vault.locked)) return { ...pending, choices: [] };
+    return pending;
+  });
+  render(<App />);
+  await flush();
+  expect(screen.getByText("Разблокируйте базу, чтобы продолжить.")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Просмотреть запрос" })).toBeNull();
+  expect(screen.queryByText("Test account")).toBeNull();
+  click("Работа");
+  fireEvent.change(screen.getByLabelText("Мастер-пароль"), { target: { value: "demo" } });
+  click("Разблокировать");
+  await flush();
+  expect(browserAccess.respond).not.toHaveBeenCalled();
+  click("Просмотреть запрос");
+  const dialog = screen.getByRole("dialog", { name: title });
+  const submit = within(dialog).getByRole<HTMLButtonElement>("button", { name: "Разрешить заполнение" });
+  expect(within(dialog).getByText("https://example.test:7443")).toBeTruthy();
+  expect(submit.disabled).toBe(true);
+  const shortcut = new KeyboardEvent("keydown", { key: "n", ctrlKey: true, cancelable: true });
+  fireEvent(window, shortcut);
+  expect(shortcut.defaultPrevented).toBe(true);
+  fireEvent.click(within(dialog).getByRole("radio", { name: /Test account.*test@example.test/ }));
+  expect(browserAccess.respond).not.toHaveBeenCalled();
+  fireEvent.click(submit);
+  await flush();
+  expect(browserAccess.respond).toHaveBeenCalledExactlyOnceWith("login", "opaque", null);
+});
+
+test("запрос истекает даже в открытом диалоге и не возобновляется при возвращении в окно", async () => {
+  vi.useFakeTimers();
+  pending = { ...pairing, secondsLeft: 1 };
+  render(<App />);
+  await flush();
+  click("Просмотреть запрос");
+  fireEvent.change(screen.getByLabelText("Код связывания"), { target: { value: "abcdef" } });
+  await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+  expect(screen.queryByRole("dialog")).toBeNull();
+  fireEvent.focus(window);
+  await flush();
+  expect(screen.queryByRole("button", { name: "Просмотреть запрос" })).toBeNull();
+  expect(browserAccess.respond).not.toHaveBeenCalled();
+});
+
+test("автоблокировка скрывает диалог, после перемонтирования в нём нет прежнего выбора", async () => {
+  localStorage.setItem("passmanager.preferences.v1", JSON.stringify({ idleMinutes: 1 }));
+  const idleLock = api.idleLock;
+  vi.spyOn(api, "idleLock").mockImplementation((...args) => {
+    pending = null;
+    return idleLock(...args);
+  });
+  vi.useFakeTimers();
+  render(<App />);
+  await flush();
+  await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+  await publish(login);
+  click("Просмотреть запрос");
+  fireEvent.click(screen.getByRole("radio", { name: /Test account/ }));
+  await act(async () => { await vi.advanceTimersByTimeAsync(30_001); });
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.queryByText("Test account")).toBeNull();
+  expect(screen.queryByText("Заполнить логин и пароль")).toBeNull();
+  expect(browserAccess.respond).not.toHaveBeenCalled();
+  await publish({ ...login, id: "new-login" });
+  expect(screen.getByText("Разблокируйте базу, чтобы продолжить.")).toBeTruthy();
+  click("Работа");
+  fireEvent.change(screen.getByLabelText("Мастер-пароль"), { target: { value: "demo" } });
+  click("Разблокировать");
+  await flush();
+  click("Просмотреть запрос");
+  expect(screen.getByRole<HTMLInputElement>("radio", { name: /Test account/ }).checked).toBe(false);
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "Разрешить заполнение" }).disabled).toBe(true);
+});
+
+test("запрос можно отклонить при закрытых базах без передачи записи или кода", async () => {
+  await api.lockAllVaults();
+  pending = { ...login, choices: [] };
+  render(<App />);
+  await flush();
+  click("Отклонить");
+  await flush();
+  expect(browserAccess.respond).toHaveBeenCalledExactlyOnceWith("login", null, null);
+  expect(screen.queryByRole("button", { name: "Отклонить" })).toBeNull();
+});
+
+test("native settings opt in, report English session count, revoke and turn access off", async () => {
+  setLanguage("en");
+  const enable = vi.spyOn(browserAccess, "enable").mockImplementation(async (enabled) => ({ enabled, paired: enabled ? 2 : 0, cleanup: false }));
+  const revoke = vi.spyOn(browserAccess, "revoke").mockResolvedValue({ enabled: true, paired: 0, cleanup: false });
+  render(<App />);
+  await flush();
+  expect(enable).not.toHaveBeenCalled();
+  click("Settings");
+  await flush();
+  click("Enable browser access");
+  await flush();
+  expect(screen.getByText("Paired browser sessions: 2")).toBeTruthy();
+  click("Revoke all pairings");
+  await flush();
+  expect(screen.getByText("Paired browser sessions: 0")).toBeTruthy();
+  expect(revoke).toHaveBeenCalledOnce();
+  click("Disable browser access");
+  await flush();
+  expect(screen.getByRole("button", { name: "Enable browser access" })).toBeTruthy();
+  expect(enable.mock.calls).toEqual([[true], [false]]);
+});
+
+test("settings can retry native registration removal after access is disabled", async () => {
+  setLanguage("en");
+  vi.mocked(browserAccess.status).mockResolvedValue({ enabled: true, paired: 1, cleanup: false });
+  const enable = vi.spyOn(browserAccess, "enable")
+    .mockResolvedValueOnce({ enabled: false, paired: 0, cleanup: true })
+    .mockResolvedValueOnce({ enabled: false, paired: 0, cleanup: false });
+  render(<App />);
+  await flush();
+  click("Settings");
+  await flush();
+  click("Disable browser access");
+  await flush();
+  expect(screen.getByRole("alert").textContent).toContain("Browser access is off. Finish removing the browser registration.");
+  expect(screen.queryByRole("button", { name: "Revoke all pairings" })).toBeNull();
+  click("Retry removal");
+  await flush();
+  expect(enable.mock.calls).toEqual([[false], [false]]);
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Retry removal" })).toBeNull();
+});
+
+test("путь к группе различает одинаковые записи в одной базе", async () => {
+  const first = login.choices[0];
+  pending = { ...login, choices: [first, { ...first, id: "other", group: "Archive / Mail" }] };
+  render(<App />);
+  await flush();
+  click("Просмотреть запрос");
+  const dialog = screen.getByRole("dialog", { name: "Заполнить логин и пароль" });
+  expect(within(dialog).getByRole("radio", { name: /Test account.*Work.*Web \/ Mail/ })).toBeTruthy();
+  fireEvent.click(within(dialog).getByRole("radio", { name: /Test account.*Work.*Archive \/ Mail/ }));
+  click("Разрешить заполнение");
+  await flush();
+  expect(browserAccess.respond).toHaveBeenCalledExactlyOnceWith("login", "other", null);
+});
+
+test("демо не показывает настройки доступа и не запускает обмен с расширением", async () => {
+  vi.mocked(browserAccess.available).mockReturnValue(false);
+  render(<App />);
+  await flush();
+  click("Настройки");
+  expect(screen.queryByRole("heading", { name: "Доступ из браузера" })).toBeNull();
+  expect(browserAccess.pending).not.toHaveBeenCalled();
+  expect(browserAccess.onChange).not.toHaveBeenCalled();
+});

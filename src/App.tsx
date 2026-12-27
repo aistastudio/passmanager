@@ -9,6 +9,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { FolderOutput, Lock, LockOpen, Save } from "lucide-react";
 
 import { CloudDialog, describeSync } from "./components/CloudDialog";
+import { BrowserRequestBanner, BrowserRequestDialog, useBrowserRequest } from "./components/BrowserAccess";
 import { EntryDetail } from "./components/EntryDetail";
 import { draftChanged, EntryEditor, type EditorDraft, type EditorState } from "./components/EntryEditor";
 import { EntryList, type ListItem } from "./components/EntryList";
@@ -1078,6 +1079,7 @@ function AppShell({
       newVaultOpen ||
       cloudOpen,
   );
+  const browser = useBrowserRequest(vaults, modalOpen || changingData || loading, () => !expiredSession.current);
   const {
     running: backgroundVault,
     runningRef: backgroundRef,
@@ -1086,7 +1088,7 @@ function AppShell({
   } = useBackgroundSync({
     config: syncConfig,
     vaults,
-    paused: changingData || syncing.size > 0 || modalOpen || loading,
+    paused: changingData || syncing.size > 0 || modalOpen || browser.reviewing || loading,
     onChanged: afterVaultSync,
     enabled: settings.backgroundSync,
   });
@@ -1651,10 +1653,14 @@ function AppShell({
   const saveTarget = selection ? vaults.find((v) => v.id === selection.vaultId) : activeVault;
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (modalOpen) return;
       if (!event.metaKey && !event.ctrlKey) return;
 
       const key = event.key.toLowerCase();
+      if (browser.reviewing && ["f", "n", "s", "l", "o"].includes(key)) {
+        event.preventDefault();
+        return;
+      }
+      if (modalOpen) return;
       if (key === "f") {
         event.preventDefault();
         searchRef.current?.focus();
@@ -1679,7 +1685,7 @@ function AppShell({
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [modalOpen, canCreate, openCreate, activeVault, saveTarget, save, saveAs, requestLock, requestLockAll, addVaults]);
+  }, [modalOpen, browser.reviewing, canCreate, openCreate, activeVault, saveTarget, save, saveAs, requestLock, requestLockAll, addVaults]);
 
   // Карточка из общего поиска может принадлежать другой базе. Изменение
   // выбора само по себе не должно перезапускать таймер бездействия.
@@ -1758,44 +1764,48 @@ function AppShell({
       className="flex h-full flex-col"
       style={{ "--titlebar-inset": isMac ? "78px" : "0px" } as CSSProperties}
     >
-      <Toolbar
-        filters={filters}
-        vaults={vaults}
-        tags={searchTags}
-        onFiltersChange={(next) => {
-          clearSelection();
-          setFilters(next);
-        }}
-        query={query}
-        onQueryChange={(value) => {
-          clearSelection();
-          setQuery(value);
-        }}
-        searchRef={searchRef}
-        searching={searching}
-        onAddVaults={() => void addVaults()}
-        onCreateVault={() => setNewVaultOpen(true)}
-        onOpenTotp={() => setTotpOpen(true)}
-        onOpenSettings={() => setPreferencesOpen(true)}
-        onOpenCloud={openCloud}
-        syncStatus={
-          !settings.backgroundSync || !syncConfig?.account
-            ? null
-            : backgroundVault
-              ? { kind: "receiving", message: t("Получаем обновление базы…") }
-              : checking
-                ? { kind: "checking", message: t("Проверяем облачные версии…") }
-                : checkError
-                  ? { kind: "error", message: t("Не удалось проверить облако. ") + backendMessage(checkError) }
-                  : null
-        }
-        onLockAll={requestLockAll}
-        canLockAll={anyUnlocked}
-        theme={theme}
-        onCycleTheme={cycle}
-      />
+      <div className="shrink-0" inert={browser.reviewing}>
+        <Toolbar
+          filters={filters}
+          vaults={vaults}
+          tags={searchTags}
+          onFiltersChange={(next) => {
+            clearSelection();
+            setFilters(next);
+          }}
+          query={query}
+          onQueryChange={(value) => {
+            clearSelection();
+            setQuery(value);
+          }}
+          searchRef={searchRef}
+          searching={searching}
+          onAddVaults={() => void addVaults()}
+          onCreateVault={() => setNewVaultOpen(true)}
+          onOpenTotp={() => setTotpOpen(true)}
+          onOpenSettings={() => setPreferencesOpen(true)}
+          onOpenCloud={openCloud}
+          syncStatus={
+            !settings.backgroundSync || !syncConfig?.account
+              ? null
+              : backgroundVault
+                ? { kind: "receiving", message: t("Получаем обновление базы…") }
+                : checking
+                  ? { kind: "checking", message: t("Проверяем облачные версии…") }
+                  : checkError
+                    ? { kind: "error", message: t("Не удалось проверить облако. ") + backendMessage(checkError) }
+                    : null
+          }
+          onLockAll={requestLockAll}
+          canLockAll={anyUnlocked}
+          theme={theme}
+          onCycleTheme={cycle}
+        />
 
-      <div className="flex min-h-0 flex-1">
+        <BrowserRequestBanner state={browser} />
+      </div>
+
+      <div className="flex min-h-0 flex-1" inert={browser.reviewing}>
         {/* Список приходит раньше снимков. Не даём начальному выбору затереть первый клик. */}
         <Sidebar
           vaults={initialized ? vaults : []}
@@ -2189,6 +2199,7 @@ function AppShell({
         destructive={confirm?.destructive}
         busy={confirmBusy}
       />
+      {browser.reviewing && <BrowserRequestDialog key={browser.request?.id} state={browser} />}
     </div>
   );
 }

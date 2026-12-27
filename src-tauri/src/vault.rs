@@ -22,6 +22,8 @@ use crate::error::{AppError, AppResult};
 pub use crate::recovery::Draft;
 use crate::recovery::{MAX_EDITOR_BYTES, RecoveryStore};
 
+#[path = "vault_browser.rs"]
+pub(crate) mod browser_access;
 #[path = "vault_admin.rs"]
 pub(crate) mod admin;
 #[path = "vault_key.rs"]

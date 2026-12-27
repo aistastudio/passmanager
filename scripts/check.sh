@@ -7,6 +7,7 @@ pnpm build
 pnpm --dir admin build
 pnpm build:web
 pnpm test
+node --test scripts/check-browser-extension.mjs
 if [ "$(uname -s)" = Darwin ]; then
     # Только временные программные ключи. Без диалогов Touch ID и доступа к личным базам.
     mkdir -p src-tauri/target/tests

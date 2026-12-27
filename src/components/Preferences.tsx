@@ -3,7 +3,9 @@ import { backendMessage } from "../../i18n/messages";
 import { t } from "../i18n";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { api } from "../lib/api";
+import { browserAccess } from "../lib/browser";
 import type { TouchIdStatus, VaultInfo } from "../lib/types";
+import { BrowserPreferences } from "./BrowserAccess";
 import { UpdateSettings } from "./UpdateSettings";
 import { Button } from "./ui/Button";
 import { Dialog } from "./ui/Dialog";
@@ -200,6 +202,7 @@ export function PreferencesDialog({
             <p role="alert" className="text-xs text-destructive">{t("Не удалось загрузить настройки резервных копий.")}</p>
           )}
         </section>
+        {browserAccess.available() && <BrowserPreferences />}
         <UpdateSettings />
         {error && (
           <p role="alert" className="text-destructive">

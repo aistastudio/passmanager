@@ -1,0 +1,379 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { setImmediate } from "node:timers/promises";
+import { test } from "node:test";
+import { JSDOM } from "jsdom";
+import { fillPage } from "../extension/fill.js";
+
+const extensionId = "encoakhnddikoppeaccgnnoaoknkbcna";
+const popupUrl = `chrome-extension://${extensionId}/popup.html`;
+const pageUrl = "https://example.test:8443/login?return=private#form";
+const fakeLogin = { username: "test@example.test", password: "example test password" };
+const sessionKey = "browserPairingToken";
+const sessionToken = "a".repeat(64);
+
+test("the manifest pins the host's public extension ID and requests only scoped permissions", async () => {
+  const manifest = JSON.parse(await readFile(new URL("../extension/manifest.json", import.meta.url)));
+  const id = createHash("sha256").update(Buffer.from(manifest.key, "base64"))
+    .digest("hex").slice(0, 32).replace(/./g, (digit) => String.fromCharCode(97 + parseInt(digit, 16)));
+  assert.equal(id, extensionId);
+  const native = await readFile(new URL("../src-tauri/src/browser/mod.rs", import.meta.url), "utf8");
+  assert.ok(native.includes(`"chrome-extension://${id}/"`));
+  assert.equal(manifest.version, JSON.parse(await readFile(new URL("../package.json", import.meta.url))).version);
+  assert.equal(manifest.manifest_version, 3);
+  assert.deepEqual(manifest.permissions, ["activeTab", "scripting", "nativeMessaging", "storage"]);
+  for (const key of ["host_permissions", "content_scripts", "externally_connectable", "web_accessible_resources"]) {
+    assert.equal(manifest[key], undefined);
+  }
+  const catalogs = await Promise.all(["en", "ru"].map(async (lang) => JSON.parse(
+    await readFile(new URL(`../extension/_locales/${lang}/messages.json`, import.meta.url)),
+  )));
+  assert.deepEqual(Object.keys(catalogs[0]).sort(), Object.keys(catalogs[1]).sort());
+});
+
+function event() {
+  const listeners = [];
+  return {
+    addListener(listener) { listeners.push(listener); },
+    emit(...args) { for (const listener of listeners) listener(...args); },
+  };
+}
+
+let workerVersion = 0;
+async function worker({ paired = true } = {}) {
+  const requests = [];
+  const injections = [];
+  const badges = [];
+  const session = paired ? { [sessionKey]: sessionToken } : {};
+  const tab = { id: 8, windowId: 3, active: true, url: pageUrl };
+  const onMessage = event();
+  const chrome = {
+    runtime: {
+      id: extensionId,
+      getURL: () => popupUrl,
+      onMessage,
+      connectNative(name) {
+        assert.equal(name, "dev.passmanager.browser");
+        const port = {
+          onMessage: event(),
+          onDisconnect: event(),
+          disconnected: false,
+          postMessage(request) { requests.push({ request, port }); },
+          disconnect() { port.disconnected = true; },
+        };
+        return port;
+      },
+    },
+    i18n: { getMessage: (id) => id },
+    action: {
+      setBadgeBackgroundColor: async () => {},
+      setBadgeText: async () => {},
+      setTitle: async ({ title }) => { badges.push(title); },
+    },
+    storage: {
+      session: {
+        get: async () => ({ ...session }),
+        set: async (items) => Object.assign(session, items),
+        remove: async (key) => { delete session[key]; },
+      },
+    },
+    tabs: {
+      get: async () => ({ ...tab }),
+      onUpdated: event(),
+      onActivated: event(),
+      onRemoved: event(),
+      onDetached: event(),
+      onReplaced: event(),
+    },
+    scripting: {
+      async executeScript(injection) {
+        injections.push(injection);
+        const result = injection.args.length === 3 ? "ready" : "filled";
+        return [{ documentId: "original-document", frameId: 0, result }];
+      },
+    },
+  };
+  globalThis.chrome = chrome;
+  await import(`../extension/worker.js?test=${++workerVersion}`);
+  const sender = { id: extensionId, url: popupUrl };
+  const send = (payload) => new Promise((resolve) => onMessage.emit(payload, sender, resolve));
+  const state = () => send({ type: "state", tabId: tab.id });
+  const fill = (action = "login") => send({
+    type: "fill", action, tabId: tab.id, windowId: tab.windowId, url: pageUrl,
+  });
+  return { chrome, requests, injections, badges, session, tab, sender, send, state, fill };
+}
+
+async function until(get, predicate = Boolean) {
+  for (let attempt = 0; attempt < 30; attempt++) {
+    const value = await get();
+    if (predicate(value)) return value;
+    await setImmediate();
+  }
+  assert.fail("Worker did not reach the expected state");
+}
+
+test("pairing keeps its display code across popup requests and stores only an approved session token", async () => {
+  const app = await worker({ paired: false });
+  assert.deepEqual(await app.send({ type: "pair" }), { accepted: true });
+  const { port, request } = await until(() => app.requests[0]);
+  assert.deepEqual(Object.keys(request).sort(), ["action", "token", "version"]);
+  assert.equal(request.action, "pair");
+  assert.match(request.token, /^[0-9a-f]{64}$/);
+  const code = createHash("sha256").update(request.token).digest("hex").slice(0, 6).toUpperCase();
+  const state = await app.state();
+  assert.equal(state.pairCode, code);
+  assert.equal(JSON.stringify(state).includes(request.token), false);
+  app.chrome.tabs.onRemoved.emit(app.tab.id);
+  assert.equal(port.disconnected, false);
+  assert.deepEqual(await app.state(), state);
+  assert.deepEqual(app.session, {});
+  assert.deepEqual(await app.fill(), { status: "busy" });
+  port.onMessage.emit({ ok: true });
+  const pairedState = await until(app.state, (current) => !current.pending);
+  assert.equal(pairedState.paired, true);
+  assert.equal(pairedState.pairCode, undefined);
+  assert.deepEqual(app.session, { [sessionKey]: request.token });
+  assert.equal(port.disconnected, true);
+});
+
+test("reconnecting reuses the current browser session capability", async () => {
+  const app = await worker();
+  assert.deepEqual(await app.send({ type: "pair" }), { accepted: true });
+  const { port, request } = await until(() => app.requests[0]);
+  assert.deepEqual(request, { version: 1, action: "pair", token: sessionToken });
+  port.onMessage.emit({ ok: true });
+  assert.equal((await until(app.state, (state) => !state.pending)).status, "paired");
+  assert.deepEqual(app.session, { [sessionKey]: sessionToken });
+});
+
+test("login sends only the origin and binds the eventual fill to the probed top document", async () => {
+  const app = await worker();
+  assert.deepEqual(await app.fill(), { accepted: true });
+  const { port, request } = await until(() => app.requests[0]);
+  assert.deepEqual(request, { version: 1, action: "login", origin: "https://example.test:8443", token: sessionToken });
+  assert.deepEqual(app.injections[0].target, { tabId: 8, frameIds: [0] });
+  assert.equal(app.injections[0].world, "ISOLATED");
+  assert.equal(app.injections[0].args.length, 3);
+  port.onMessage.emit({ ok: true, ...fakeLogin });
+  const state = await until(app.state, (current) => !current.pending);
+  assert.equal(state.status, "filled");
+  assert.equal(JSON.stringify(state).includes(fakeLogin.password), false);
+  assert.equal(JSON.stringify(app.badges).includes(fakeLogin.password), false);
+  assert.deepEqual(app.injections[1].target, { tabId: 8, documentIds: ["original-document"] });
+  assert.deepEqual(app.injections[1].args[3], fakeLogin);
+  assert.equal(port.disconnected, true);
+});
+
+test("TOTP sends a distinct request and preserves leading zeroes", async () => {
+  const app = await worker();
+  await app.fill("totp");
+  const { port, request } = await until(() => app.requests[0]);
+  assert.equal(request.action, "totp");
+  port.onMessage.emit({ ok: true, code: "031415", password: fakeLogin.password });
+  assert.equal((await until(app.state, (current) => !current.pending)).status, "filled");
+  assert.deepEqual(app.injections[1].args[3], { code: "031415" });
+});
+
+test("navigation and tab switches cancel even when the user returns before approval", async () => {
+  for (const tabEvent of [
+    ({ chrome, tab }) => chrome.tabs.onUpdated.emit(tab.id, { url: "https://example.test:8443/other" }),
+    ({ chrome, tab }) => chrome.tabs.onUpdated.emit(tab.id, { status: "loading" }),
+    ({ chrome, tab }) => chrome.tabs.onActivated.emit({ windowId: tab.windowId, tabId: 9 }),
+    ({ tab }) => { tab.active = false; },
+  ]) {
+    const app = await worker();
+    await app.fill();
+    const { port } = await until(() => app.requests[0]);
+    tabEvent(app);
+    port.onMessage.emit({ ok: true, ...fakeLogin });
+    assert.equal((await until(app.state, (state) => !state.pending)).status, "stale");
+    assert.equal(app.injections.length, 1);
+  }
+});
+
+test("tab invalidation disconnects the host immediately and allows another request without a reply", async () => {
+  const app = await worker();
+  await app.fill();
+  const { port } = await until(() => app.requests[0]);
+  app.chrome.tabs.onRemoved.emit(app.tab.id);
+
+  assert.equal(port.disconnected, true);
+  assert.equal((await until(app.state, (state) => !state.pending)).status, "stale");
+  assert.equal(app.injections.length, 1);
+  assert.equal(app.session[sessionKey], sessionToken);
+
+  app.tab.id = 9;
+  assert.deepEqual(await app.fill(), { accepted: true });
+  const next = await until(() => app.requests[1]);
+  port.onMessage.emit({ ok: true, ...fakeLogin });
+  assert.equal((await app.state()).pending, true);
+  assert.equal(app.injections.length, 2);
+  next.port.onMessage.emit({ ok: true, ...fakeLogin });
+  assert.equal((await until(app.state, (state) => !state.pending)).status, "filled");
+  assert.deepEqual(app.injections[2].target, { tabId: 9, documentIds: ["original-document"] });
+});
+
+test("stale pairing is cleared and malformed, denied, or cut-off native replies stay out of tabs", async () => {
+  for (const [reply, expected] of [
+    [{ ok: false, error: "unpaired" }, "unpaired"],
+    [{ ok: false, error: "denied" }, "denied"],
+    [{ ok: true, username: fakeLogin.username }, "unavailable"],
+    [undefined, "unavailable"],
+  ]) {
+    const app = await worker();
+    await app.fill();
+    const { port } = await until(() => app.requests[0]);
+    if (reply) port.onMessage.emit(reply);
+    else port.onDisconnect.emit();
+    const state = await until(app.state, (current) => !current.pending);
+    assert.equal(state.status, expected);
+    assert.equal(state.paired, expected !== "unpaired");
+    if (expected === "unpaired") {
+      assert.equal((await app.send({ type: "state", tabId: 9 })).status, "unpaired");
+    }
+    assert.equal(app.injections.length, 1);
+  }
+});
+
+test("the worker ignores fill messages from content scripts and other popup URLs", async () => {
+  const app = await worker();
+  const payload = { type: "fill", action: "login", tabId: app.tab.id, windowId: app.tab.windowId, url: pageUrl };
+  const respond = () => assert.fail("An unauthorized sender received a response");
+  app.chrome.runtime.onMessage.emit(payload, { ...app.sender, tab: app.tab, url: pageUrl }, respond);
+  app.chrome.runtime.onMessage.emit(payload, { ...app.sender, url: `${popupUrl}?other` }, respond);
+  await setImmediate();
+  assert.deepEqual(app.injections, []);
+  assert.deepEqual(app.requests, []);
+});
+
+const loginForm = `
+  <form action="/session" method="post">
+    <label>Username <input id="user" autocomplete="username"></label>
+    <label>Password <input id="password" type="password" autocomplete="current-password"></label>
+    <button>Sign in</button>
+  </form>`;
+
+function page(html, url = pageUrl) {
+  const dom = new JSDOM(html, { url, pretendToBeVisual: true, runScripts: "outside-only" });
+  const { window } = dom;
+  const { document } = window;
+  window.setTimeout = () => 0;
+  window.HTMLElement.prototype.checkVisibility = function () {
+    for (let element = this; element; element = element.parentElement) {
+      const style = window.getComputedStyle(element);
+      if (style.opacity === "0" || style.visibility === "hidden" || style.display === "none") return false;
+    }
+    return true;
+  };
+  window.HTMLElement.prototype.getBoundingClientRect = function () {
+    const index = Array.from(document.querySelectorAll("input")).indexOf(this);
+    return { left: 10, right: 210, top: index * 40, bottom: index * 40 + 25 };
+  };
+  document.elementFromPoint = (_x, y) => document.querySelectorAll("input")[Math.floor(y / 40)];
+  const inject = window.eval(`(${fillPage.toString()})`);
+  return {
+    dom, document,
+    probe: (action = "login") => inject(action, "request-id", url),
+    fill: (credentials = fakeLogin, action = "login") => inject(action, "request-id", url, credentials),
+  };
+}
+
+test("a login fills the unchanged form with input events and never submits it", () => {
+  const site = page(loginForm);
+  const form = site.document.querySelector("form");
+  let inputEvents = 0;
+  form.addEventListener("input", () => inputEvents++);
+  form.addEventListener("submit", () => assert.fail("The extension submitted the form"));
+  assert.equal(site.probe(), "ready");
+  assert.equal(site.fill(), "filled");
+  assert.equal(site.document.getElementById("user").value, fakeLogin.username);
+  assert.equal(site.document.getElementById("password").value, fakeLogin.password);
+  assert.equal(inputEvents, 2);
+  assert.equal(site.fill(), "stale");
+  site.dom.window.close();
+});
+
+test("TOTP requires a single full-size explicit code field", () => {
+  const site = page('<form method="post"><input id="otp" type="text" autocomplete="one-time-code" maxlength="6"></form>');
+  assert.equal(site.probe("totp"), "ready");
+  assert.equal(site.fill({ code: "031415" }, "totp"), "filled");
+  assert.equal(site.document.getElementById("otp").value, "031415");
+  site.dom.window.close();
+  const split = page('<form method="post"><input autocomplete="one-time-code" maxlength="1"><input maxlength="1"></form>');
+  assert.equal(split.probe("totp"), "ready");
+  assert.equal(split.fill({ code: "031415" }, "totp"), "no_form");
+  assert.equal(split.document.querySelector("input").value, "");
+  split.dom.window.close();
+});
+
+test("unsafe, hidden, ambiguous and registration targets fail inspection", () => {
+  const cases = [
+    loginForm.replace('action="/session"', 'action="https://other.example.test/session"'),
+    loginForm.replace('action="/session"', 'action="http://example.test:8443/session"'),
+    loginForm.replace('action="/session"', 'action="blob:https://example.test:8443/object"'),
+    loginForm.replace('action="/session"', 'action="   "'),
+    loginForm.replace("<button>", '<button formaction="//other.example.test/session">'),
+    loginForm.replace("<button>", '<button formaction="blob:https://example.test:8443/object">'),
+    loginForm.replace("<button>", '<button formaction="   ">'),
+    loginForm.replace(' method="post"', ""),
+    loginForm.replace('method="post"', 'method="get"'),
+    loginForm.replace('method="post"', 'method="put"'),
+    loginForm.replace("<button>", '<button formmethod="get">'),
+    loginForm.replace("<button>", '<button formmethod="">'),
+    '<base href="https://other.example.test/">' + loginForm,
+    loginForm.replace('<input id="password"', '<input hidden id="password"'),
+    loginForm.replace('<input id="password"', '<input readonly id="password"'),
+    loginForm.replace('<label>Password', '<label style="opacity: 0">Password'),
+    loginForm.replace('type="password"', 'type="password" value="existing"'),
+    loginForm.replace("</form>", '<input autocomplete="username"></form>'),
+    loginForm.replace("</form>", '<input type="password"></form>'),
+    loginForm.replace("current-password", "new-password"),
+    loginForm.replace("Sign in", "Create an account"),
+    loginForm.replace("Sign in", "Зарегистрироваться"),
+  ];
+  for (const html of cases) {
+    const site = page(html);
+    assert.equal(site.probe(), "no_form", html);
+    site.dom.window.close();
+  }
+  const otp = page('<form method="post"><input autocomplete="one-time-code"><button formmethod="get">Verify</button></form>');
+  assert.equal(otp.probe("totp"), "no_form");
+  otp.dom.window.close();
+});
+
+test("absent and empty actions use the current document URL with a cross-origin base", () => {
+  for (const action of ["", 'action=""']) {
+    const form = loginForm
+      .replace('action="/session"', action)
+      .replace("<button>", '<button formaction="">');
+    const site = page('<base href="https://other.example.test/">' + form);
+    assert.equal(site.probe(), "ready");
+    assert.equal(site.fill(), "filled");
+    site.dom.window.close();
+  }
+  const whitespace = loginForm
+    .replace('action="/session"', 'action=""')
+    .replace("<button>", '<button formaction="   ">');
+  const site = page('<base href="https://other.example.test/">' + whitespace);
+  assert.equal(site.probe(), "no_form");
+  site.dom.window.close();
+});
+
+test("replacement, action mutation, and same-document URL changes prevent delivery", () => {
+  for (const mutate of [
+    ({ document }) => { document.querySelector("form").outerHTML = loginForm; },
+    ({ document }) => { document.querySelector("form").action = "/another"; },
+    ({ document }) => { document.querySelector("button").setAttribute("formaction", "/another"); },
+    ({ document }) => { document.querySelector("button").setAttribute("formmethod", "get"); },
+    ({ dom }) => { dom.window.history.pushState(null, "", "/other"); },
+  ]) {
+    const site = page(loginForm);
+    assert.equal(site.probe(), "ready");
+    mutate(site);
+    assert.equal(site.fill(), "stale");
+    assert.equal(site.document.getElementById("password").value, "");
+    site.dom.window.close();
+  }
+});

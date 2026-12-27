@@ -45,6 +45,17 @@ Keep a backup before converting a file. Choose a master password, a KeePass key 
 
 Use **…** beside a vault to see its properties, change its encrypted name or replace its credentials. Sync linked vaults first. Keep the old credentials for older backups. From an unlocked vault, select several entries to move, tag, copy to another vault or delete together.
 
+## Chrome, Edge and Brave extension
+
+The 0.9 preview uses an unpacked [browser extension](extension). The desktop app opens your vault. Filling a form requires no cloud account, sync server or clipboard.
+
+1. In Passmanager, choose **Settings → Browser access → Enable browser access** and close Settings.
+2. In your browser’s extensions manager, enable developer mode and choose **Load unpacked**. Select the `extension` folder containing `manifest.json`.
+3. Click the extension icon and **Connect to Passmanager**. Review the request in the desktop app and enter the six characters shown in the extension.
+4. On an HTTPS login page, click **Fill login and password**. Verify the origin in the app, select one entry and approve. A one-time code requires a separate request.
+
+The preview supports unambiguous visible forms that use POST to the same HTTPS origin. Site scripts can read filled fields before submission. Verify the address every time. Pair again after restarting the browser or desktop app. Use **Revoke all pairings** in Settings to disconnect every browser.
+
 ## Recovery and updates
 
 After a crash, unlock the vault to resume the last encrypted draft. The last keystrokes may be missing if the write was interrupted. Before replacing a vault, Passmanager keeps its previous encrypted file in `.passmanager-backups/<vault filename>/` beside the original. Settings lets you choose how many versions to keep. The default is 10. Choose **… → Local backups** to preview a version and restore it to a new file.
