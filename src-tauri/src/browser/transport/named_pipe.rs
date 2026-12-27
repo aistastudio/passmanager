@@ -5,7 +5,7 @@ use std::time::Duration;
 use tokio::net::windows::named_pipe::{
     ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions,
 };
-use windows::Win32::Foundation::{ERROR_PIPE_BUSY, HANDLE, HLOCAL, LocalFree};
+use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY, HANDLE, HLOCAL, LocalFree};
 use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
@@ -125,13 +125,37 @@ pub(in crate::browser) struct Listener {
 }
 
 impl Listener {
-    pub(in crate::browser) fn bind() -> io::Result<Self> {
+    pub(in crate::browser) async fn bind() -> io::Result<Self> {
         let identity = Identity::current()?;
         let endpoint = identity.endpoint();
-        Self::bind_at(endpoint, identity)
+        Self::bind_at(endpoint, identity).await
     }
 
-    fn bind_at(endpoint: String, identity: Identity) -> io::Result<Self> {
+    async fn bind_at(endpoint: String, identity: Identity) -> io::Result<Self> {
+        // After drop, cancelled overlapped operations can still hold a pipe handle.
+        // Yield to the IO driver, including on a single-threaded runtime. A live
+        // owner or a persistent denial must still prevent the exclusive bind.
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        let server = loop {
+            match Self::create_first(&endpoint, &identity) {
+                Ok(server) => break server,
+                Err(error)
+                    if error.raw_os_error() == Some(ERROR_ACCESS_DENIED.0 as i32)
+                        && tokio::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        Ok(Self {
+            server,
+            endpoint,
+            identity,
+        })
+    }
+
+    fn create_first(endpoint: &str, identity: &Identity) -> io::Result<NamedPipeServer> {
         let sddl: Vec<u16> = format!("D:P(D;;GA;;;NU)(A;;GA;;;{})\0", identity.user)
             .encode_utf16()
             .collect();
@@ -151,19 +175,14 @@ impl Listener {
             bInheritHandle: false.into(),
         };
         // The first instance establishes the user-only ACL for the pipe name.
-        let server = unsafe {
+        unsafe {
             server_options()
                 .first_pipe_instance(true)
                 .create_with_security_attributes_raw(
-                    &endpoint,
+                    endpoint,
                     (&mut attributes as *mut SECURITY_ATTRIBUTES).cast(),
                 )
-        }?;
-        Ok(Self {
-            server,
-            endpoint,
-            identity,
-        })
+        }
     }
 
     pub(in crate::browser) async fn accept(&mut self) -> io::Result<NamedPipeServer> {
@@ -216,27 +235,85 @@ mod tests {
     async fn private_listener_can_round_trip_and_rebind() {
         let identity = Identity::current().unwrap();
         let endpoint = format!("{}.{}", identity.endpoint(), uuid::Uuid::new_v4());
-        let mut listener =
-            Listener::bind_at(endpoint.clone(), Identity::current().unwrap()).unwrap();
-        assert!(Listener::bind_at(endpoint.clone(), Identity::current().unwrap()).is_err());
-
-        for _ in 0..2 {
-            let (client, server) = tokio::time::timeout(Duration::from_secs(2), async {
-                tokio::join!(connect_at(&endpoint, &identity), listener.accept())
-            })
+        let mut listener = Listener::bind_at(endpoint.clone(), Identity::current().unwrap())
             .await
             .unwrap();
-            let (mut client, mut server) = (client.unwrap(), server.unwrap());
-            client.write_all(b"hello").await.unwrap();
-            let mut bytes = [0; 5];
-            server.read_exact(&mut bytes).await.unwrap();
-            assert_eq!(&bytes, b"hello");
+
+        for _ in 0..2 {
+            round_trip(&endpoint, &mut listener).await;
         }
 
         let mut other = Identity::current().unwrap();
         other.executable.clear();
-        assert!(connect_at(&endpoint, &other).await.is_err());
+        let error = connect_at(&endpoint, &other).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         drop(listener);
-        Listener::bind_at(endpoint, identity).unwrap();
+        let mut rebound = Listener::bind_at(endpoint.clone(), identity).await.unwrap();
+        round_trip(&endpoint, &mut rebound).await;
+    }
+
+    async fn round_trip(endpoint: &str, listener: &mut Listener) {
+        let identity = Identity::current().unwrap();
+        let (client, server) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(connect_at(endpoint, &identity), listener.accept())
+        })
+        .await
+        .unwrap();
+        let (mut client, mut server) = (client.unwrap(), server.unwrap());
+        client.write_all(b"hello").await.unwrap();
+        let mut bytes = [0; 5];
+        server.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"hello");
+    }
+
+    #[tokio::test]
+    async fn rebind_preserves_exclusive_ownership_and_returns_on_persistent_denial() {
+        let identity = Identity::current().unwrap();
+        let endpoint = format!("{}.{}", identity.endpoint(), uuid::Uuid::new_v4());
+        let mut owner = Listener::bind_at(endpoint.clone(), identity).await.unwrap();
+        let duplicate = tokio::time::timeout(
+            Duration::from_secs(3),
+            Listener::bind_at(endpoint.clone(), Identity::current().unwrap()),
+        )
+        .await
+        .expect("a second listener must fail within a bounded time");
+        assert_eq!(
+            duplicate.err().expect("duplicate owner").raw_os_error(),
+            Some(ERROR_ACCESS_DENIED.0 as i32)
+        );
+        round_trip(&endpoint, &mut owner).await;
+    }
+
+    #[tokio::test]
+    async fn rebind_allows_pending_accept_cancellation_to_complete() {
+        let identity = Identity::current().unwrap();
+        let endpoint = format!("{}.{}", identity.endpoint(), uuid::Uuid::new_v4());
+        let mut listener = Listener::bind_at(endpoint.clone(), identity).await.unwrap();
+        for _ in 0..3 {
+            // Poll the accept exactly once, leaving a pending ConnectNamedPipe.
+            tokio::select! {
+                biased;
+                _ = listener.accept() => panic!("unexpected connection"),
+                _ = std::future::ready(()) => {}
+            }
+            drop(listener);
+            listener = Listener::bind_at(endpoint.clone(), Identity::current().unwrap())
+                .await
+                .unwrap();
+        }
+        round_trip(&endpoint, &mut listener).await;
+    }
+
+    #[tokio::test]
+    async fn stop_listener_during_pairing_then_enable_again() {
+        let identity = Identity::current().unwrap();
+        let endpoint = format!("{}.{}", identity.endpoint(), uuid::Uuid::new_v4());
+        for _ in 0..2 {
+            let listener = Listener::bind_at(endpoint.clone(), Identity::current().unwrap())
+                .await
+                .unwrap();
+            let client = connect_at(&endpoint, &identity).await.unwrap();
+            crate::browser::tests::stop_during_pairing(listener, client).await;
+        }
     }
 }

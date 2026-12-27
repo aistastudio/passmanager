@@ -4,7 +4,7 @@ use tokio::io::DuplexStream;
 pub(in crate::browser) struct Listener;
 
 impl Listener {
-    pub(in crate::browser) fn bind() -> io::Result<Self> {
+    pub(in crate::browser) async fn bind() -> io::Result<Self> {
         Err(unsupported())
     }
 

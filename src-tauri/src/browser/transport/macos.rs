@@ -154,7 +154,7 @@ pub(in crate::browser) struct Listener {
 }
 
 impl Listener {
-    pub(in crate::browser) fn bind() -> io::Result<Self> {
+    pub(in crate::browser) async fn bind() -> io::Result<Self> {
         Self::bind_at(&endpoint_dir()?)
     }
 
@@ -312,5 +312,16 @@ mod tests {
         drop(lock);
         assert!(path.exists());
         Listener::bind_at(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stop_listener_during_pairing_then_enable_again() {
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = home.path().join("ipc");
+        for _ in 0..2 {
+            let listener = Listener::bind_at(&dir).unwrap();
+            let client = connect_at(&dir).await.unwrap();
+            crate::browser::tests::stop_during_pairing(listener, client).await;
+        }
     }
 }

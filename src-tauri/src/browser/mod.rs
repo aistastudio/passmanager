@@ -13,11 +13,12 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
-use tokio::sync::{Semaphore, oneshot};
+use tokio::sync::oneshot;
+use tokio::task::JoinSet;
 use tokio::time::timeout;
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -103,13 +104,22 @@ enum Decision {
 struct Access {
     sessions: HashSet<String>,
     pending: Option<Pending>,
-    listener: Option<tauri::async_runtime::JoinHandle<()>>,
+    listener: Option<ListenerTask>,
     epoch: u64,
     cleanup: bool,
 }
 
 #[derive(Default)]
-pub(crate) struct Browser(Mutex<Access>);
+pub(crate) struct Browser {
+    access: Mutex<Access>,
+    // Serialize configuration changes without holding the request lock across I/O.
+    lifecycle: tokio::sync::Mutex<()>,
+}
+
+struct ListenerTask {
+    stop: oneshot::Sender<()>,
+    task: tauri::async_runtime::JoinHandle<()>,
+}
 
 #[derive(Serialize)]
 pub(crate) struct Status {
@@ -130,8 +140,21 @@ pub(crate) struct Prompt {
 
 impl Browser {
     fn access(&self) -> MutexGuard<'_, Access> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.access.lock().unwrap_or_else(|e| e.into_inner())
     }
+
+    async fn stop(&self) {
+        let listener = {
+            let mut access = self.access();
+            access.revoke();
+            access.listener.take()
+        };
+        if let Some(listener) = listener {
+            let _ = listener.stop.send(());
+            let _ = listener.task.await;
+        }
+    }
+
     pub(crate) fn cancel(&self) {
         self.access().pending = None;
     }
@@ -297,47 +320,68 @@ async fn serve<R: Runtime>(
     let _ = timeout(Duration::from_secs(2), host::send(&mut stream, &response)).await;
 }
 
-fn start<R: Runtime>(app: &AppHandle<R>, access: &mut Access, install: bool) -> Result<(), ()> {
-    if access.listener.is_some() {
+fn listen<R: Runtime>(
+    app: AppHandle<R>,
+    mut listener: transport::Listener,
+    epoch: u64,
+) -> ListenerTask {
+    let (stop, shutdown) = oneshot::channel();
+    let task = tauri::async_runtime::spawn(async move {
+        let mut clients = JoinSet::new();
+        let receive = async {
+            loop {
+                // Reap completed requests and keep at most four clients in flight.
+                while clients.try_join_next().is_some() {}
+                if clients.len() >= 4 {
+                    let _ = clients.join_next().await;
+                }
+                match listener.accept().await {
+                    Ok(stream) => {
+                        clients.spawn(serve(app.clone(), stream, epoch));
+                    }
+                    Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = shutdown => {}
+            _ = receive => {}
+        }
+        drop(listener);
+        // Release accepted pipes too, including clients still sending their first frame.
+        clients.shutdown().await;
+    });
+    ListenerTask { stop, task }
+}
+
+async fn start<R: Runtime>(app: &AppHandle<R>, browser: &Browser, install: bool) -> Result<(), ()> {
+    if browser.access().listener.is_some() {
         return Ok(());
     }
-    let runtime = tauri::async_runtime::handle();
-    let _guard = runtime.inner().enter();
-    let mut listener = transport::Listener::bind().map_err(|_| ())?;
+    let listener = transport::Listener::bind().await.map_err(|_| ())?;
     if install {
         registration::set(true).map_err(|_| ())?;
     }
-    let app = app.clone();
+    let mut access = browser.access();
     access.epoch += 1;
-    let epoch = access.epoch;
-    access.listener = Some(tauri::async_runtime::spawn(async move {
-        let capacity = Arc::new(Semaphore::new(4));
-        loop {
-            let Ok(permit) = capacity.clone().acquire_owned().await else {
-                break;
-            };
-            match listener.accept().await {
-                Ok(stream) => {
-                    let app = app.clone();
-                    tokio::spawn(async move {
-                        let _permit = permit;
-                        serve(app, stream, epoch).await;
-                    });
-                }
-                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
-            }
-        }
-    }));
+    access.listener = Some(listen(app.clone(), listener, access.epoch));
     Ok(())
 }
 
 pub(crate) fn restore<R: Runtime>(app: &AppHandle<R>) {
-    let state = app.state::<AppState>();
-    let mut access = state.browser.access();
-    if registration::registered() {
-        let _ = start(app, &mut access, false);
-    }
-    access.cleanup = access.listener.is_none() && registration::needs_cleanup();
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let state = app.state::<AppState>();
+        let _change = state.browser.lifecycle.lock().await;
+        if registration::registered() {
+            let _ = start(&app, &state.browser, false).await;
+        }
+        let mut access = state.browser.access();
+        access.cleanup = access.listener.is_none() && registration::needs_cleanup();
+        drop(access);
+        notify(&app);
+    });
 }
 
 #[tauri::command(async)]
@@ -345,22 +389,20 @@ pub(crate) fn browser_status(state: State<'_, AppState>) -> Status {
     state.browser.access().status()
 }
 
-#[tauri::command(async)]
-pub(crate) fn browser_enable<R: Runtime>(
+#[tauri::command]
+pub(crate) async fn browser_enable<R: Runtime>(
     app: AppHandle<R>,
     state: State<'_, AppState>,
     enabled: bool,
 ) -> Result<Status, ()> {
-    let mut access = state.browser.access();
+    let _change = state.browser.lifecycle.lock().await;
     let result = if enabled {
-        start(&app, &mut access, true)
+        start(&app, &state.browser, true).await
     } else {
-        access.revoke();
-        if let Some(listener) = access.listener.take() {
-            listener.abort();
-        }
+        state.browser.stop().await;
         registration::set(false).map_err(|_| ())
     };
+    let mut access = state.browser.access();
     access.cleanup = result.is_err() && access.listener.is_none() && registration::needs_cleanup();
     let status = access.status();
     drop(access);

@@ -33,7 +33,7 @@ fn app() -> tauri::App<MockRuntime> {
         .build(mock_context(noop_assets()))
         .unwrap();
     // In-memory transport only. No real registration or user configuration.
-    app.state::<AppState>().browser.access().listener = Some(tauri::async_runtime::spawn(async {}));
+    app.state::<AppState>().browser.access().listener = Some(mock_listener());
     app
 }
 
@@ -208,4 +208,70 @@ async fn reconnecting_a_paired_session_does_not_consume_a_slot() {
     let mut new_request = pair();
     new_request["token"] = json!("f".repeat(64));
     assert_eq!(reply(send(&app, new_request).await).await["error"], "busy");
+}
+
+#[tokio::test]
+async fn disabling_during_approval_revokes_sessions_and_rejects_stale_connections() {
+    let app = app();
+    connect(&app).await;
+    let client = send(&app, login()).await;
+    let pending = prompt(&app).await;
+    let state = app.state::<AppState>();
+    state.browser.stop().await;
+    assert!(!browser_status(app.state()).enabled);
+    assert_eq!(browser_status(app.state()).paired, 0);
+    assert!(browser_pending(app.state()).is_none());
+    assert!(browser_respond(app.state(), pending.id, None, None).is_err());
+    assert_eq!(reply(client).await["error"], "denied");
+    assert_eq!(reply(send(&app, pair()).await).await["error"], "disabled");
+    // Simulate a previous listener's delayed request after a fresh enable.
+    {
+        let mut access = state.browser.access();
+        access.epoch += 1;
+        access.listener = Some(mock_listener());
+    }
+    assert_eq!(reply(send(&app, pair()).await).await["error"], "disabled");
+    assert!(browser_pending(app.state()).is_none());
+}
+
+fn mock_listener() -> ListenerTask {
+    let (stop, shutdown) = oneshot::channel();
+    ListenerTask {
+        stop,
+        task: tauri::async_runtime::spawn(async move {
+            let _ = shutdown.await;
+        }),
+    }
+}
+
+// Exercise the actual accept loop and shutdown with an isolated, platform-specific
+// endpoint. No changes to the user's Native Messaging registration.
+#[cfg(any(windows, target_os = "macos"))]
+pub(super) async fn stop_during_pairing(
+    listener: transport::Listener,
+    mut client: impl AsyncRead + AsyncWrite + Unpin,
+) {
+    let app = app();
+    let state = app.state::<AppState>();
+    state.browser.stop().await;
+    state.browser.access().listener = Some(listen(app.handle().clone(), listener, 0));
+    host::send(&mut client, &serde_json::to_vec(&pair()).unwrap())
+        .await
+        .unwrap();
+    let p = prompt(&app).await;
+    timeout(Duration::from_secs(3), state.browser.stop())
+        .await
+        .expect("shutdown must not wait for approval");
+    assert!(browser_pending(app.state()).is_none());
+    assert!(browser_respond(app.state(), p.id, None, Some(code())).is_err());
+    // Shutdown may close the stream or deliver a denial, never a successful pairing.
+    if let Ok(bytes) = timeout(Duration::from_secs(3), host::receive(&mut client, 8192))
+        .await
+        .expect("stopped listener left a connection open")
+    {
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap()["ok"],
+            false
+        );
+    }
 }
