@@ -61,7 +61,7 @@ export function BrowserPreferences() {
     <section className="space-y-2 border-t border-border pt-4" aria-labelledby="browser-access-heading">
       <h3 id="browser-access-heading" className="font-medium">{t("Доступ из браузера")}</h3>
       <p className="text-xs text-muted-foreground">
-        {t("Локальная связь с расширением Passmanager для Chrome, Edge и Brave. Изменения вступают в силу сразу.")}
+        {t("Локальная связь с расширением Passmanager для Chrome, Edge и Brave. Связанное расширение видит названия баз и состояние блокировки.")}
       </p>
       {status ? (
         <>
@@ -166,7 +166,8 @@ export function useBrowserRequest(vaults: VaultInfo[], blocked: boolean, session
   }, [requestId, expires]);
 
   const request = inbox?.request ?? null;
-  const needsUnlock = !vaults.some((vault) => !vault.locked);
+  const targetVault = vaults.find((vault) => vault.id === request?.vaultId);
+  const needsUnlock = request?.vaultId ? !targetVault || targetVault.locked : !vaults.some((vault) => !vault.locked);
   const loadingChoices = request?.action !== "pair" && inbox?.vaults !== vaults;
   const canReview = !!request && !blocked && (
     request.action === "pair" || (!needsUnlock && !loadingChoices && request.choices.length > 0)
@@ -176,7 +177,15 @@ export function useBrowserRequest(vaults: VaultInfo[], blocked: boolean, session
     if (!reviewing) setReview(null);
   }, [reviewing]);
 
-  async function respond(choice: string | null, code: string | null) {
+  const presented = useRef<string | null>(null);
+  useEffect(() => {
+    if (!canReview || !request || request.action === "pair" || presented.current === request.id) return;
+    presented.current = request.id;
+    setError(null);
+    setReview({ id: request.id, vaults });
+  }, [canReview, request, vaults]);
+
+  async function respond(choice: string | null, code: string | null, remember = false) {
     if (!inbox || response.current || blocked || !sessionActive() || Date.now() >= inbox.expires) return;
     if ((choice !== null || code !== null) && !reviewing) return;
     const { id } = inbox.request;
@@ -184,7 +193,7 @@ export function useBrowserRequest(vaults: VaultInfo[], blocked: boolean, session
     setResponding(true);
     setError(null);
     try {
-      await browserAccess.respond(id, choice, code);
+      await browserAccess.respond(id, choice, code, remember);
     } catch {
       if (sessionActive()) setError(code !== null ? "pair" : "request");
     } finally {
@@ -200,7 +209,7 @@ export function useBrowserRequest(vaults: VaultInfo[], blocked: boolean, session
   }
 
   return {
-    request, needsUnlock, loadingChoices, blocked, canReview, reviewing, responding, error, respond,
+    request, targetVault, needsUnlock, loadingChoices, blocked, canReview, reviewing, responding, error, respond,
     openReview: () => {
       if (!canReview || !request) return;
       setError(null);
@@ -229,9 +238,13 @@ export function BrowserRequestBanner({ state }: { state: RequestState }) {
             <p className="font-medium">{requestTitle(request)}</p>
             {request.origin && <bdi dir="ltr" className="font-mono break-all text-xs">{request.origin}</bdi>}
             {request.action !== "pair" && (
-              state.needsUnlock ? <p className="text-xs text-muted-foreground">{t("Разблокируйте базу, чтобы продолжить.")}</p>
+              state.needsUnlock ? <p className="text-xs text-muted-foreground">{state.targetVault
+                ? t("Разблокируйте базу «{0}», чтобы продолжить.", state.targetVault.name)
+                : t("Разблокируйте базу, чтобы продолжить.")}</p>
                 : !state.loadingChoices && request.choices.length === 0 && (
-                  <p className="text-xs text-muted-foreground">{t("В открытых базах нет подходящих записей.")}</p>
+                  <p className="text-xs text-muted-foreground">{state.targetVault
+                    ? t("В выбранной базе нет подходящих записей. Отклоните запрос и смените базу в расширении.")
+                    : t("В открытых базах нет подходящих записей.")}</p>
                 )
             )}
           </div>
@@ -264,6 +277,7 @@ export function BrowserRequestBanner({ state }: { state: RequestState }) {
 
 export function BrowserRequestDialog({ state }: { state: RequestState }) {
   const [code, setCode] = useState("");
+  const [remember, setRemember] = useState(false);
   const [selected, setSelected] = useState<string | null>(null);
   const request = state.request;
   if (!request || !state.reviewing) return null;
@@ -296,7 +310,7 @@ export function BrowserRequestDialog({ state }: { state: RequestState }) {
     >
       <form className="space-y-3" id="browser-request-form" onSubmit={(event) => {
         event.preventDefault();
-        if (approved) void state.respond(pair ? null : selected, pair ? code.toLowerCase() : null);
+        if (approved) void state.respond(pair ? null : selected, pair ? code.toLowerCase() : null, !pair && remember);
       }}>
         {pair ? (
           <>
@@ -335,6 +349,16 @@ export function BrowserRequestDialog({ state }: { state: RequestState }) {
                 </label>
               ))}
             </fieldset>
+            <label className="flex items-start gap-3 text-sm">
+              <input type="checkbox" className="mt-1" checked={remember} disabled={state.responding}
+                onChange={(event) => setRemember(event.target.checked)} />
+              <span>
+                {t("Не спрашивать снова до блокировки")}
+                <span className="block text-xs text-muted-foreground">
+                  {t("Только для этой записи, сайта и действия. Расширение не сохраняет пароли и коды.")}
+                </span>
+              </span>
+            </label>
           </>
         )}
       </form>

@@ -45,6 +45,7 @@ async function worker({ paired = true } = {}) {
   const requests = [];
   const injections = [];
   const badges = [];
+  const local = {};
   const session = paired ? { [sessionKey]: sessionToken } : {};
   const tab = { id: 8, windowId: 3, active: true, url: pageUrl };
   const onMessage = event();
@@ -72,11 +73,20 @@ async function worker({ paired = true } = {}) {
       setTitle: async ({ title }) => { badges.push(title); },
     },
     storage: {
+      local: {
+        get: async () => ({ ...local }),
+        set: async items => Object.assign(local, items),
+        remove: async key => { delete local[key]; },
+      },
       session: {
         get: async () => ({ ...session }),
         set: async (items) => Object.assign(session, items),
         remove: async (key) => { delete session[key]; },
       },
+    },
+    windows: {
+      get: async () => ({ focused: true }),
+      update: async () => assert.fail("Already focused"),
     },
     tabs: {
       get: async () => ({ ...tab }),
@@ -99,14 +109,15 @@ async function worker({ paired = true } = {}) {
   const sender = { id: extensionId, url: popupUrl };
   const send = (payload) => new Promise((resolve) => onMessage.emit(payload, sender, resolve));
   const state = () => send({ type: "state", tabId: tab.id });
-  const fill = (action = "login") => send({
-    type: "fill", action, tabId: tab.id, windowId: tab.windowId, url: pageUrl,
+  const fill = (action = "login", vault = "") => send({
+    type: "fill", action, vault, tabId: tab.id, windowId: tab.windowId, url: pageUrl,
   });
-  return { chrome, requests, injections, badges, session, tab, sender, send, state, fill };
+  return { chrome, requests, injections, badges, session, local, tab, sender, send, state, fill };
 }
 
 async function until(get, predicate = Boolean) {
-  for (let attempt = 0; attempt < 30; attempt++) {
+  const deadline = Date.now() + 1500;
+  while (Date.now() < deadline) {
     const value = await get();
     if (predicate(value)) return value;
     await setImmediate();
@@ -375,5 +386,77 @@ test("replacement, action mutation, and same-document URL changes prevent delive
     assert.equal(site.fill(), "stale");
     assert.equal(site.document.getElementById("password").value, "");
     site.dom.window.close();
+  }
+});
+
+test("first successful fill remembers only the scoped vault and rejects a different reply", async () => {
+  const app = await worker();
+  const vault = "c".repeat(64);
+  const key = "vault:" + createHash("sha256").update(new URL(pageUrl).origin).digest("hex");
+  await app.fill();
+  const first = await until(() => app.requests[0]);
+  assert.deepEqual(app.local, {});
+  first.port.onMessage.emit({ ok: true, ...fakeLogin, vault });
+  assert.equal((await until(app.state, state => !state.pending)).status, "filled");
+  assert.deepEqual(app.local, { [key]: vault });
+  assert.deepEqual(app.session, { [sessionKey]: sessionToken });
+  await app.fill("totp");
+  assert.equal((await until(app.state, state => !state.pending)).status, "stale");
+  assert.equal(app.requests.length, 1);
+  await app.fill("totp", vault);
+  const second = await until(() => app.requests[1]);
+  assert.equal(second.request.vault, vault);
+  second.port.onMessage.emit({ ok: true, code: "031415", vault: "d".repeat(64) });
+  assert.equal((await until(app.state, state => !state.pending)).status, "stale");
+  assert.equal(app.injections.length, 3);
+  assert.deepEqual(app.local, { [key]: vault });
+});
+
+test("picker strips extra metadata and revokes before switching or forgetting a site", async () => {
+  const app = await worker();
+  const page = { tabId: app.tab.id, windowId: app.tab.windowId, url: pageUrl };
+  const vault = { id: "b".repeat(64), name: "Work", locked: true };
+  const options = app.send({ type: "vaults", ...page });
+  const first = await until(() => app.requests[0]);
+  assert.deepEqual(first.request, { version: 1, action: "vaults", origin: new URL(pageUrl).origin, token: sessionToken });
+  first.port.onMessage.emit({ ok: true, vaults: [{ ...vault, ...fakeLogin }, { id: "invalid" }] });
+  assert.deepEqual(await options, { selected: "", vaults: [vault] });
+  const select = id => app.send({ type: "selectVault", vault: id, ...page });
+  const choice = select(vault.id);
+  const change = await until(() => app.requests[1]);
+  assert.equal(change.request.action, "forget");
+  assert.deepEqual(app.local, {});
+  change.port.onMessage.emit({ ok: true });
+  assert.deepEqual(await choice, { selected: vault.id });
+  assert.deepEqual(Object.values(app.local), [vault.id]);
+  const denied = select("");
+  (await until(() => app.requests[2])).port.onMessage.emit({ ok: false, error: "busy" });
+  assert.deepEqual(await denied, { error: "busy" });
+  assert.deepEqual(Object.values(app.local), [vault.id]);
+  const reset = select("");
+  const removal = await until(() => app.requests[3]);
+  assert.equal(removal.request.action, "forget");
+  removal.port.onMessage.emit({ ok: true });
+  assert.deepEqual(await reset, { selected: "" });
+  assert.deepEqual(app.local, {});
+  assert.deepEqual(app.injections, []);
+});
+
+test("returning from desktop approval focuses only the original window and rechecks the tab", async () => {
+  for (const changed of [false, true]) {
+    const app = await worker();
+    let focused = false;
+    app.chrome.windows.get = async () => ({ focused: false });
+    app.chrome.windows.update = async (id, options) => {
+      assert.equal(id, app.tab.windowId);
+      assert.deepEqual(options, { focused: true });
+      focused = true;
+      if (changed) app.tab.active = false;
+    };
+    await app.fill();
+    (await until(() => app.requests[0])).port.onMessage.emit({ ok: true, ...fakeLogin });
+    assert.equal((await until(app.state, state => !state.pending)).status, changed ? "stale" : "filled");
+    assert.equal(focused, true);
+    assert.equal(app.injections.length, changed ? 1 : 2);
   }
 });

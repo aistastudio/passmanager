@@ -17,6 +17,10 @@ fn app() -> tauri::App<MockRuntime> {
         login.set_unprotected(fields::URL, SITE);
         login.set_unprotected(fields::USERNAME, "demo");
         login.set_protected(fields::PASSWORD, "example-password");
+        login.set_protected(
+            fields::OTP,
+            "otpauth://totp/demo?secret=JBSWY3DPEHPK3PXP&digits=6",
+        );
     }
     registry
         .install_new(
@@ -82,8 +86,8 @@ async fn connect(app: &tauri::App<MockRuntime>) {
     let p = prompt(app).await;
     assert!(p.choices.is_empty());
     assert!(!serde_json::to_string(&p).unwrap().contains(TOKEN));
-    browser_respond(app.state(), p.id, None, Some(code())).unwrap();
-    assert!(browser_respond(app.state(), p.id, None, Some(code())).is_err());
+    browser_respond(app.state(), p.id, None, Some(code()), false).unwrap();
+    assert!(browser_respond(app.state(), p.id, None, Some(code()), false).is_err());
     assert_eq!(reply(client).await, json!({"ok":true}));
 }
 
@@ -92,6 +96,8 @@ fn rejects_extra_fields_bad_tokens_and_noncanonical_requests() {
     for (field, value) in [
         ("action", json!("list")),
         ("token", json!("abc")),
+        ("vault", json!("test.kdbx")),
+        ("vault", json!("A".repeat(64))),
         ("version", json!(2)),
         ("password", json!("never")),
         ("origin", json!("http://example.test")),
@@ -112,7 +118,7 @@ async fn requires_pairing_and_one_approval_for_one_fill() {
     assert_eq!(reply(send(&app, login()).await).await["error"], "unpaired");
     let client = send(&app, pair()).await;
     let p = prompt(&app).await;
-    assert!(browser_respond(app.state(), p.id, None, Some("WRONG!".into())).is_err());
+    assert!(browser_respond(app.state(), p.id, None, Some("WRONG!".into()), false).is_err());
     assert_eq!(reply(client).await["error"], "denied");
     assert_eq!(browser_status(app.state()).paired, 0);
     connect(&app).await;
@@ -126,15 +132,24 @@ async fn requires_pairing_and_one_approval_for_one_fill() {
         .as_str()
         .unwrap()
         .to_string();
-    assert!(browser_respond(app.state(), Uuid::new_v4(), Some(selected.clone()), None).is_err());
-    browser_respond(app.state(), p.id, Some(selected.clone()), None).unwrap();
+    assert!(
+        browser_respond(
+            app.state(),
+            Uuid::new_v4(),
+            Some(selected.clone()),
+            None,
+            false
+        )
+        .is_err()
+    );
+    browser_respond(app.state(), p.id, Some(selected.clone()), None, false).unwrap();
     assert_eq!(
         reply(client).await,
-        json!({"ok":true,"username":"demo","password":"example-password"})
+        json!({"ok":true,"username":"demo","password":"example-password","vault":app.state::<AppState>().registry().browser_vaults(SITE)[0]["id"]})
     );
     let client = send(&app, login()).await;
     let p = prompt(&app).await;
-    browser_respond(app.state(), p.id, Some(selected), None).unwrap();
+    browser_respond(app.state(), p.id, Some(selected), None, false).unwrap();
     assert_eq!(reply(client).await["error"], "denied");
 }
 
@@ -152,7 +167,7 @@ async fn locking_cancellation_and_revocation_invalidate_pending_requests() {
         .registry()
         .lock("test.kdbx")
         .unwrap();
-    browser_respond(app.state(), p.id, Some(selected), None).unwrap();
+    browser_respond(app.state(), p.id, Some(selected), None, false).unwrap();
     assert_eq!(reply(client).await["error"], "denied");
     let client = send(&app, login()).await;
     assert!(prompt(&app).await.choices.is_empty());
@@ -161,7 +176,7 @@ async fn locking_cancellation_and_revocation_invalidate_pending_requests() {
     let client = send(&app, login()).await;
     let p = prompt(&app).await;
     assert_eq!(browser_revoke(app.handle().clone(), app.state()).paired, 0);
-    assert!(browser_respond(app.state(), p.id, None, None).is_err());
+    assert!(browser_respond(app.state(), p.id, None, None, false).is_err());
     assert_eq!(reply(client).await["error"], "denied");
     assert_eq!(reply(send(&app, login()).await).await["error"], "unpaired");
 }
@@ -179,7 +194,7 @@ async fn disconnected_or_expired_prompts_cannot_be_approved() {
     })
     .await
     .unwrap();
-    assert!(browser_respond(app.state(), p.id, None, Some(code())).is_err());
+    assert!(browser_respond(app.state(), p.id, None, Some(code()), false).is_err());
     let client = send(&app, pair()).await;
     let p = prompt(&app).await;
     app.state::<AppState>()
@@ -190,7 +205,7 @@ async fn disconnected_or_expired_prompts_cannot_be_approved() {
         .unwrap()
         .wall_deadline = SystemTime::UNIX_EPOCH;
     assert!(browser_pending(app.state()).is_none());
-    assert!(browser_respond(app.state(), p.id, None, Some(code())).is_err());
+    assert!(browser_respond(app.state(), p.id, None, Some(code()), false).is_err());
     drop(client);
 }
 
@@ -221,7 +236,7 @@ async fn disabling_during_approval_revokes_sessions_and_rejects_stale_connection
     assert!(!browser_status(app.state()).enabled);
     assert_eq!(browser_status(app.state()).paired, 0);
     assert!(browser_pending(app.state()).is_none());
-    assert!(browser_respond(app.state(), pending.id, None, None).is_err());
+    assert!(browser_respond(app.state(), pending.id, None, None, false).is_err());
     assert_eq!(reply(client).await["error"], "denied");
     assert_eq!(reply(send(&app, pair()).await).await["error"], "disabled");
     // Simulate a previous listener's delayed request after a fresh enable.
@@ -263,7 +278,7 @@ pub(super) async fn stop_during_pairing(
         .await
         .expect("shutdown must not wait for approval");
     assert!(browser_pending(app.state()).is_none());
-    assert!(browser_respond(app.state(), p.id, None, Some(code())).is_err());
+    assert!(browser_respond(app.state(), p.id, None, Some(code()), false).is_err());
     // Shutdown may close the stream or deliver a denial, never a successful pairing.
     if let Ok(bytes) = timeout(Duration::from_secs(3), host::receive(&mut client, 8192))
         .await
@@ -274,4 +289,134 @@ pub(super) async fn stop_during_pairing(
             false
         );
     }
+}
+
+async fn approve_and_remember(app: &tauri::App<MockRuntime>, request: Value) -> Value {
+    let client = send(app, request).await;
+    let p = prompt(app).await;
+    let choice = serde_json::to_value(&p).unwrap()["choices"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    browser_respond(app.state(), p.id, Some(choice), None, true).unwrap();
+    reply(client).await
+}
+
+#[tokio::test]
+async fn vault_picker_requires_pairing_and_exposes_only_site_scoped_metadata() {
+    let app = app();
+    let mut list = login();
+    list["action"] = json!("vaults");
+    assert_eq!(
+        reply(send(&app, list.clone()).await).await["error"],
+        "unpaired"
+    );
+    connect(&app).await;
+    let first = reply(send(&app, list.clone()).await).await;
+    let row = &first["vaults"][0];
+    assert_eq!(row.as_object().unwrap().len(), 3);
+    assert_eq!(row["locked"], false);
+    assert!(row["name"].is_string());
+    assert_eq!(row["id"].as_str().unwrap().len(), 64);
+    assert!(!first.to_string().contains("demo"));
+    assert!(!first.to_string().contains("example-password"));
+    list["origin"] = json!("https://example.test:7443");
+    let other = reply(send(&app, list.clone()).await).await;
+    assert_ne!(other["vaults"][0]["id"], row["id"]);
+    list["vault"] = row["id"].clone();
+    assert!(parse(&serde_json::to_vec(&list).unwrap()).is_none());
+    list["action"] = json!("login");
+    assert_eq!(
+        reply(send(&app, list).await).await["error"],
+        "vault_missing"
+    );
+    assert!(browser_pending(app.state()).is_none());
+}
+
+#[tokio::test]
+async fn remembered_fills_are_per_session_site_vault_and_action_and_can_be_forgotten() {
+    let app = app();
+    connect(&app).await;
+    let first = approve_and_remember(&app, login()).await;
+    let mut request = login();
+    request["vault"] = first["vault"].clone();
+    assert_eq!(reply(send(&app, request.clone()).await).await, first);
+    let mut foreign = request.clone();
+    foreign["token"] = json!("1".repeat(64));
+    assert_eq!(
+        reply(send(&app, foreign.clone()).await).await["error"],
+        "unpaired"
+    );
+    // A second legitimately paired profile still needs its own approval.
+    let mut other_pair = pair();
+    other_pair["token"] = foreign["token"].clone();
+    let client = send(&app, other_pair).await;
+    let p = prompt(&app).await;
+    let other_code = crate::sync::sha256_hex(foreign["token"].as_str().unwrap().as_bytes());
+    browser_respond(
+        app.state(),
+        p.id,
+        None,
+        Some(other_code[..6].to_owned()),
+        false,
+    )
+    .unwrap();
+    assert_eq!(reply(client).await["ok"], true);
+    let client = send(&app, foreign).await;
+    let p = prompt(&app).await;
+    browser_respond(app.state(), p.id, None, None, false).unwrap();
+    assert_eq!(reply(client).await["error"], "denied");
+
+    let mut otp = request.clone();
+    otp["action"] = json!("totp");
+    assert_eq!(approve_and_remember(&app, otp.clone()).await["ok"], true);
+    let code = reply(send(&app, otp.clone()).await).await;
+    assert_eq!(code["code"].as_str().unwrap().len(), 6);
+    assert!(code.get("password").is_none());
+    assert!(!code.to_string().contains("JBSWY3"));
+    assert_eq!(reply(send(&app, request.clone()).await).await, first);
+
+    let mut forget = login();
+    forget["action"] = json!("forget");
+    assert_eq!(reply(send(&app, forget).await).await, json!({"ok":true}));
+    for action in [request, otp] {
+        let client = send(&app, action).await;
+        let p = prompt(&app).await;
+        assert_eq!(p.vault_id.as_deref(), Some("test.kdbx"));
+        browser_respond(app.state(), p.id, None, None, false).unwrap();
+        assert_eq!(reply(client).await["error"], "denied");
+    }
+}
+
+#[tokio::test]
+async fn all_vaults_never_reuses_a_grant_and_lock_or_repair_clears_it() {
+    let app = app();
+    connect(&app).await;
+    let mut request = login();
+    request["vault"] = approve_and_remember(&app, login()).await["vault"].clone();
+    let client = send(&app, login()).await;
+    let p = prompt(&app).await;
+    assert!(p.vault_id.is_none());
+    browser_respond(app.state(), p.id, None, None, false).unwrap();
+    assert_eq!(reply(client).await["error"], "denied");
+    connect(&app).await;
+    assert_eq!(
+        approve_and_remember(&app, request.clone()).await["ok"],
+        true
+    );
+    app.state::<AppState>().browser.cancel();
+    assert_eq!(
+        approve_and_remember(&app, request.clone()).await["ok"],
+        true
+    );
+    app.state::<AppState>()
+        .registry()
+        .lock("test.kdbx")
+        .unwrap();
+    let client = send(&app, request).await;
+    let p = prompt(&app).await;
+    assert!(p.choices.is_empty());
+    assert_eq!(p.vault_id.as_deref(), Some("test.kdbx"));
+    browser_respond(app.state(), p.id, None, None, false).unwrap();
+    assert_eq!(reply(client).await["error"], "denied");
 }

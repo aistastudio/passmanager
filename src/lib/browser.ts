@@ -6,7 +6,7 @@ export type BrowserStatus = { enabled: boolean; paired: number; cleanup: boolean
 
 type BrowserChoice = { id: string; title: string; username: string; vault: string; path: string; group: string };
 
-export type BrowserRequest = { id: string; secondsLeft: number } & (
+export type BrowserRequest = { id: string; secondsLeft: number; vaultId?: string | null } & (
   | { action: "pair"; origin: null; choices: [] }
   | { action: "login" | "totp"; origin: string; choices: BrowserChoice[] }
 );
@@ -17,15 +17,15 @@ export const browserAccess = {
   enable: (enabled: boolean) => invoke<BrowserStatus>("browser_enable", { enabled }),
   revoke: () => invoke<BrowserStatus>("browser_revoke"),
   pending: () => invoke<BrowserRequest | null>("browser_pending"),
-  respond: (id: string, choice: string | null, code: string | null) =>
-    invoke<void>("browser_respond", { id, choice, code }),
+  respond: (id: string, choice: string | null, code: string | null, remember = false) =>
+    invoke<void>("browser_respond", { id, choice, code, remember }),
   onChange: (callback: () => void) => listen("browser-request", callback),
 };
 
 export const browserText = translator({
   "Доступ из браузера": "Browser access",
-  "Локальная связь с расширением Passmanager для Chrome, Edge и Brave. Изменения вступают в силу сразу.":
-    "Connects the Passmanager extension for Chrome, Edge and Brave to this app on your computer. Changes take effect immediately.",
+  "Локальная связь с расширением Passmanager для Chrome, Edge и Brave. Связанное расширение видит названия баз и состояние блокировки.":
+    "Connects the Passmanager extension for Chrome, Edge and Brave to this app on your computer. The paired extension can see vault names and lock status.",
   "Включить доступ": "Enable browser access",
   "Отключить доступ": "Disable browser access",
   "Повторить удаление": "Retry removal",
@@ -50,6 +50,10 @@ export const browserText = translator({
   "Без названия": "Untitled",
   "Разблокируйте базу, чтобы продолжить.": "Unlock a vault to continue.",
   "В открытых базах нет подходящих записей.": "No matching entries in the unlocked vaults.",
+  "Разблокируйте базу «{0}», чтобы продолжить.": "Unlock “{0}” to continue.",
+  "В выбранной базе нет подходящих записей. Отклоните запрос и смените базу в расширении.": "No matching entries in the selected vault. Deny this request and switch vaults in the extension.",
+  "Не спрашивать снова до блокировки": "Don’t ask again until lock",
+  "Только для этой записи, сайта и действия. Расширение не сохраняет пароли и коды.": "Only for this entry, site and action. The extension never stores passwords or codes.",
   "Просмотреть запрос": "Review request",
   "Отклонить": "Deny",
   "Разрешить заполнение": "Allow fill",

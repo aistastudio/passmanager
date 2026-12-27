@@ -8,7 +8,7 @@
   "pairing": { "message": "Waiting for Passmanager to connect…" },
   "pairing_instruction": { "message": "Enter this code in the Passmanager desktop app." },
   "paired": { "message": "Connected for this browser session." },
-  "waiting": { "message": "Approve the request in the Passmanager desktop app." },
+  "waiting": { "message": "Waiting for Passmanager…" },
   "filled": { "message": "Filled. Review the form before continuing." },
   "denied": { "message": "The request was declined." },
   "expired": { "message": "The request expired. Try again." },
@@ -18,5 +18,14 @@
   "unpaired": { "message": "Reconnect the extension to the Passmanager desktop app." },
   "unsupported": { "message": "Filling is available on HTTPS pages." },
   "no_form": { "message": "An available sign-in or one-time-code field could not be identified. Scroll to the form or enter the details yourself." },
-  "stale": { "message": "The original tab, page, or form changed. Start a new request." }
+  "stale": { "message": "The original tab, page, or form changed. Start a new request." },
+  "site_vault": { "message": "Vault for this site" },
+  "forget_site": { "message": "Reset choice" },
+  "all_vaults": { "message": "All unlocked vaults" },
+  "vault_locked": { "message": "locked" },
+  "vault_hint": { "message": "Choose a vault or let Passmanager remember it after the first fill." },
+  "vault_selected": { "message": "Reset to choose another account and clear permissions for this site." },
+  "vault_unlock": { "message": "Passmanager will open this vault for you to unlock." },
+  "vault_missing": { "message": "Vault unavailable. Choose another vault." },
+  "vault_loading": { "message": "Loading vaults…" }
 }

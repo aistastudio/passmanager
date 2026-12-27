@@ -52,7 +52,10 @@ The 0.9 preview uses an unpacked [browser extension](extension). The desktop app
 1. In Passmanager, choose **Settings → Browser access → Enable browser access** and close Settings.
 2. In your browser’s extensions manager, enable developer mode and choose **Load unpacked**. Select the `extension` folder containing `manifest.json`.
 3. Click the extension icon and **Connect to Passmanager**. Review the request in the desktop app and enter the six characters shown in the extension.
-4. On an HTTPS login page, click **Fill login and password**. Verify the origin in the app, select one entry and approve. A one-time code requires a separate request.
+4. On an HTTPS login page, choose a vault under **Vault for this site** or keep **All unlocked vaults**. Click **Fill login and password**. Passmanager comes to the foreground. Check the origin, choose an entry and approve.
+5. For one-click fills, check **Don’t ask again until lock** when approving. One-time codes require separate permission.
+
+The extension remembers the vault when you select one or after the first successful fill. It requests fresh credentials from the app on each click. Switch vaults in the dropdown or use **Reset choice** to pick another account and revoke permissions for this site in the current session.
 
 The preview supports unambiguous visible forms that use POST to the same HTTPS origin. Site scripts can read filled fields before submission. Verify the address every time. Pair again after restarting the browser or desktop app. Use **Revoke all pairings** in Settings to disconnect every browser.
 

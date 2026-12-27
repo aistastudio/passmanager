@@ -49,7 +49,7 @@ fn matches(entry: &Entry, origin: &str, action: Action) -> bool {
         Action::Totp => entry_totp_uri(entry, None)
             .ok()
             .is_some_and(|uri| parse_totp(&uri).is_some()),
-        Action::Pair => false,
+        Action::Vaults | Action::Forget | Action::Pair => false,
     }
 }
 
@@ -66,16 +66,51 @@ fn handle(request: Uuid, vault: &Vault, action: Action, entry: EntryId) -> Strin
     )
 }
 
+// Do not transmit file paths or stable cross-site identifiers to the extension.
+fn vault_ref(origin: &str, vault: &Vault) -> String {
+    sha256_hex(format!("browser-v1:{origin}\0{}", vault.id).as_bytes())
+}
+
+pub(crate) struct Fill {
+    pub packet: Zeroizing<Vec<u8>>,
+    pub vault: String,
+    pub entry: EntryId,
+}
+
 impl Registry {
+    pub(crate) fn browser_vaults(&self, origin: &str) -> Vec<serde_json::Value> {
+        self.vaults
+            .iter()
+            .map(|vault| {
+                serde_json::json!({
+                    "id": vault_ref(origin, vault),
+                    "name": vault.name,
+                    "locked": vault.open.is_none(),
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn browser_vault_id(&self, origin: &str, key: &str) -> Option<String> {
+        self.vaults
+            .iter()
+            .find(|v| vault_ref(origin, v) == key)
+            .map(|v| v.id.clone())
+    }
+
     pub(crate) fn browser_choices(
         &self,
         request: Uuid,
         origin: &str,
         action: Action,
+        only: Option<&str>,
     ) -> Vec<Choice> {
         let mut rows = vec![];
         for vault in &self.vaults {
             let Some(open) = &vault.open else { continue };
+            if only.is_some_and(|key| key != vault_ref(origin, vault)) {
+                continue;
+            }
             let bin = recycle_bin_id(&open.db);
             for entry in open.db.iter_all_entries() {
                 if in_recycle_bin(&open.db, entry.parent().id(), bin)
@@ -106,21 +141,27 @@ impl Registry {
         origin: &str,
         action: Action,
         choice: &str,
-    ) -> Option<Zeroizing<Vec<u8>>> {
+        only: Option<&str>,
+    ) -> Option<Fill> {
         #[derive(Serialize)]
         struct Login<'a> {
             ok: bool,
+            vault: &'a str,
             username: &'a str,
             password: &'a str,
         }
         #[derive(Serialize)]
         struct Otp<'a> {
             ok: bool,
+            vault: &'a str,
             code: &'a str,
         }
 
         for vault in &self.vaults {
             let Some(open) = &vault.open else { continue };
+            if only.is_some_and(|key| key != vault_ref(origin, vault)) {
+                continue;
+            }
             let Some(candidate) = open
                 .db
                 .iter_all_entries()
@@ -133,10 +174,12 @@ impl Registry {
                 return None;
             }
             let mut output = Zeroizing::new(Vec::new());
+            let key = vault_ref(origin, vault);
             match action {
                 Action::Login => {
                     let login = Login {
                         ok: true,
+                        vault: &key,
                         username: entry.get_username()?,
                         password: entry.get_password()?,
                     };
@@ -149,14 +192,19 @@ impl Registry {
                         &mut *output,
                         &Otp {
                             ok: true,
+                            vault: &key,
                             code: &code,
                         },
                     )
                     .ok()?;
                 }
-                Action::Pair => return None,
+                Action::Vaults | Action::Forget | Action::Pair => return None,
             }
-            return Some(output);
+            return Some(Fill {
+                packet: output,
+                vault: key,
+                entry: entry.id(),
+            });
         }
         None
     }
@@ -224,7 +272,7 @@ mod tests {
                 .unwrap()
                 .id;
             let req = Uuid::new_v4();
-            let rows = registry.browser_choices(req, SITE, Action::Login);
+            let rows = registry.browser_choices(req, SITE, Action::Login, None);
             assert_eq!(rows.len(), 1);
             assert!(
                 !serde_json::to_string(&rows)
@@ -233,22 +281,22 @@ mod tests {
             );
             let selected = &rows[0].id;
             let read = |r: &Registry, request, origin, action| {
-                r.browser_fill(request, origin, action, selected)
+                r.browser_fill(request, origin, action, selected, None)
             };
             assert!(read(&registry, Uuid::new_v4(), SITE, Action::Login).is_none());
             assert!(read(&registry, req, "https://other.test", Action::Login).is_none());
             let reply = read(&registry, req, SITE, Action::Login).unwrap();
             assert_eq!(
-                serde_json::from_slice::<serde_json::Value>(&reply).unwrap(),
-                serde_json::json!({"ok":true,"username":"demo","password":"example-password"})
+                serde_json::from_slice::<serde_json::Value>(&reply.packet).unwrap(),
+                serde_json::json!({"ok":true,"vault":vault_ref(SITE,&registry.vaults[0]),"username":"demo","password":"example-password"})
             );
             assert!(read(&registry, req, SITE, Action::Totp).is_none());
-            let otp = registry.browser_choices(req, SITE, Action::Totp);
+            let otp = registry.browser_choices(req, SITE, Action::Totp, None);
             let code = registry
-                .browser_fill(req, SITE, Action::Totp, &otp[0].id)
+                .browser_fill(req, SITE, Action::Totp, &otp[0].id, None)
                 .unwrap();
-            let result: serde_json::Value = serde_json::from_slice(&code).unwrap();
-            assert_eq!(result.as_object().unwrap().len(), 2);
+            let result: serde_json::Value = serde_json::from_slice(&code.packet).unwrap();
+            assert_eq!(result.as_object().unwrap().len(), 3);
             assert_eq!(result["code"].as_str().unwrap().len(), digits);
             registry.get_mut(&vault).unwrap().touch();
             assert!(read(&registry, req, SITE, Action::Login).is_none());
@@ -257,7 +305,7 @@ mod tests {
                 .unwrap();
             assert!(
                 registry
-                    .browser_choices(req, SITE, Action::Login)
+                    .browser_choices(req, SITE, Action::Login, None)
                     .is_empty()
             );
             registry.lock(&vault).unwrap();
@@ -285,18 +333,32 @@ mod tests {
         // Exercise the vault identity check independently of the generation nonce.
         registry.vaults[1].generation = registry.vaults[0].generation;
         let req = Uuid::new_v4();
-        let rows = registry.browser_choices(req, SITE, Action::Login);
+        let rows = registry.browser_choices(req, SITE, Action::Login, None);
         assert_eq!(rows.len(), 2);
         assert_ne!(rows[0].id, rows[1].id);
+        let key = vault_ref(SITE, &registry.vaults[1]);
+        let selected = registry.browser_choices(req, SITE, Action::Login, Some(&key));
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].id, rows[1].id);
+        assert!(
+            registry
+                .browser_fill(req, SITE, Action::Login, &rows[0].id, Some(&key))
+                .is_none()
+        );
         registry.lock(&rows[1].path).unwrap();
         assert!(
             registry
-                .browser_fill(req, SITE, Action::Login, &rows[1].id)
+                .browser_choices(req, SITE, Action::Login, Some(&key))
+                .is_empty()
+        );
+        assert!(
+            registry
+                .browser_fill(req, SITE, Action::Login, &rows[1].id, None)
                 .is_none()
         );
         assert!(
             registry
-                .browser_fill(req, SITE, Action::Login, &rows[0].id)
+                .browser_fill(req, SITE, Action::Login, &rows[0].id, None)
                 .is_some()
         );
     }

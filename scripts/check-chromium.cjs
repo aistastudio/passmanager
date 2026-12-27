@@ -25,10 +25,15 @@ process.stdin.on("data", chunk => {
   assert.equal(msg.version, 1);
   assert.match(msg.token, /^[a-f0-9]{64}$/);
   if (msg.action !== "pair") assert.equal(msg.origin, "https://example.test");
+  const vault = "b".repeat(64);
+  if (msg.action === "login") assert.equal(msg.vault, undefined);
+  if (msg.action === "totp") assert.equal(msg.vault, vault);
   const results = {
+    vaults: { ok: true, vaults: [{ id: vault, name: "Work", locked: false }] },
+    forget: { ok: true },
     pair: { ok: true },
-    login: { ok: true, username: "demo", password: "fixture-only" },
-    totp: { ok: true, code: "012345" }
+    login: { ok: true, vault, username: "demo", password: "fixture-only" },
+    totp: { ok: true, vault, code: "012345" }
   };
   const reply = Buffer.from(JSON.stringify(results[msg.action]));
   const prefix = Buffer.alloc(4);
@@ -101,7 +106,14 @@ async function openPopup(context) {
       await send("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1 });
     }
   }
-  return { read, click };
+  async function chooseWork() {
+    await until(() => read('!!document.querySelector("#vault:enabled")'));
+    await read('document.getElementById("vault").focus()');
+    for (const type of ["keyDown", "keyUp"]) {
+      await send("Input.dispatchKeyEvent", { type, key: "w", code: "KeyW", text: type === "keyDown" ? "w" : "" });
+    }
+  }
+  return { read, click, chooseWork };
 }
 
 async function main() {
@@ -139,10 +151,18 @@ async function main() {
     await page.waitForFunction(() => document.querySelector("[type=password]").value === "fixture-only");
     assert.equal(await page.locator("[autocomplete=username]").inputValue(), "demo");
     assert.equal(await page.locator("[autocomplete=one-time-code]").inputValue(), "");
+    await until(() => popup.read('document.getElementById("vault").value === "b".repeat(64)'));
     await popup.click("totp");
     await page.waitForFunction(() => document.querySelector("[autocomplete=one-time-code]").value === "012345");
+    await popup.click("forget");
+    await until(() => popup.read('document.getElementById("vault").value === "" && document.getElementById("forget").hidden'));
+    await popup.chooseWork();
+    await until(() => popup.read('document.getElementById("vault").value === "b".repeat(64) && !document.getElementById("forget").hidden'));
+    const preferences = await worker.evaluate(() => chrome.storage.local.get(null));
+    assert.deepEqual(Object.values(preferences), ["b".repeat(64)]);
+    assert.match(Object.keys(preferences)[0], /^vault:[a-f0-9]{64}$/);
     assert.equal(page.url(), site);
-    console.log("Chromium popup, Native Messaging fixture, login and separate TOTP passed");
+    console.log("Chromium popup, Native Messaging fixture, login, TOTP, reset and manual vault selection passed");
   } finally {
     await context?.close();
     fs.rmSync(home, { recursive: true, force: true });

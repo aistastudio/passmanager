@@ -1080,6 +1080,13 @@ function AppShell({
       cloudOpen,
   );
   const browser = useBrowserRequest(vaults, modalOpen || changingData || loading, () => !expiredSession.current);
+  const routedBrowserRequest = useRef<string | null>(null);
+  useEffect(() => {
+    const { request, targetVault, blocked, loadingChoices } = browser;
+    if (!request || blocked || loadingChoices || !targetVault?.locked || routedBrowserRequest.current === request.id) return;
+    routedBrowserRequest.current = request.id;
+    selectVault(targetVault.id);
+  }, [browser.request, browser.targetVault, browser.blocked, browser.loadingChoices, selectVault]);
   const {
     running: backgroundVault,
     runningRef: backgroundRef,

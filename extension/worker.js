@@ -4,7 +4,7 @@ const HOST = "dev.passmanager.browser";
 const SESSION_KEY = "browserPairingToken";
 const POPUP = chrome.runtime.getURL("popup.html");
 const NATIVE_TIMEOUT = 65_000;
-const NATIVE_ERRORS = new Set(["denied", "expired", "disabled", "busy", "unavailable", "unpaired"]);
+const NATIVE_ERRORS = new Set(["denied", "expired", "disabled", "busy", "unavailable", "unpaired", "vault_missing"]);
 
 let pending;
 let feedback;
@@ -86,6 +86,44 @@ async function isCurrent(operation) {
   }
 }
 
+const validVault = (value) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+
+// Only a site-specific opaque vault identifier is persisted. Keep the token
+// session-only and fetch the list of labels afresh each time the popup opens.
+async function siteKey(origin) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(origin));
+  return "vault:" + toHex(new Uint8Array(digest));
+}
+
+async function currentVault(key) {
+  const value = (await chrome.storage.local.get(key))[key];
+  return validVault(value) ? value : "";
+}
+
+async function vaultOptions(operation, change) {
+  const url = secureUrl(operation.url);
+  if (!url || !await isCurrent(operation)) return { error: "stale" };
+  const token = await pairedToken();
+  if (!token) return { error: "unpaired" };
+  const key = await siteKey(url.origin);
+  const request = { version: 1, token, origin: url.origin, action: change ? "forget" : "vaults" };
+  const reply = await nativeRequest(operation, request);
+  const error = replyError(reply);
+  if (error === "unpaired") await chrome.storage.session.remove(SESSION_KEY);
+  if (error) return { error };
+  if (!await isCurrent(operation)) return { error: "stale" };
+  if (change) {
+    if (operation.vault) await chrome.storage.local.set({ [key]: operation.vault });
+    else await chrome.storage.local.remove(key);
+    feedback = undefined;
+    return { selected: operation.vault };
+  }
+  if (!Array.isArray(reply.vaults)) return { error: "unavailable" };
+  const vaults = reply.vaults.filter(v => validVault(v?.id) && typeof v.name === "string" &&
+    typeof v.locked === "boolean").map(({ id, name, locked }) => ({ id, name, locked }));
+  return { vaults, selected: await currentVault(key) };
+}
+
 async function fill(operation) {
   const url = secureUrl(operation.url);
   if (!url) return "unsupported";
@@ -95,6 +133,9 @@ async function fill(operation) {
   if (operation.invalidated) return "stale";
   if (!token) return "unpaired";
 
+  const key = await siteKey(url.origin);
+  const vault = await currentVault(key);
+  if (operation.invalidated || vault !== operation.vault) return "stale";
   const requestId = crypto.randomUUID();
   let probe;
   try {
@@ -114,6 +155,7 @@ async function fill(operation) {
     version: 1,
     origin: url.origin,
     action: operation.action,
+    ...(vault ? { vault } : {}),
     token,
   });
   if (operation.invalidated) return "stale";
@@ -121,6 +163,7 @@ async function fill(operation) {
   if (error === "unpaired") await chrome.storage.session.remove(SESSION_KEY);
   if (error) return error;
 
+  if (vault && reply.vault !== vault) return "stale";
   let credentials;
   if (operation.action === "login" && typeof reply.username === "string" &&
       typeof reply.password === "string" && !/[\r\n]/.test(reply.username) &&
@@ -135,6 +178,14 @@ async function fill(operation) {
 
   if (!await isCurrent(operation)) return "stale";
   try {
+    // Desktop approval can completely cover the page. Return to the original
+    // window without selecting another tab or relaxing the visibility check.
+    const browser = await chrome.windows.get(operation.windowId);
+    if (!browser.focused) {
+      if (browser.state === "minimized" || !await isCurrent(operation)) return "stale";
+      await chrome.windows.update(operation.windowId, { focused: true });
+    }
+    if (!await isCurrent(operation)) return "stale";
     const [result] = await chrome.scripting.executeScript({
       target: { tabId: operation.tabId, documentIds: [probe.documentId] },
       world: "ISOLATED",
@@ -143,7 +194,13 @@ async function fill(operation) {
       injectImmediately: true,
     });
     if (result?.frameId === 0 && result.documentId === probe.documentId) {
-      if (result.result === "filled" || result.result === "no_form") return result.result;
+      if (result.result === "filled") {
+        if (!vault && validVault(reply.vault)) {
+          await chrome.storage.local.set({ [key]: reply.vault }).catch(() => {});
+        }
+        return "filled";
+      }
+      if (result.result === "no_form") return "no_form";
     }
   } catch {
     // The browser may have discarded the original document during approval.
@@ -198,9 +255,25 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
   }
 
   const isPair = message.type === "pair";
-  const isFill = message.type === "fill" && ["login", "totp"].includes(message.action) &&
-    Number.isInteger(message.tabId) && Number.isInteger(message.windowId) &&
+  const isPage = Number.isInteger(message.tabId) && Number.isInteger(message.windowId) &&
     typeof message.url === "string";
+  const vault = message.vault ?? "";
+  if (vault !== "" && !validVault(vault)) return;
+  if (isPage && (message.type === "vaults" || message.type === "selectVault")) {
+    if (pending) {
+      respond({ error: "busy" });
+      return;
+    }
+    const change = message.type === "selectVault";
+    const operation = { tabId: message.tabId, windowId: message.windowId, url: message.url, vault, status: "waiting" };
+    if (change) pending = operation;
+    void vaultOptions(operation, change).catch(() => ({ error: "unavailable" })).then(result => {
+      if (change) pending = undefined;
+      respond(result);
+    });
+    return true;
+  }
+  const isFill = isPage && message.type === "fill" && ["login", "totp"].includes(message.action);
   if (!isPair && !isFill) return;
   if (pending) {
     respond({ status: "busy" });
@@ -210,7 +283,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     void run({ status: "pairing" }, pair);
   } else {
     const { action, tabId, windowId, url } = message;
-    void run({ action, tabId, windowId, url, status: "waiting" }, fill);
+    void run({ action, tabId, windowId, url, vault, status: "waiting" }, fill);
   }
   respond({ accepted: true });
 });

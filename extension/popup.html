@@ -20,6 +20,14 @@
         <p id="pairing-instruction" data-i18n="pairing_instruction"></p>
         <output id="pair-code"></output>
       </section>
+      <section id="vault-section" hidden>
+        <div class="vault-label">
+          <label for="vault" data-i18n="site_vault"></label>
+          <button type="button" id="forget" data-i18n="forget_site" hidden></button>
+        </div>
+        <select id="vault" disabled></select>
+        <p id="vault-hint"></p>
+      </section>
       <div class="actions">
         <button id="login" type="button" data-i18n="fill_login" disabled></button>
         <button id="totp" type="button" data-i18n="fill_totp" disabled></button>

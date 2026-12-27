@@ -71,7 +71,7 @@ test("наружный запрос не мешает другому диало�
   expect(browserAccess.respond).not.toHaveBeenCalled();
   fireEvent.click(submit);
   await flush();
-  expect(browserAccess.respond).toHaveBeenCalledExactlyOnceWith("pair", null, "ab12cd");
+  expect(browserAccess.respond).toHaveBeenCalledExactlyOnceWith("pair", null, "ab12cd", false);
   expect(screen.queryByRole("dialog")).toBeNull();
 });
 
@@ -110,7 +110,6 @@ test.each([
   click("Разблокировать");
   await flush();
   expect(browserAccess.respond).not.toHaveBeenCalled();
-  click("Просмотреть запрос");
   const dialog = screen.getByRole("dialog", { name: title });
   const submit = within(dialog).getByRole<HTMLButtonElement>("button", { name: "Разрешить заполнение" });
   expect(within(dialog).getByText("https://example.test:7443")).toBeTruthy();
@@ -122,7 +121,7 @@ test.each([
   expect(browserAccess.respond).not.toHaveBeenCalled();
   fireEvent.click(submit);
   await flush();
-  expect(browserAccess.respond).toHaveBeenCalledExactlyOnceWith("login", "opaque", null);
+  expect(browserAccess.respond).toHaveBeenCalledExactlyOnceWith("login", "opaque", null, false);
 });
 
 test("запрос истекает даже в открытом диалоге и не возобновляется при возвращении в окно", async () => {
@@ -152,7 +151,6 @@ test("автоблокировка скрывает диалог, после п�
   await flush();
   await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
   await publish(login);
-  click("Просмотреть запрос");
   fireEvent.click(screen.getByRole("radio", { name: /Test account/ }));
   await act(async () => { await vi.advanceTimersByTimeAsync(30_001); });
   expect(screen.queryByRole("dialog")).toBeNull();
@@ -165,7 +163,6 @@ test("автоблокировка скрывает диалог, после п�
   fireEvent.change(screen.getByLabelText("Мастер-пароль"), { target: { value: "demo" } });
   click("Разблокировать");
   await flush();
-  click("Просмотреть запрос");
   expect(screen.getByRole<HTMLInputElement>("radio", { name: /Test account/ }).checked).toBe(false);
   expect(screen.getByRole<HTMLButtonElement>("button", { name: "Разрешить заполнение" }).disabled).toBe(true);
 });
@@ -177,7 +174,7 @@ test("запрос можно отклонить при закрытых баз�
   await flush();
   click("Отклонить");
   await flush();
-  expect(browserAccess.respond).toHaveBeenCalledExactlyOnceWith("login", null, null);
+  expect(browserAccess.respond).toHaveBeenCalledExactlyOnceWith("login", null, null, false);
   expect(screen.queryByRole("button", { name: "Отклонить" })).toBeNull();
 });
 
@@ -229,13 +226,12 @@ test("путь к группе различает одинаковые запи�
   pending = { ...login, choices: [first, { ...first, id: "other", group: "Archive / Mail" }] };
   render(<App />);
   await flush();
-  click("Просмотреть запрос");
   const dialog = screen.getByRole("dialog", { name: "Заполнить логин и пароль" });
   expect(within(dialog).getByRole("radio", { name: /Test account.*Work.*Web \/ Mail/ })).toBeTruthy();
   fireEvent.click(within(dialog).getByRole("radio", { name: /Test account.*Work.*Archive \/ Mail/ }));
   click("Разрешить заполнение");
   await flush();
-  expect(browserAccess.respond).toHaveBeenCalledExactlyOnceWith("login", "other", null);
+  expect(browserAccess.respond).toHaveBeenCalledExactlyOnceWith("login", "other", null, false);
 });
 
 test("демо не показывает настройки доступа и не запускает обмен с расширением", async () => {
@@ -246,4 +242,31 @@ test("демо не показывает настройки доступа и н
   expect(screen.queryByRole("heading", { name: "Доступ из браузера" })).toBeNull();
   expect(browserAccess.pending).not.toHaveBeenCalled();
   expect(browserAccess.onChange).not.toHaveBeenCalled();
+});
+
+test("запрос к закрытой базе открывает её разблокировку, даже если доступна другая база", async () => {
+  render(<App />);
+  await flush();
+  expect((await api.listVaults()).some(v => !v.locked)).toBe(true);
+  await publish({ ...login, vaultId: "vault-work", choices: [] });
+  expect(screen.getByText("Разблокируйте базу «Работа», чтобы продолжить.")).toBeTruthy();
+  expect(screen.getByLabelText("Мастер-пароль")).toBeTruthy();
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(browserAccess.respond).not.toHaveBeenCalled();
+});
+
+test("запоминание разрешения требует отдельного согласия для каждого запроса", async () => {
+  render(<App />);
+  await flush();
+  await publish(login);
+  const remember = () => screen.getByRole<HTMLInputElement>("checkbox", { name: /Не спрашивать снова до блокировки/ });
+  expect(remember().checked).toBe(false);
+  fireEvent.click(screen.getByRole("radio", { name: /Test account/ }));
+  fireEvent.click(remember());
+  click("Разрешить заполнение");
+  await flush();
+  expect(browserAccess.respond).toHaveBeenCalledExactlyOnceWith("login", "opaque", null, true);
+  await publish({ ...login, id: "otp", action: "totp" });
+  expect(remember().checked).toBe(false);
+  expect(screen.getByRole<HTMLInputElement>("radio", { name: /Test account/ }).checked).toBe(false);
 });
