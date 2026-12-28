@@ -200,6 +200,25 @@ test("native settings opt in, report English session count, revoke and turn acce
   expect(enable.mock.calls).toEqual([[true], [false]]);
 });
 
+test("a moved app offers explicit repair without revoking pairings or enabling automatically", async () => {
+  vi.mocked(browserAccess.status).mockResolvedValue({ enabled: false, paired: 0, repair: true, cleanup: false });
+  const enable = vi.spyOn(browserAccess, "enable").mockResolvedValue({ enabled: true, paired: 1, cleanup: false });
+  const revoke = vi.spyOn(browserAccess, "revoke");
+  render(<App />);
+  await flush();
+  click("Настройки");
+  await flush();
+  expect(screen.getByRole("alert").textContent).toContain("переместили или переустановили");
+  expect(screen.queryByRole("button", { name: "Повторить удаление" })).toBeNull();
+  expect(enable).not.toHaveBeenCalled();
+  click("Восстановить доступ");
+  await flush();
+  expect(enable.mock.calls).toEqual([[true]]);
+  expect(revoke).not.toHaveBeenCalled();
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.getByRole("button", { name: "Отключить доступ" })).toBeTruthy();
+});
+
 test("settings can retry native registration removal after access is disabled", async () => {
   setLanguage("en");
   vi.mocked(browserAccess.status).mockResolvedValue({ enabled: true, paired: 1, cleanup: false });

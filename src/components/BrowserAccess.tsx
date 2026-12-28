@@ -95,14 +95,19 @@ export function BrowserPreferences() {
               ))}
             </div>
           ))}
-          {!status.enabled && status.cleanup && (
+          {!status.enabled && status.repair && (
+            <p role="alert" className="text-xs text-muted-foreground">
+              {t("Браузер не подключён к этой копии Passmanager. Если вы переместили или переустановили приложение, восстановите доступ и проверьте связь в расширении.")}
+            </p>
+          )}
+          {!status.enabled && !status.repair && status.cleanup && (
             <p role="alert" className="text-xs text-destructive">
               {t("Доступ из браузера выключен. Требуется завершить удаление настроек связи.")}
             </p>
           )}
           <div className="flex flex-wrap gap-2">
             <Button size="sm" disabled={busy} onClick={() => void update(() => browserAccess.enable(!status.enabled))}>
-              {status.enabled ? t("Отключить доступ") : t("Включить доступ")}
+              {status.enabled ? t("Отключить доступ") : status.repair ? t("Восстановить доступ") : t("Включить доступ")}
             </Button>
             {status.enabled && status.storageUnavailable && (
               <Button size="sm" variant="ghost" disabled={busy} onClick={() => void update(() => browserAccess.enable(true))}>
@@ -114,9 +119,9 @@ export function BrowserPreferences() {
                 {t("Отозвать все связи")}
               </Button>
             )}
-            {!status.enabled && status.cleanup && (
-              <Button size="sm" disabled={busy} onClick={() => void update(() => browserAccess.enable(false))}>
-                {t("Повторить удаление")}
+            {!status.enabled && (status.cleanup || status.repair) && (
+              <Button size="sm" variant="ghost" disabled={busy} onClick={() => void update(() => browserAccess.enable(false))}>
+                {status.repair ? t("Удалить настройки связи") : t("Повторить удаление")}
               </Button>
             )}
           </div>

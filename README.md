@@ -57,7 +57,9 @@ The 0.11 preview uses an unpacked [browser extension](extension). The desktop ap
 
 Passmanager remembers the vault for each site. Use **Choose entries** to share specific accounts until lock. Click **Fill** or **TOTP** beside an account. The star sets the default for this site and its keyboard shortcuts. The choice survives a restart. Fill permissions still expire on lock.
 
-Use **Check connection** to verify the desktop connection and pairing. Choose **Add entry** to open the desktop editor with the current site, select a group and generate a password. Add other exact HTTPS sites to an entry when a service uses several domains.
+If you moved or reinstalled Passmanager, open the installed copy. Go to **Settings → Browser access** and choose **Restore browser access** if offered. Close Settings, then choose **Check connection** in the extension.
+
+Choose **Add entry** to open the desktop editor with the current site, select a group and generate a password. Add other exact HTTPS sites to an entry when a service uses several domains.
 
 Pairing normally ends on restart. On a trusted computer, opt in to keeping the browser paired. **Settings → Browser access** shows each browser, its last request and its permissions. Revoke a single permission or disconnect a browser there. Screen lock and sleep lock vaults and clear permissions. A saved pairing alone cannot unlock a vault.
 

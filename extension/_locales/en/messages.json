@@ -14,7 +14,7 @@
   "expired": { "message": "The request expired. Try again." },
   "disabled": { "message": "Browser integration is off in the Passmanager desktop app." },
   "busy": { "message": "Passmanager is handling another request. Try again when it finishes." },
-  "unavailable": { "message": "The desktop app is unavailable. Open Passmanager and check that browser integration is enabled." },
+  "unavailable": { "message": "Open the installed Passmanager app. In Settings → Browser access, enable or restore access, then check the connection again." },
   "unpaired": { "message": "Reconnect the extension to the Passmanager desktop app." },
   "unsupported": { "message": "Open an HTTPS page to fill a form." },
   "no_matches": { "message": "No matches in the selected unlocked vaults. Check the site address or switch vaults." },

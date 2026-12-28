@@ -143,28 +143,55 @@ pub(super) fn needs_cleanup() -> bool {
     })
 }
 
-pub(super) fn registered() -> bool {
-    let Ok((paths, marker)) = paths() else {
-        return false;
-    };
-    if !opted_in(&marker) {
-        return false;
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Registration {
+    Disabled,
+    Ready,
+    Repair,
+    Cleanup,
+}
+
+fn inspect(paths: &[PathBuf], marker: &Path, exe: &Path) -> Registration {
+    if !opted_in(marker) {
+        return if paths.iter().any(|p| owned(p).unwrap_or(false)) {
+            Registration::Cleanup
+        } else {
+            Registration::Disabled
+        };
     }
-    let Ok(json) = std::env::current_exe().and_then(|path| manifest(&path)) else {
-        return false;
-    };
-    #[cfg(windows)]
-    if !registry_paths().iter().all(|key| {
-        windows_registry::CURRENT_USER
-            .open(key)
-            .and_then(|k| k.get_string(""))
-            .is_ok_and(|s| Path::new(&s) == paths[0])
+    // A previous installation can still own the manifests. Never silently
+    // redirect the browser or start a listener for a different executable.
+    if manifest(exe).is_ok_and(|json| {
+        paths
+            .iter()
+            .all(|p| owned(p).unwrap_or(false) && fs::read(p).is_ok_and(|bytes| bytes == json))
     }) {
-        return false;
+        Registration::Ready
+    } else {
+        Registration::Repair
     }
-    paths
-        .iter()
-        .all(|p| owned(p).unwrap_or(false) && fs::read(p).is_ok_and(|bytes| bytes == json))
+}
+
+pub(super) fn status() -> Registration {
+    let Ok((paths, marker)) = paths() else {
+        return Registration::Disabled;
+    };
+    let Ok(exe) = std::env::current_exe() else {
+        return Registration::Disabled;
+    };
+    let state = inspect(&paths, &marker, &exe);
+    #[cfg(windows)]
+    if state == Registration::Ready
+        && !registry_paths().iter().all(|key| {
+            windows_registry::CURRENT_USER
+                .open(key)
+                .and_then(|k| k.get_string(""))
+                .is_ok_and(|s| Path::new(&s) == paths[0])
+        })
+    {
+        return Registration::Repair;
+    }
+    state
 }
 
 pub(super) fn set(install: bool) -> io::Result<()> {
@@ -187,6 +214,29 @@ pub(super) fn set(install: bool) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn moved_installation_needs_explicit_repair_without_removing_existing_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("enabled");
+        let paths = files(dir.path());
+        let old = dir.path().join("local-build");
+        let installed = dir.path().join("installed");
+        assert_eq!(inspect(&paths, &marker, &installed), Registration::Disabled);
+        install_files(&paths, &old).unwrap();
+        set_opt_in(&marker, true).unwrap();
+        assert_eq!(inspect(&paths, &marker, &old), Registration::Ready);
+        assert_eq!(inspect(&paths, &marker, &installed), Registration::Repair);
+        assert_eq!(fs::read(&paths[0]).unwrap(), manifest(&old).unwrap());
+        install_files(&paths, &installed).unwrap();
+        assert_eq!(inspect(&paths, &marker, &installed), Registration::Ready);
+        fs::remove_file(&paths[0]).unwrap();
+        assert_eq!(inspect(&paths, &marker, &installed), Registration::Repair);
+        install_files(&paths, &installed).unwrap();
+        set_opt_in(&marker, false).unwrap();
+        assert_eq!(inspect(&paths, &marker, &installed), Registration::Cleanup);
+    }
+
     #[test]
     fn opt_in_is_separate_from_browser_files_and_removed_first() {
         let dir = tempfile::tempdir().unwrap();

@@ -14,6 +14,7 @@ use crate::{
     vault::browser_access::{Choice, https_origin},
 };
 use pairing::{Client, Device, MAX_DEVICES, Pairings};
+use registration::Registration;
 use serde::{Deserialize, Serialize};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
@@ -203,6 +204,7 @@ struct Access {
     listener: Option<ListenerTask>,
     epoch: u64,
     cleanup: bool,
+    repair: bool,
 }
 
 #[derive(Default)]
@@ -223,6 +225,7 @@ pub(crate) struct Status {
     enabled: bool,
     paired: usize,
     cleanup: bool,
+    repair: bool,
     storage_unavailable: bool,
     devices: Vec<Device>,
     grants: Vec<GrantStatus>,
@@ -330,6 +333,7 @@ impl Access {
             enabled: self.listener.is_some(),
             paired: devices.len(),
             cleanup: self.cleanup,
+            repair: self.repair,
             storage_unavailable: self.pairings.unavailable,
             devices,
             grants,
@@ -782,12 +786,15 @@ pub(crate) fn restore<R: Runtime>(app: &AppHandle<R>) {
     tauri::async_runtime::spawn(async move {
         let state = app.state::<AppState>();
         let _change = state.browser.lifecycle.lock().await;
-        if registration::registered() {
+        let registration = registration::status();
+        if registration == Registration::Ready {
             let _ = start(&app, &state, false).await;
         }
         let mut access = state.browser.access();
         configure_pairings(&app, &mut access);
-        access.cleanup = access.listener.is_none() && registration::needs_cleanup();
+        access.repair = access.listener.is_none()
+            && matches!(registration, Registration::Repair | Registration::Ready);
+        access.cleanup = access.listener.is_none() && registration == Registration::Cleanup;
         drop(access);
         notify(&app);
     });
@@ -816,8 +823,10 @@ pub(crate) async fn browser_enable<R: Runtime>(
         registration.and(pairing)
     };
     let mut access = state.browser.access();
-    access.cleanup = result.is_err()
-        && access.listener.is_none()
+    let failed = result.is_err() && access.listener.is_none();
+    access.repair = failed && enabled && access.repair;
+    access.cleanup = failed
+        && !access.repair
         && (registration::needs_cleanup() || access.pairings.unavailable);
     let status = access.status(&state);
     drop(access);

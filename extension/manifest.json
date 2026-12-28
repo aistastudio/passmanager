@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Passmanager",
   "description": "__MSG_extensionDescription__",
-  "version": "0.11.0",
+  "version": "0.11.1",
   "minimum_chrome_version": "106",
   "default_locale": "en",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA2/CcM8vvQMyddUCH/OV3b4iHC+zi1R8Nis/rH3qXAGw0gBFStp4hbuVgHjs8P0+GRERYEpCDTSMwfuZjtqwe0HziVsVqjEdZFlHGIEUBMxBtqtUnm+vUiH0eUB5rPWIsjbKaL+VTgYRsAT5XcV0w+7Ufg+PxKIyu+S9+CB5xrp721dU4Jg0GEC25fDJf0oxfdDAJHuKS4lfStuFE2vYhf83+He6hX0E/dLueopl8GHufNwaBY2oDOet64JOEc3trXrAIXJ6U7kfuqTEJRhK4++cQvNlx/0ePAOH0MR+IahKRrFoCqtnjaVP5IKrFQinygJrGbvZ+VW5q2/0VF1SmUwIDAQAB",

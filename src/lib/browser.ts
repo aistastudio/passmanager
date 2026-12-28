@@ -6,6 +6,7 @@ export type BrowserStatus = {
   enabled: boolean;
   paired: number;
   cleanup: boolean;
+  repair?: boolean;
   storageUnavailable?: boolean;
   devices?: { id: string; client: string | null; persistent: boolean; lastUsed: number }[];
   grants?: { id: string; deviceId: string; title?: string; username?: string; origin: string; vault: string; action: "login" | "totp" | "entries"; part?: "username" | "password" | null }[];
@@ -36,6 +37,10 @@ export const browserText = translator({
   "Локальная связь с расширением Passmanager для Chrome, Edge и Brave. Связанное расширение видит названия баз и состояние блокировки.":
     "Connects the Passmanager extension for Chrome, Edge and Brave to this app on your computer. The paired extension can see vault names and lock status.",
   "Включить доступ": "Enable browser access",
+  "Восстановить доступ": "Restore browser access",
+  "Удалить настройки связи": "Remove browser integration",
+  "Браузер не подключён к этой копии Passmanager. Если вы переместили или переустановили приложение, восстановите доступ и проверьте связь в расширении.":
+    "The browser is not connected to this copy of Passmanager. If you moved or reinstalled the app, restore browser access and check the connection in the extension.",
   "Отключить доступ": "Disable browser access",
   "Повторить удаление": "Retry removal",
   "Доступ из браузера выключен. Требуется завершить удаление настроек связи.":
