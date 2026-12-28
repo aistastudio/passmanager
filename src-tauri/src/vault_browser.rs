@@ -1,15 +1,19 @@
 //! Only fields of a live login with an exact HTTPS origin may leave the desktop.
 //! The webview gets display labels and a request-scoped handle, never the secret.
 use super::*;
-use crate::browser::Action;
+use crate::browser::{Action, LoginPart};
 use serde::Serialize;
 
 #[derive(Serialize)]
 pub(crate) struct Choice {
-    id: String,
-    title: String,
-    username: String,
-    vault: String,
+    pub(crate) id: String,
+    #[serde(skip)]
+    pub(crate) entry: EntryId,
+    #[serde(skip)]
+    pub(crate) key: String,
+    pub(crate) title: String,
+    pub(crate) username: String,
+    pub(crate) vault: String,
     group: String,
     path: String,
 }
@@ -37,18 +41,22 @@ pub(crate) fn https_origin(value: &str) -> Option<String> {
 fn matches(entry: &Entry, origin: &str, action: Action) -> bool {
     if is_expired(&entry.times)
         || resolved_kind(entry) != "login"
-        || entry.get_url().and_then(https_origin).as_deref() != Some(origin)
+        || (entry.get_url().and_then(https_origin).as_deref() != Some(origin)
+            && !entry_url_aliases(entry)
+                .iter()
+                .any(|url| https_alias_origin(url).as_deref() == Some(origin)))
     {
         return false;
     }
     match action {
-        Action::Login => {
+        Action::Login | Action::Entries => {
             entry.get_password().is_some_and(|p| !p.is_empty())
                 && entry.get_username().is_some_and(|u| !u.is_empty())
         }
         Action::Totp => entry_totp_uri(entry, None)
             .ok()
             .is_some_and(|uri| parse_totp(&uri).is_some()),
+        Action::Create => true,
         Action::Vaults | Action::Forget | Action::Pair => false,
     }
 }
@@ -77,6 +85,12 @@ pub(crate) struct Fill {
     pub entry: EntryId,
 }
 
+pub(crate) struct GrantLabels {
+    pub vault: String,
+    pub title: String,
+    pub username: String,
+}
+
 impl Registry {
     pub(crate) fn browser_vaults(&self, origin: &str) -> Vec<serde_json::Value> {
         self.vaults
@@ -96,6 +110,31 @@ impl Registry {
             .iter()
             .find(|v| vault_ref(origin, v) == key)
             .map(|v| v.id.clone())
+    }
+
+    pub(crate) fn browser_grant_labels(
+        &self,
+        request: Uuid,
+        origin: &str,
+        action: Action,
+        entry: EntryId,
+        choice: &str,
+        key: &str,
+    ) -> Option<GrantLabels> {
+        let vault = self.vaults.iter().find(|v| vault_ref(origin, v) == key)?;
+        if handle(request, vault, action, entry) != choice {
+            return None;
+        }
+        let entry = active_entry(&vault.open.as_ref()?.db, entry).ok()?;
+        matches(&entry, origin, action).then(|| GrantLabels {
+            vault: vault.display_name().to_owned(),
+            title: searchable_text(&entry, fields::TITLE)
+                .unwrap_or_default()
+                .into(),
+            username: searchable_text(&entry, fields::USERNAME)
+                .unwrap_or_default()
+                .into(),
+        })
     }
 
     pub(crate) fn browser_choices(
@@ -120,6 +159,8 @@ impl Registry {
                 }
                 rows.push(Choice {
                     id: handle(request, vault, action, entry.id()),
+                    entry: entry.id(),
+                    key: vault_ref(origin, vault),
                     title: searchable_text(&entry, fields::TITLE)
                         .unwrap_or_default()
                         .into(),
@@ -143,12 +184,26 @@ impl Registry {
         choice: &str,
         only: Option<&str>,
     ) -> Option<Fill> {
+        self.browser_fill_part(request, origin, action, choice, only, None)
+    }
+
+    pub(crate) fn browser_fill_part(
+        &self,
+        request: Uuid,
+        origin: &str,
+        action: Action,
+        choice: &str,
+        only: Option<&str>,
+        part: Option<LoginPart>,
+    ) -> Option<Fill> {
         #[derive(Serialize)]
         struct Login<'a> {
             ok: bool,
             vault: &'a str,
-            username: &'a str,
-            password: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            username: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            password: Option<&'a str>,
         }
         #[derive(Serialize)]
         struct Otp<'a> {
@@ -180,8 +235,16 @@ impl Registry {
                     let login = Login {
                         ok: true,
                         vault: &key,
-                        username: entry.get_username()?,
-                        password: entry.get_password()?,
+                        username: if part == Some(LoginPart::Password) {
+                            None
+                        } else {
+                            entry.get_username()
+                        },
+                        password: if part == Some(LoginPart::Username) {
+                            None
+                        } else {
+                            entry.get_password()
+                        },
                     };
                     serde_json::to_writer(&mut *output, &login).ok()?;
                 }
@@ -198,7 +261,11 @@ impl Registry {
                     )
                     .ok()?;
                 }
-                Action::Vaults | Action::Forget | Action::Pair => return None,
+                Action::Vaults
+                | Action::Entries
+                | Action::Create
+                | Action::Forget
+                | Action::Pair => return None,
             }
             return Some(Fill {
                 packet: output,
@@ -235,6 +302,51 @@ mod tests {
         ] {
             assert_ne!(https_origin(url).as_deref(), Some(SITE));
         }
+    }
+
+    #[test]
+    fn login_and_totp_match_only_the_primary_or_an_explicit_alias_origin() {
+        let mut db = Database::with_config(new_database_config());
+        let mut root = db.root_mut();
+        let mut entry = root.add_entry();
+        apply_entry(
+            &mut entry,
+            &EntryInput {
+                kind: Some("login".into()),
+                url: format!("{SITE}/login"),
+                url_aliases: Some(vec![
+                    "https://auth.example.test:8443/idp?hint=account".into(),
+                    "https://other.test/account".into(),
+                ]),
+                username: "user".into(),
+                password: "example".into(),
+                totp: Some("JBSWY3DPEHPK3PXP".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        for action in [Action::Login, Action::Totp] {
+            for origin in [SITE, "https://auth.example.test:8443", "https://other.test"] {
+                assert!(matches(&entry, origin, action), "{origin}");
+            }
+            for origin in [
+                "http://auth.example.test:8443",
+                "https://auth.example.test",
+                "https://sub.auth.example.test:8443",
+                "https://auth.example.test.evil.test:8443",
+                "https://other.test.",
+            ] {
+                assert!(!matches(&entry, origin, action), "{origin}");
+            }
+        }
+
+        set_entry_kind(&mut entry, Some("server"));
+        assert!(!matches(&entry, "https://other.test", Action::Login));
+        set_entry_kind(&mut entry, Some("login"));
+        entry.times.expires = Some(true);
+        entry.times.expiry = Times::now() - Duration::seconds(1);
+        assert!(!matches(&entry, "https://other.test", Action::Login));
     }
 
     #[test]

@@ -66,6 +66,35 @@ export function BrowserPreferences() {
       {status ? (
         <>
           <p aria-live="polite" className="text-xs text-muted-foreground">{t("Связанных сеансов браузера: {0}", status.paired)}</p>
+          {status.storageUnavailable && <p role="alert" className="text-xs text-destructive">
+            {t("Хранилище ключей недоступно. Проверьте сохранённые связи после разблокировки системы.")}
+          </p>}
+          {status.enabled && status.devices?.map(device => (
+            <div key={device.id} className="space-y-2 border-t border-border py-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="min-w-0 text-sm">
+                  <strong>{device.client || "Chromium"} · {device.id.slice(0, 6)}</strong>
+                  <p className="text-xs text-muted-foreground">{device.persistent ? t("Постоянная связь") : t("До перезапуска")}</p>
+                  {device.lastUsed > 0 && <p className="text-xs text-muted-foreground">{t("Последний запрос")} · {new Date(device.lastUsed).toLocaleString(document.documentElement.lang || undefined)}</p>}
+                </div>
+                <Button size="sm" variant="ghost" disabled={busy} onClick={() => void update(() => browserAccess.revokeDevice(device.id))}>
+                  {t("Отключить браузер")}
+                </Button>
+              </div>
+              {status.grants?.filter(grant => grant.deviceId === device.id).map(grant => (
+                <div key={grant.id} className="flex items-center justify-between gap-2 text-xs">
+                  <div className="min-w-0 break-all">
+                    <bdi dir="ltr" className="font-mono">{grant.origin}</bdi>
+                    <p><bdi>{[grant.title, grant.username].filter(Boolean).join(" · ")}</bdi></p>
+                    <p className="text-muted-foreground"><bdi>{grant.vault}</bdi> · {grant.action === "entries" ? t("Список записей") : grant.action === "totp" ? "TOTP" : grant.part === "username" ? t("Заполнить только логин") : grant.part === "password" ? t("Заполнить только пароль") : t("Логин и пароль")}</p>
+                  </div>
+                  <Button size="sm" variant="ghost" disabled={busy} onClick={() => void update(() => browserAccess.revokeGrant(grant.id))}>
+                    {t("Отозвать")}
+                  </Button>
+                </div>
+              ))}
+            </div>
+          ))}
           {!status.enabled && status.cleanup && (
             <p role="alert" className="text-xs text-destructive">
               {t("Доступ из браузера выключен. Требуется завершить удаление настроек связи.")}
@@ -75,6 +104,11 @@ export function BrowserPreferences() {
             <Button size="sm" disabled={busy} onClick={() => void update(() => browserAccess.enable(!status.enabled))}>
               {status.enabled ? t("Отключить доступ") : t("Включить доступ")}
             </Button>
+            {status.enabled && status.storageUnavailable && (
+              <Button size="sm" variant="ghost" disabled={busy} onClick={() => void update(() => browserAccess.enable(true))}>
+                {t("Повторить подключение")}
+              </Button>
+            )}
             {status.enabled && (
               <Button size="sm" variant="ghost" disabled={busy} onClick={() => void update(browserAccess.revoke)}>
                 {t("Отозвать все связи")}
@@ -170,7 +204,7 @@ export function useBrowserRequest(vaults: VaultInfo[], blocked: boolean, session
   const needsUnlock = request?.vaultId ? !targetVault || targetVault.locked : !vaults.some((vault) => !vault.locked);
   const loadingChoices = request?.action !== "pair" && inbox?.vaults !== vaults;
   const canReview = !!request && !blocked && (
-    request.action === "pair" || (!needsUnlock && !loadingChoices && request.choices.length > 0)
+    request.action === "pair" || (!needsUnlock && !loadingChoices && (request.action === "create" ? !!targetVault : request.choices.length > 0))
   );
   const reviewing = canReview && review?.id === request?.id && (request?.action === "pair" || review?.vaults === vaults);
   useEffect(() => {
@@ -224,6 +258,10 @@ type RequestState = ReturnType<typeof useBrowserRequest>;
 
 function requestTitle(request: BrowserRequest) {
   if (request.action === "pair") return t("Связать расширение Passmanager");
+  if (request.action === "entries") return t("Показать записи в расширении");
+  if (request.action === "create") return t("Добавить запись для сайта");
+  if (request.part === "username") return t("Заполнить только логин");
+  if (request.part === "password") return t("Заполнить только пароль");
   return request.action === "totp" ? t("Заполнить одноразовый код (TOTP)") : t("Заполнить логин и пароль");
 }
 
@@ -241,7 +279,7 @@ export function BrowserRequestBanner({ state }: { state: RequestState }) {
               state.needsUnlock ? <p className="text-xs text-muted-foreground">{state.targetVault
                 ? t("Разблокируйте базу «{0}», чтобы продолжить.", state.targetVault.name)
                 : t("Разблокируйте базу, чтобы продолжить.")}</p>
-                : !state.loadingChoices && request.choices.length === 0 && (
+                : request.action !== "create" && !state.loadingChoices && request.choices.length === 0 && (
                   <p className="text-xs text-muted-foreground">{state.targetVault
                     ? t("В выбранной базе нет подходящих записей. Отклоните запрос и смените базу в расширении.")
                     : t("В открытых базах нет подходящих записей.")}</p>
@@ -275,16 +313,23 @@ export function BrowserRequestBanner({ state }: { state: RequestState }) {
   );
 }
 
-export function BrowserRequestDialog({ state }: { state: RequestState }) {
+export function BrowserRequestDialog({ state, onCreate }: {
+  state: RequestState;
+  onCreate: (id: string, vault: string, origin: string) => void;
+}) {
   const [code, setCode] = useState("");
   const [remember, setRemember] = useState(false);
+  const [shared, setShared] = useState<string[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
   const request = state.request;
   if (!request || !state.reviewing) return null;
   const pair = request.action === "pair";
+  const listing = request.action === "entries";
+  const creating = request.action === "create";
   const validCode = /^[a-f0-9]{6}$/i.test(code);
   const validChoice = request.choices.some((choice) => choice.id === selected);
-  const approved = pair ? validCode : validChoice;
+  const approved = pair ? validCode : creating ? !!request.vaultId : listing
+    ? shared.length > 0 && shared.every(id => request.choices.some(c => c.id === id)) : validChoice;
   return (
     <Dialog
       open
@@ -303,14 +348,17 @@ export function BrowserRequestDialog({ state }: { state: RequestState }) {
             form="browser-request-form"
             disabled={!approved || state.responding}
           >
-            {pair ? t("Подтвердить связь") : t("Разрешить заполнение")}
+            {pair ? t("Подтвердить связь") : creating ? t("Открыть редактор") : listing ? t("Разрешить показ") : t("Разрешить заполнение")}
           </Button>
         </>
       )}
     >
       <form className="space-y-3" id="browser-request-form" onSubmit={(event) => {
         event.preventDefault();
-        if (approved) void state.respond(pair ? null : selected, pair ? code.toLowerCase() : null, !pair && remember);
+        if (!approved) return;
+        if (creating && request.vaultId) onCreate(request.id, request.vaultId, request.origin);
+        else if (listing) void state.respond(JSON.stringify(shared), null);
+        else void state.respond(pair ? null : selected, pair ? code.toLowerCase() : null, remember);
       }}>
         {pair ? (
           <>
@@ -328,16 +376,39 @@ export function BrowserRequestDialog({ state }: { state: RequestState }) {
                 data-autofocus
               />
             </Field>
+            {request.client && (
+              <label className="flex items-start gap-3 text-sm">
+                <input type="checkbox" className="mt-1" checked={remember} disabled={state.responding}
+                  onChange={event => setRemember(event.target.checked)} />
+                <span>{t("Сохранить связь с {0} после перезапуска", request.client)}
+                  <span className="block text-xs text-muted-foreground">{t("Разрешения на заполнение и показ записей сбрасываются при блокировке.")}</span>
+                </span>
+              </label>
+            )}
           </>
         ) : (
           <>
             <bdi dir="ltr" className="block font-mono break-all text-sm">{request.origin}</bdi>
-            <p className="text-sm text-muted-foreground">{t("Выберите запись для этого сайта.")}</p>
+            {creating ? (
+              <div className="space-y-2 text-sm">
+                <p>{t("База «{0}»", state.targetVault?.name ?? "")}</p>
+                <p>{request.fillAfterCreate
+                  ? t("После создания логин и пароль будут переданы этой странице. Отмена или смена вкладки прервёт заполнение.")
+                  : t("Выберите группу и создайте запись. Данные не будут отправлены на страницу.")}</p>
+              </div>
+            ) : <>
+            <p className="text-sm text-muted-foreground">{listing
+              ? t("До блокировки расширение увидит названия и логины отмеченных записей для этого сайта. Заполнение требует отдельного разрешения.")
+              : t("Выберите запись для этого сайта.")}</p>
             <fieldset disabled={state.responding} className="space-y-2">
               <legend className="sr-only">{t("Запись")}</legend>
               {request.choices.map(({ id, title, username, vault, path, group }) => (
                 <label key={id} className="flex items-start gap-3 rounded-md border border-border p-3 text-sm">
-                  <input type="radio" name="browser-entry" className="mt-1" checked={id === selected} onChange={() => setSelected(id)} />
+                  {listing ? (
+                    <input type="checkbox" className="mt-1" checked={shared.includes(id)}
+                      disabled={shared.length >= 100 && !shared.includes(id)}
+                      onChange={() => setShared(ids => ids.includes(id) ? ids.filter(item => item !== id) : [...ids, id])} />
+                  ) : <input type="radio" name="browser-entry" className="mt-1" checked={id === selected} onChange={() => setSelected(id)} />}
                   <div className="min-w-0 break-words">
                     <bdi className="block font-medium">{title || t("Без названия")}</bdi>
                     {username && <bdi className="block">{username}</bdi>}
@@ -349,7 +420,7 @@ export function BrowserRequestDialog({ state }: { state: RequestState }) {
                 </label>
               ))}
             </fieldset>
-            <label className="flex items-start gap-3 text-sm">
+            {!listing && <label className="flex items-start gap-3 text-sm">
               <input type="checkbox" className="mt-1" checked={remember} disabled={state.responding}
                 onChange={(event) => setRemember(event.target.checked)} />
               <span>
@@ -358,7 +429,8 @@ export function BrowserRequestDialog({ state }: { state: RequestState }) {
                   {t("Только для этой записи, сайта и действия. Расширение не сохраняет пароли и коды.")}
                 </span>
               </span>
-            </label>
+            </label>}
+            </>}
           </>
         )}
       </form>

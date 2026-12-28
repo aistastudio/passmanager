@@ -1,3 +1,4 @@
+import "./check-browser-forms.mjs";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
@@ -88,6 +89,7 @@ async function worker({ paired = true } = {}) {
       get: async () => ({ focused: true }),
       update: async () => assert.fail("Already focused"),
     },
+    commands: { onCommand: event() },
     tabs: {
       get: async () => ({ ...tab }),
       onUpdated: event(),
@@ -129,7 +131,7 @@ test("pairing keeps its display code across popup requests and stores only an ap
   const app = await worker({ paired: false });
   assert.deepEqual(await app.send({ type: "pair" }), { accepted: true });
   const { port, request } = await until(() => app.requests[0]);
-  assert.deepEqual(Object.keys(request).sort(), ["action", "token", "version"]);
+  assert.deepEqual(Object.keys(request).sort(), ["action", "client", "token", "version"]);
   assert.equal(request.action, "pair");
   assert.match(request.token, /^[0-9a-f]{64}$/);
   const code = createHash("sha256").update(request.token).digest("hex").slice(0, 6).toUpperCase();
@@ -153,7 +155,7 @@ test("reconnecting reuses the current browser session capability", async () => {
   const app = await worker();
   assert.deepEqual(await app.send({ type: "pair" }), { accepted: true });
   const { port, request } = await until(() => app.requests[0]);
-  assert.deepEqual(request, { version: 1, action: "pair", token: sessionToken });
+  assert.deepEqual(request, { version: 1, action: "pair", client: "Chromium", token: sessionToken });
   port.onMessage.emit({ ok: true });
   assert.equal((await until(app.state, (state) => !state.pending)).status, "paired");
   assert.deepEqual(app.session, { [sessionKey]: sessionToken });
@@ -313,8 +315,8 @@ test("TOTP requires a single full-size explicit code field", () => {
   assert.equal(site.document.getElementById("otp").value, "031415");
   site.dom.window.close();
   const split = page('<form method="post"><input autocomplete="one-time-code" maxlength="1"><input maxlength="1"></form>');
-  assert.equal(split.probe("totp"), "ready");
-  assert.equal(split.fill({ code: "031415" }, "totp"), "no_form");
+  assert.equal(split.probe("totp"), "no_form");
+  assert.equal(split.fill({ code: "031415" }, "totp"), "stale");
   assert.equal(split.document.querySelector("input").value, "");
   split.dom.window.close();
 });
@@ -420,7 +422,7 @@ test("picker strips extra metadata and revokes before switching or forgetting a 
   const first = await until(() => app.requests[0]);
   assert.deepEqual(first.request, { version: 1, action: "vaults", origin: new URL(pageUrl).origin, token: sessionToken });
   first.port.onMessage.emit({ ok: true, vaults: [{ ...vault, ...fakeLogin }, { id: "invalid" }] });
-  assert.deepEqual(await options, { selected: "", vaults: [vault] });
+  assert.deepEqual(await options, { selected: "", vaults: [vault], entries: [] });
   const select = id => app.send({ type: "selectVault", vault: id, ...page });
   const choice = select(vault.id);
   const change = await until(() => app.requests[1]);
@@ -459,4 +461,139 @@ test("returning from desktop approval focuses only the original window and reche
     assert.equal(focused, true);
     assert.equal(app.injections.length, changed ? 1 : 2);
   }
+});
+
+test("keyboard commands probe the active tab and request only the visible login step", async () => {
+  for (const part of ["username", "password"]) {
+    const app = await worker();
+    const execute = app.chrome.scripting.executeScript;
+    app.chrome.scripting.executeScript = async injection => {
+      const result = await execute(injection);
+      if (injection.args.length === 3) result[0].result = part;
+      return result;
+    };
+    app.chrome.commands.onCommand.emit("unrelated", app.tab);
+    assert.deepEqual(app.requests, []);
+    app.chrome.commands.onCommand.emit("fill-login", app.tab);
+    const { request, port } = await until(() => app.requests[0]);
+    assert.deepEqual(request, { version: 1, action: "login", token: sessionToken, origin: new URL(pageUrl).origin, part });
+    port.onMessage.emit({ ok: true, ...fakeLogin });
+    assert.equal((await until(app.state, state => !state.pending)).status, "filled");
+    assert.deepEqual(app.injections[1].args[3], { [part]: fakeLogin[part] });
+  }
+  const app = await worker();
+  app.chrome.commands.onCommand.emit("fill-totp", app.tab);
+  const otp = await until(() => app.requests[0]);
+  assert.equal(otp.request.action, "totp");
+  app.chrome.tabs.onRemoved.emit(app.tab.id);
+  assert.equal((await until(app.state, state => !state.pending)).status, "stale");
+});
+
+test("approved metadata is sanitized and an account selection never becomes a stored login", async () => {
+  const app = await worker();
+  const page = { tabId: app.tab.id, windowId: app.tab.windowId, url: pageUrl };
+  const entry = { id: "c".repeat(64), vault: "d".repeat(64), title: "Work", username: "demo" };
+  const list = app.send({ type: "vaults", ...page });
+  (await until(() => app.requests[0])).port.onMessage.emit({
+    ok: true, vaults: [{ id: entry.vault, name: "Team", locked: false }],
+    entries: [{ ...entry, path: "/local", password: "example" }, { ...entry, vault: "e".repeat(64) }],
+  });
+  assert.deepEqual((await list).entries, [entry]);
+  assert.deepEqual(app.local, {});
+  await app.send({ ...page, type: "fill", action: "login", entry: entry.id, entryVault: entry.vault });
+  const { port, request } = await until(() => app.requests[1]);
+  assert.equal(request.entry, entry.id);
+  assert.equal(request.vault, entry.vault);
+  port.onMessage.emit({ ok: true, vault: entry.vault, ...fakeLogin });
+  assert.equal((await until(app.state, state => !state.pending)).status, "filled");
+  assert.deepEqual(Object.values(app.local), [entry.vault]);
+});
+
+test("creating an entry is explicit, vault-bound and never sends page values to desktop", async () => {
+  const app = await worker();
+  const vault = "d".repeat(64);
+  await app.fill("create");
+  assert.equal((await until(app.state, state => !state.pending)).status, "choose_create");
+  assert.equal(app.requests.length, 0);
+  const key = "vault:" + createHash("sha256").update(new URL(pageUrl).origin).digest("hex");
+  app.local[key] = vault;
+  for (const ready of [false, true]) {
+    app.chrome.scripting.executeScript = async injection => {
+      app.injections.push(injection);
+      return [{ documentId: "original-document", frameId: 0,
+        result: injection.args.length === 5 ? (ready ? "ready" : "no_form") : "filled" }];
+    };
+    await app.fill("create", vault);
+    const { request, port } = await until(() => app.requests[Number(ready)]);
+    assert.deepEqual(request, { action: "create", token: sessionToken, version: 1, origin: new URL(pageUrl).origin, vault,
+      ...(ready ? { fillAfterCreate: true } : {}) });
+    port.onMessage.emit(ready ? { ok: true, vault, ...fakeLogin } : { ok: true, created: true });
+    assert.equal((await until(app.state, state => !state.pending)).status, ready ? "filled" : "created");
+    assert.equal(app.injections.length, ready ? 3 : 1);
+  }
+});
+
+test("temporary keychain errors preserve pairing and picker intent always reaches desktop", async () => {
+  const app = await worker();
+  const page = { tabId: app.tab.id, windowId: app.tab.windowId, url: pageUrl };
+  const list = app.send({ type: "vaults", ...page });
+  (await until(() => app.requests[0])).port.onMessage.emit({ ok: false, error: "pairing_storage" });
+  assert.equal((await list).error, "pairing_storage");
+  assert.equal(app.session[sessionKey], sessionToken);
+  await app.send({ ...page, type: "fill", action: "login", picker: true });
+  const { request, port } = await until(() => app.requests[1]);
+  assert.equal(request.picker, true);
+  port.onMessage.emit({ ok: false, error: "denied" });
+  assert.equal((await until(app.state, state => !state.pending)).status, "denied");
+});
+
+test("a successful creation with a changed form reports the local entry without suggesting a retry", async () => {
+  const app = await worker();
+  const vault = "d".repeat(64);
+  app.local["vault:" + createHash("sha256").update(new URL(pageUrl).origin).digest("hex")] = vault;
+  app.chrome.scripting.executeScript = async ({ args }) => [{
+    documentId: "original-document", frameId: 0, result: args.length === 5 ? "ready" : "stale",
+  }];
+  await app.fill("create", vault);
+  (await until(() => app.requests[0])).port.onMessage.emit({ ok: true, vault, ...fakeLogin });
+  assert.equal((await until(app.state, state => !state.pending)).status, "created_unfilled");
+});
+
+test("popup disambiguates vaults, withholds ambiguous selections and expires displayed labels", async (t) => {
+  const html = await readFile(new URL("../extension/popup.html", import.meta.url), "utf8");
+  const script = await readFile(new URL("../extension/popup.js", import.meta.url), "utf8");
+  const { window } = new JSDOM(html, { pretendToBeVisual: true, runScripts: "outside-only", url: popupUrl });
+  t.after(() => window.close());
+  let expire;
+  window.setTimeout = (callback, delay) => {
+    if (delay === 15_000) expire = callback;
+    return 1;
+  };
+  window.setInterval = () => 1;
+  const vaults = ["a", "b"].map(c => ({ id: c.repeat(64), name: "Work", locked: false }));
+  const entries = ["1", "2", "3"].map((c, i) => ({
+    id: c.repeat(64), vault: vaults[i % 2].id, username: "demo", title: "Test",
+  }));
+  window.chrome = {
+    commands: { getAll: async () => [{ name: "fill-login", shortcut: "Ctrl+Shift+L" }] },
+    i18n: { getMessage: key => key, getUILanguage: () => "en" },
+    tabs: { query: async () => [{ id: 8, windowId: 3, url: pageUrl }] },
+    runtime: { sendMessage: async msg => msg.type === "state"
+      ? { paired: true, status: "paired" } : { vaults, entries, selected: "" } },
+  };
+  await window.eval("(async () => {" + script + "})()");
+  const get = id => window.document.getElementById(id);
+  await until(() => !get("account").disabled);
+  assert.equal(get("account").value, "");
+  assert.equal(get("account").options[1].disabled, true);
+  assert.equal(get("account").options[3].disabled, true);
+  assert.match(get("account").options[2].text, /demo.*Work.*bbbbbb/);
+  assert.equal(get("login").title, "Ctrl+Shift+L");
+  assert.equal(get("totp").title, "shortcut_unset");
+  expire();
+  await until(() => !get("reload").hidden);
+  assert.equal(get("account").options.length, 0);
+  assert.equal(get("vault").options.length, 0);
+  assert.equal(get("login").disabled, true);
+  assert.equal(get("status").textContent, "list_expired");
 });

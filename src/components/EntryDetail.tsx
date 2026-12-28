@@ -224,6 +224,15 @@ function EntryBody({
                   onCopy={() => onCopy(detail.url, t("Ссылка"), false)}
                   onOpen={detail.url ? () => onOpenUrl(detail.url) : undefined}
                 />
+                {detail.kind === "login" && detail.urlAliases?.map((url, index) => (
+                  <FieldRow
+                    key={index}
+                    label={t("Дополнительный сайт {0}", index + 1)}
+                    value={url}
+                    onCopy={() => onCopy(url, t("Ссылка"), false)}
+                    onOpen={() => onOpenUrl(url)}
+                  />
+                ))}
               </>
             )}
             <TotpRow vaultId={vaultId} entryId={detail.id} enabled={detail.totp !== null} onCopy={onCopy} />

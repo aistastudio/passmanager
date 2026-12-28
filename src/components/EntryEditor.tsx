@@ -32,6 +32,7 @@ import {
 } from "../lib/device";
 import { cn } from "../lib/cn";
 import { errorMessage } from "../lib/errors";
+import { urlAliasesError } from "../lib/urlAliases";
 import {
   ENTRY_KINDS,
   TYPED_FIELDS,
@@ -56,7 +57,7 @@ import { Dialog } from "./ui/Dialog";
 import { Field, Input, Textarea } from "./ui/Input";
 
 export type EditorState =
-  | { mode: "create"; vaultId: string; groupId: string }
+  | { mode: "create"; vaultId: string; groupId: string; initialUrl?: string }
   | { mode: "edit"; vaultId: string; entry: EntryDetail; accessId?: string };
 
 export interface EditorDraft {
@@ -65,6 +66,7 @@ export interface EditorDraft {
   username: string;
   password: string;
   url: string;
+  urlAliases?: string[];
   notes: string;
   totp: string;
   tagsText: string;
@@ -180,7 +182,8 @@ function initialDraft(state: EditorState): EditorDraft {
     title: entry?.title ?? "",
     username: entry?.username ?? "",
     password: entry?.password ?? "",
-    url: entry?.url ?? "",
+    url: state.mode === "create" ? state.initialUrl ?? "" : state.entry.url,
+    urlAliases: entry?.urlAliases ?? [],
     notes: entry?.notes ?? "",
     totp: entry?.totp ?? "",
     tagsText: entry?.tags.join(", ") ?? "",
@@ -219,12 +222,14 @@ export function draftChanged(draft: EditorDraft | null): boolean {
     state: _state,
     activeAccount: _activeAccount,
     expiryDate,
+    urlAliases,
     device,
     typedValues,
     ...fields
   }: EditorDraft) => ({
     ...fields,
     expiryDate,
+    urlAliases: urlAliases ?? [],
     typedValues: Object.fromEntries(
       Object.entries(typedValues)
         .filter(([, value]) => value)
@@ -261,6 +266,7 @@ export function EntryEditor({
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [url, setUrl] = useState("");
+  const [urlAliases, setUrlAliases] = useState<string[]>([]);
   const [notes, setNotes] = useState("");
   const [totp, setTotp] = useState("");
   const [tagsText, setTagsText] = useState("");
@@ -285,6 +291,7 @@ export function EntryEditor({
   const [discardPrompt, setDiscardPrompt] = useState(false);
   const titleRef = useRef<HTMLInputElement>(null);
   const expiryRef = useRef<HTMLInputElement>(null);
+  const newAliasIndex = useRef<number | null>(null);
 
   useEffect(() => {
     if (!state) return;
@@ -302,6 +309,7 @@ export function EntryEditor({
     setUsername(initial.username);
     setPassword(initial.password);
     setUrl(initial.url);
+    setUrlAliases(initial.urlAliases ?? (state.mode === "edit" ? state.entry.urlAliases ?? [] : []));
     setNotes(initial.notes);
     setTotp(initial.totp);
     setTagsText(initial.tagsText);
@@ -319,7 +327,7 @@ export function EntryEditor({
   useLayoutEffect(() => {
     if (!state || loadedState !== state) return;
     const draft: EditorDraft = {
-      state, title, username, password, url, notes, totp, tagsText, expiryDate,
+      state, title, username, password, url, urlAliases, notes, totp, tagsText, expiryDate,
       kind, typedValues, customFields, groupId, device, activeAccount,
     };
     draftRef.current = draft;
@@ -328,7 +336,7 @@ export function EntryEditor({
       draftRef.current = null;
     };
   }, [
-    state, loadedState, title, username, password, url, notes, totp, tagsText, expiryDate,
+    state, loadedState, title, username, password, url, urlAliases, notes, totp, tagsText, expiryDate,
     kind, typedValues, customFields, groupId, device, activeAccount, draftRef, onDraftChange,
   ]);
 
@@ -339,6 +347,7 @@ export function EntryEditor({
   const originalExpiryDate = expiryDateFor(state);
   const changeExpiryDate = (date: string) => setExpiryDate(date === originalExpiryDate ? undefined : date);
   const typedFieldsForKind = fieldsForKind(kind);
+  const hasSavedAliases = state.mode === "edit" && Boolean(state.entry.urlAliases?.length);
   const seedWords = (typedValues[SEED_PHRASE_KEY] ?? "").split(/\s+/).filter(Boolean).length;
   const requestClose = () => {
     if (submitting.current || reading || closing) return;
@@ -412,6 +421,10 @@ export function EntryEditor({
       nextErrors.form =
         t("Стандартные имена KeePass и имена источников TOTP зарезервированы. Выберите другое название дополнительного поля.");
 
+    if (kind === "login") {
+      const problem = urlAliasesError(url, urlAliases);
+      if (problem) nextErrors["entry-url-alias-" + problem.index] = errorMessage(problem.message);
+    }
     if (kind === "server") {
       const invalidHost = hostError(url);
       if (invalidHost) nextErrors.host = invalidHost;
@@ -474,8 +487,10 @@ export function EntryEditor({
 
     if (Object.keys(nextErrors).length > 0) {
       setErrors(nextErrors);
+      const invalidAlias = Object.keys(nextErrors).find((key) => key.startsWith("entry-url-alias-"));
       if (nextErrors.title) titleRef.current?.focus();
       else if (nextErrors.expiry) expiryRef.current?.focus();
+      else if (invalidAlias) document.getElementById(invalidAlias)?.focus();
       else if (nextErrors.host || nextErrors.addresses || nextErrors.access || nextErrors.form) {
         const panel = event.currentTarget;
         requestAnimationFrame(() => panel.querySelector('[role="alert"]')?.scrollIntoView?.({ block: "nearest" }));
@@ -493,6 +508,9 @@ export function EntryEditor({
           username: kind === "server" ? device.accounts[0].username : username,
           password: kind === "server" ? device.accounts[0].password : password,
           url: kind === "server" ? url.trim() : url,
+          ...(hasSavedAliases || (kind === "login" && urlAliases.length)
+            ? { urlAliases: kind === "login" ? urlAliases.map((alias) => alias.trim()) : [] }
+            : {}),
           notes,
           ...(expiresAt !== undefined ? { expiresAt } : {}),
           totp: trimmedTotp || null,
@@ -736,6 +754,68 @@ export function EntryEditor({
                   placeholder="https://github.com"
                 />
               </Field>
+            </div>
+
+            <div className="space-y-2">
+              {urlAliases.map((alias, index) => {
+                const id = "entry-url-alias-" + index;
+                return (
+                  <Field key={id} label={t("Дополнительный сайт {0}", index + 1)} htmlFor={id} error={errors[id]}>
+                    <div className="flex items-center gap-2">
+                      <Input
+                        id={id}
+                        ref={(input) => {
+                          if (input && newAliasIndex.current === index) {
+                            newAliasIndex.current = null;
+                            input.focus();
+                          }
+                        }}
+                        type="url"
+                        inputMode="url"
+                        value={alias}
+                        onChange={(event) => {
+                          const value = event.target.value;
+                          setUrlAliases((current) => current.map((item, row) => row === index ? value : item));
+                        }}
+                        autoComplete="off"
+                        spellCheck={false}
+                        placeholder="https://login.example.com"
+                        aria-invalid={Boolean(errors[id])}
+                        aria-describedby={errors[id] ? id + "-error" : undefined}
+                      />
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        onClick={() => {
+                          setUrlAliases((current) => current.filter((_, row) => row !== index));
+                          setErrors((current) => Object.fromEntries(
+                            Object.entries(current).filter(([key]) => !key.startsWith("entry-url-alias-")),
+                          ));
+                        }}
+                        aria-label={t("Удалить дополнительный сайт {0}", index + 1)}
+                      >
+                        <Trash2 size={16} aria-hidden />
+                      </Button>
+                    </div>
+                  </Field>
+                );
+              })}
+              {urlAliases.length > 0 && (
+                <p className="text-xs text-muted-foreground">
+                  {t("Расширение сопоставляет точный HTTPS-хост и порт каждого сайта.")}
+                </p>
+              )}
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => {
+                  newAliasIndex.current = urlAliases.length;
+                  setUrlAliases((current) => [...current, ""]);
+                }}
+              >
+                <Plus size={14} aria-hidden />
+                {t("Добавить сайт")}
+              </Button>
             </div>
 
             <Field

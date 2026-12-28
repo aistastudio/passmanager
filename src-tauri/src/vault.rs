@@ -43,6 +43,27 @@ pub const SEED_PHRASE_FIELD: &str = "Seed phrase";
 /// В чужих клиентах это не показывается среди полей записи.
 const KIND_CUSTOM_DATA_KEY: &str = "Passmanager.Type";
 const FAVORITE_CUSTOM_DATA_KEY: &str = "Passmanager.Favorite";
+const URL_ALIASES_CUSTOM_DATA_KEY: &str = "Passmanager.UrlAliases";
+
+fn entry_url_aliases_data(entry: &Entry) -> Option<&str> {
+    match entry.custom_data.get(URL_ALIASES_CUSTOM_DATA_KEY)?.value.as_ref()? {
+        CustomDataValue::String(raw) => Some(raw),
+        _ => None,
+    }
+}
+
+fn entry_url_aliases(entry: &Entry) -> Vec<String> {
+    entry_url_aliases_data(entry)
+        .and_then(|raw| serde_json::from_str(raw).ok())
+        .unwrap_or_default()
+}
+
+fn https_alias_origin(url: &str) -> Option<String> {
+    if url.contains('*') || url.chars().any(|c| c.is_ascii_control()) {
+        return None;
+    }
+    browser_access::https_origin(url).filter(|origin| !origin.contains('*'))
+}
 
 fn entry_favorite(entry: &Entry) -> bool {
     match entry
@@ -688,14 +709,29 @@ impl Registry {
     }
 
     pub fn idle_lock(&mut self, editor_id: Option<&str>, editor: Option<&str>) -> AppResult<Vec<VaultInfo>> {
+        self.seal_open(|vault| {
+            (Some(vault.id.as_str()) == editor_id).then_some(editor)
+        })
+    }
+
+    pub(crate) fn seal_for_os(
+        &mut self,
+        editor: Option<(&str, Uuid, u64, Option<&str>)>,
+    ) -> AppResult<Vec<VaultInfo>> {
+        self.seal_open(|vault| {
+            let (id, session, sequence, text) = editor?;
+            (id == vault.id && session == vault.editor_session && sequence > vault.editor_sequence).then_some(text)
+        })
+    }
+
+    fn seal_open<'a>(
+        &mut self,
+        editor: impl Fn(&Vault) -> Option<Option<&'a str>>,
+    ) -> AppResult<Vec<VaultInfo>> {
         let mut sealed = Vec::new();
         for vault in &self.vaults {
             let Some(open) = vault.open.as_ref() else { continue };
-            let text = if Some(vault.id.as_str()) == editor_id {
-                editor
-            } else {
-                vault.editor.as_deref().map(String::as_str)
-            };
+            let text = editor(vault).unwrap_or_else(|| vault.editor.as_deref().map(String::as_str));
             if vault.dirty || text.is_some() {
                 let draft = Draft::seal(&vault.id, open, vault.dirty, text, None)?;
                 sealed.push((
@@ -1854,6 +1890,10 @@ fn entry_detail(db: &Database, id: EntryId) -> AppResult<EntryDetail> {
         username: text(entry.get_username()),
         password: text(entry.get_password()),
         url: text(entry.get_url()),
+        url_aliases: entry_url_aliases(&entry)
+            .into_iter()
+            .filter(|url| https_alias_origin(url).is_some())
+            .collect(),
         notes: text(entry.get(fields::NOTES)),
         totp: totp_uri(&entry),
         tags: entry.tags.clone(),
@@ -2148,13 +2188,17 @@ fn contains_query(value: &str, needle: &str) -> bool {
 }
 
 fn entry_matches(entry: &Entry, needle: &str) -> bool {
-    let server = resolved_kind(entry) == "server";
+    let kind = resolved_kind(entry);
     [fields::TITLE, fields::USERNAME, fields::URL, fields::NOTES]
         .into_iter()
-        .filter(|key| !server || *key != fields::USERNAME)
+        .filter(|key| kind != "server" || *key != fields::USERNAME)
         .filter_map(|key| searchable_text(entry, key))
         .chain(entry.tags.iter().map(String::as_str))
         .any(|value| contains_query(value, needle))
+        || (kind == "login"
+            && entry_url_aliases(entry)
+                .iter()
+                .any(|url| contains_query(url, needle) && https_alias_origin(url).is_some()))
         || entry.fields.iter().any(|(key, value)| {
             !is_reserved_field(key)
                 && !key.to_ascii_lowercase().starts_with("passmanager.access.")
@@ -2302,6 +2346,30 @@ fn apply_entry(entry: &mut EntryMut<'_>, input: &EntryInput) -> AppResult<()> {
 struct ValidatedInput {
     otp: Option<String>,
     expiry: Option<Option<NaiveDateTime>>,
+    url_aliases_data: Option<String>,
+}
+
+fn validate_url_aliases(input: &EntryInput) -> AppResult<Option<String>> {
+    let Some(aliases) = input.url_aliases.as_ref().filter(|aliases| !aliases.is_empty()) else {
+        return Ok(None);
+    };
+    if input.kind.as_deref().map(str::trim) != Some("login") {
+        return Err(AppError::invalid("Дополнительные сайты доступны только для записей типа «Логин»"));
+    }
+    let mut origins: HashSet<_> = browser_access::https_origin(&input.url).into_iter().collect();
+    let mut urls = Vec::with_capacity(aliases.len());
+    for alias in aliases {
+        let url = alias.trim();
+        let origin = https_alias_origin(url)
+            .ok_or_else(|| AppError::invalid("Введите полный HTTPS-адрес без логина, пароля и шаблонов"))?;
+        if !origins.insert(origin) {
+            return Err(AppError::invalid("Каждый сайт должен иметь свой домен или порт"));
+        }
+        urls.push(url);
+    }
+    serde_json::to_string(&urls)
+        .map(Some)
+        .map_err(|_| AppError::internal("Не удалось сохранить дополнительные сайты"))
 }
 
 fn validate_entry_input(input: &EntryInput) -> AppResult<ValidatedInput> {
@@ -2339,7 +2407,12 @@ fn validate_entry_input(input: &EntryInput) -> AppResult<ValidatedInput> {
                 .transpose()
         })
         .transpose()?;
-    Ok(ValidatedInput { otp, expiry })
+    let url_aliases_data = validate_url_aliases(input)?;
+    Ok(ValidatedInput {
+        otp,
+        expiry,
+        url_aliases_data,
+    })
 }
 
 fn apply_validated(entry: &mut EntryMut<'_>, input: &EntryInput, validated: ValidatedInput) {
@@ -2347,6 +2420,23 @@ fn apply_validated(entry: &mut EntryMut<'_>, input: &EntryInput, validated: Vali
     set_text(entry, fields::USERNAME, &input.username);
     set_text(entry, fields::URL, &input.url);
     set_text(entry, fields::NOTES, &input.notes);
+    if input.url_aliases.is_some() {
+        match validated.url_aliases_data {
+            Some(data) if Some(data.as_str()) != entry_url_aliases_data(entry) => {
+                entry.custom_data.insert(
+                    URL_ALIASES_CUSTOM_DATA_KEY.into(),
+                    CustomDataItem {
+                        value: Some(CustomDataValue::String(data)),
+                        last_modification_time: Some(Times::now()),
+                    },
+                );
+            }
+            None => {
+                entry.custom_data.remove(URL_ALIASES_CUSTOM_DATA_KEY);
+            }
+            Some(_) => (),
+        }
+    }
 
     if input.password.is_empty() {
         entry.fields.remove(fields::PASSWORD);
@@ -2526,6 +2616,99 @@ mod tests {
         assert!(entry.fields.get(fields::PASSWORD).unwrap().is_protected());
         assert!(entry.fields.get(fields::OTP).unwrap().is_protected());
         assert_eq!(entry.tags, vec!["dev".to_string()]);
+    }
+
+    #[test]
+    fn url_aliases_roundtrip_without_rewriting_the_primary_url() {
+        let (mut db, id, _) = new_db_with_entry();
+        let primary = "intranet.example.test:8443/login";
+        let urls = vec![
+            "https://login.example.test/account".to_string(),
+            "https://login.example.test:8443/other".to_string(),
+        ];
+        let mut input: EntryInput = serde_json::from_value(serde_json::json!({
+            "title": "Login",
+            "kind": "login",
+            "url": primary,
+        }))
+        .unwrap();
+        assert!(input.url_aliases.is_none());
+        apply_entry(&mut db.entry_mut(id).unwrap(), &input).unwrap();
+        let legacy = entry_detail(&db, id).unwrap();
+        assert_eq!(legacy.url, primary);
+        assert!(legacy.url_aliases.is_empty());
+
+        input.url_aliases = Some(urls.clone());
+        apply_entry(&mut db.entry_mut(id).unwrap(), &input).unwrap();
+        let key = DatabaseKey::new().with_password("test-password");
+        let data = serialize_verified(&db, key.clone()).unwrap();
+        let mut db = Database::parse(&data, key).unwrap();
+        let reopened = entry_detail(&db, id).unwrap();
+        assert_eq!(reopened.url, primary);
+        assert_eq!(reopened.url_aliases, urls);
+        assert!(reopened.custom_fields.is_empty());
+        assert!(entry_matches(&db.entry(id).unwrap(), "login.example.test:8443"));
+
+        input.title = "Renamed".into();
+        input.url_aliases = None;
+        apply_entry(&mut db.entry_mut(id).unwrap(), &input).unwrap();
+        assert_eq!(entry_detail(&db, id).unwrap().url_aliases, urls);
+
+        input.kind = Some("note".into());
+        apply_entry(&mut db.entry_mut(id).unwrap(), &input).unwrap();
+        assert!(!entry_matches(&db.entry(id).unwrap(), "login.example.test:8443"));
+
+        input.url_aliases = Some(vec![]);
+        apply_entry(&mut db.entry_mut(id).unwrap(), &input).unwrap();
+        input.kind = Some("login".into());
+        input.url_aliases = None;
+        apply_entry(&mut db.entry_mut(id).unwrap(), &input).unwrap();
+        assert_eq!(entry_detail(&db, id).unwrap().url, primary);
+        assert!(!entry_matches(&db.entry(id).unwrap(), "login.example.test:8443"));
+        assert!(
+            !db.entry(id)
+                .unwrap()
+                .custom_data
+                .contains_key(URL_ALIASES_CUSTOM_DATA_KEY)
+        );
+    }
+
+    #[test]
+    fn url_aliases_reject_invalid_addresses_and_duplicate_origins() {
+        let mut input = EntryInput {
+            kind: Some("login".into()),
+            url: "https://example.test/primary".into(),
+            ..Default::default()
+        };
+        for invalid in [
+            "",
+            "example.test",
+            "//example.test",
+            "http://example.test",
+            "https:///extra.test",
+            "https://user:password@extra.test",
+            "https://@extra.test",
+            "https://extra.test\\login",
+            "https://ex\ttra.test",
+            "https://*.extra.test",
+            "https://%2a.extra.test",
+            "https://EXAMPLE.test:443/duplicates-primary",
+        ] {
+            input.url_aliases = Some(vec![invalid.into()]);
+            assert!(validate_entry_input(&input).is_err(), "{invalid:?}");
+        }
+        input.url_aliases = Some(vec![
+            "https://EXTRA.test:443/path".into(),
+            "https://extra.test/other".into(),
+        ]);
+        assert!(validate_entry_input(&input).is_err());
+        input.url_aliases = Some(vec![" https://extra.test:8443/other ".into()]);
+        assert_eq!(
+            validate_url_aliases(&input).unwrap().as_deref(),
+            Some(r#"["https://extra.test:8443/other"]"#)
+        );
+        input.kind = Some("server".into());
+        assert!(validate_entry_input(&input).is_err());
     }
 
     #[test]

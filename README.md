@@ -47,7 +47,7 @@ Use **…** beside a vault to see its properties, change its encrypted name or r
 
 ## Chrome, Edge and Brave extension
 
-The 0.9 preview uses an unpacked [browser extension](extension). The desktop app opens your vault. Filling a form requires no cloud account, sync server or clipboard.
+The 0.10 preview uses an unpacked [browser extension](extension). The desktop app opens your vault. Filling a form requires no cloud account, sync server or clipboard.
 
 1. In Passmanager, choose **Settings → Browser access → Enable browser access** and close Settings.
 2. In your browser’s extensions manager, enable developer mode and choose **Load unpacked**. Select the `extension` folder containing `manifest.json`.
@@ -55,9 +55,11 @@ The 0.9 preview uses an unpacked [browser extension](extension). The desktop app
 4. On an HTTPS login page, choose a vault under **Vault for this site** or keep **All unlocked vaults**. Click **Fill login and password**. Passmanager comes to the foreground. Check the origin, choose an entry and approve.
 5. For one-click fills, check **Don’t ask again until lock** when approving. One-time codes require separate permission.
 
-The extension remembers the vault when you select one or after the first successful fill. It requests fresh credentials from the app on each click. Switch vaults in the dropdown or use **Reset choice** to pick another account and revoke permissions for this site in the current session.
+Passmanager remembers the vault for each site. Use **Choose entries to show** to share specific titles and usernames until lock. Choose **Add entry** to open the desktop editor with the current site, select a group and generate a password. Add other exact HTTPS sites to an entry when a service uses several domains.
 
-The preview supports unambiguous visible forms that use POST to the same HTTPS origin. Site scripts can read filled fields before submission. Verify the address every time. Pair again after restarting the browser or desktop app. Use **Revoke all pairings** in Settings to disconnect every browser.
+Pairing normally ends on restart. On a trusted computer, opt in to keeping the browser paired. **Settings → Browser access** shows each browser, its last request and its permissions. Revoke a single permission or disconnect a browser there. Screen lock and sleep lock vaults and clear permissions. A saved pairing alone cannot unlock a vault.
+
+The extension supports visible forms using POST to the same HTTPS origin, including separate username and password steps and split one-time codes. Each fill requests fresh data from desktop. The extension never submits the form. Site scripts can read filled fields immediately. Check the address before approving.
 
 ## Recovery and updates
 

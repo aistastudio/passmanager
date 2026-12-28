@@ -41,7 +41,7 @@ The workflow signs updates with the Tauri updater key. The macOS app uses ad hoc
 ## Publish a stable release
 
 1. Update the desktop version in `package.json`, `src-tauri/tauri.conf.json` and `src-tauri/Cargo.toml`, and refresh `src-tauri/Cargo.lock`.
-2. After checks pass on the release commit, create and push a matching stable tag such as `v0.9.0`.
+2. After checks pass on the release commit, create and push a matching stable tag such as `v0.10.0`.
 3. Check that the **Desktop release** run published the release with the macOS DMG, Windows NSIS installer, macOS updater archive, both updater signatures, `latest.json` and `SHA256SUMS`.
 
 The tag starts both native builds. Publishing runs only after both updater signatures verify against the configured key and the signed version matches the tag. The manifest references versioned download URLs. The app fetches it from [the latest-release endpoint](https://github.com/aistastudio/passmanager/releases/latest/download/latest.json).

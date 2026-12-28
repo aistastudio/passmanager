@@ -1,3 +1,4 @@
+import { browserAccess } from "./lib/browser";
 import { biometricLabel, isWindows } from "./lib/biometrics";
 import { backendMessage } from "../i18n/messages";
 import { getLanguage } from "../i18n/language";
@@ -33,7 +34,7 @@ import { useRecentEntries } from "./hooks/useRecentEntries";
 import { useTheme } from "./hooks/useTheme";
 import { useTouchIdStatuses } from "./hooks/useTouchIdStatuses";
 import { useVaultStore } from "./hooks/useVaultStore";
-import { api, dialogs, isMock } from "./lib/api";
+import { api, dialogs, isMock, type OsEditorHandoff, type OsSessionStatus } from "./lib/api";
 import { readDevice } from "./lib/device";
 import { errorMessage, touchIdUnlockMessage } from "./lib/errors";
 import { isAppError } from "./lib/format";
@@ -56,6 +57,9 @@ type EditorRecovery = {
   session: string;
   text?: string;
 };
+
+type LockDraft = { vaultId: string | null; draft: EditorDraft | null; handoff?: OsEditorHandoff };
+type CaptureLockDraft = () => LockDraft;
 
 const isMac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
 
@@ -135,18 +139,83 @@ export default function App() {
   const [resumeVaultId, setResumeVaultId] = useState<string | null>(null);
   const [blocking, setBlocking] = useState(false);
   const [failed, setFailed] = useState(false);
-  const pending = useRef<EditorDraft | null>(null);
+  const pending = useRef<LockDraft | null>(null);
+  const [osStatus, setOsStatus] = useState<OsSessionStatus>();
+  const lastOsStatus = useRef<OsSessionStatus | undefined>(undefined);
+  const osEditor = useRef<OsEditorHandoff | undefined>(undefined);
+  const captureLockDraft = useRef<CaptureLockDraft | null>(null);
+  const onOsStatus = useCallback(function update(status: OsSessionStatus) {
+    const previous = lastOsStatus.current;
+    if (previous && status.revision <= previous.revision) return;
+    lastOsStatus.current = status;
+    setOsStatus(status);
+    if (status.epoch > (previous?.epoch ?? 0)) {
+      const capture = pending.current ?? captureLockDraft.current?.();
+      if (capture) setResumeVaultId(capture.vaultId);
+      setSession((value) => value + 1);
+      pending.current = null;
+      setBlocking(false);
+      setFailed(false);
+      if (!status.sealed) {
+        osEditor.current = capture?.handoff;
+        if (!status.failed) void api.osSessionSeal(status.epoch, osEditor.current).then(update).catch(() => undefined);
+      }
+    }
+    if (status.sealed) osEditor.current = undefined;
+  }, []);
+  useEffect(() => {
+    if (isMock) return;
+    let active = true;
+    let unsubscribe: (() => void) | undefined;
+    const accept = (status: OsSessionStatus) => {
+      if (active) onOsStatus(status);
+    };
+    const check = () => { void api.osSessionStatus().then(accept).catch(() => undefined); };
+    check();
+    void listen<OsSessionStatus>("os-session-changed", ({ payload }) => accept(payload)).then((stop) => {
+      if (!active) return stop();
+      unsubscribe = stop;
+      check();
+    }).catch(() => undefined);
+    window.addEventListener("focus", check);
+    document.addEventListener("visibilitychange", check);
+    return () => {
+      active = false;
+      unsubscribe?.();
+      window.removeEventListener("focus", check);
+      document.removeEventListener("visibilitychange", check);
+    };
+  }, [onOsStatus]);
+  useEffect(() => {
+    if (!osStatus?.needsAck) return;
+    // Effects run once the old tree has been removed. Keep queued requests
+    // fenced until this webview observes the epoch and drops that tree.
+    let active = true;
+    let timer: number | undefined;
+    const acknowledge = () => {
+      void api.osSessionStatus(osStatus.epoch).then((status) => {
+        if (active) onOsStatus(status);
+      }).catch(() => {
+        if (active) timer = window.setTimeout(acknowledge, 500);
+      });
+    };
+    acknowledge();
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [osStatus, onOsStatus]);
   const seal = useCallback(
     async (
-      vaultId: string | null,
-      draft: EditorDraft | null,
+      form: LockDraft,
       submission?: Promise<string | null> | null,
       opening?: Promise<string | undefined> | null,
       creating?: Promise<unknown> | null,
       touchIdActive = false,
     ) => {
-      setResumeVaultId(vaultId);
-      pending.current = draft;
+      const osEpoch = lastOsStatus.current?.epoch ?? 0;
+      setResumeVaultId(form.vaultId);
+      pending.current = form;
       setSession((previous) => previous + 1);
       setBlocking(true);
       setFailed(false);
@@ -155,26 +224,42 @@ export default function App() {
         // саму форму, при успехе правки уже входят в базу (в памяти или на диске).
         if (touchIdActive) await api.cancelTouchId().catch(() => undefined);
         if (creating) await creating.catch(() => undefined);
+        let draft = form.draft;
         const recovered = opening && (await opening.catch(() => undefined));
         if (recovered) draft = JSON.parse(recovered);
         if (submission && !(await submission.catch(() => t("Ошибка применения правок")))) draft = null;
-        pending.current = draft;
+        if (osEpoch !== (lastOsStatus.current?.epoch ?? 0)) return;
+        pending.current = { ...form, draft, handoff: draft ? form.handoff : undefined };
         await api.idleLock(draft?.state.vaultId, draft && draftChanged(draft) ? JSON.stringify(draft) : undefined);
+        if (osEpoch !== (lastOsStatus.current?.epoch ?? 0)) return;
         pending.current = null;
         setBlocking(false);
       } catch {
-        setFailed(true);
+        if (osEpoch === (lastOsStatus.current?.epoch ?? 0)) setFailed(true);
       }
     },
     [],
   );
+  if (osStatus?.blocked)
+    return (
+      <main className="grid h-full place-content-center gap-3 text-center" role="status">
+        {osStatus.failed ? (
+          <>
+            {t("Не удалось защитить черновик. Доступ к записям приостановлен.")}
+            <Button onClick={() => void api.osSessionSeal(osStatus.epoch, osEditor.current).then(onOsStatus).catch(() => undefined)}>
+              {t("Повторить блокировку")}
+            </Button>
+          </>
+        ) : osStatus.sealed ? t("Все базы заблокированы") : t("Блокировка баз…")}
+      </main>
+    );
   if (blocking)
     return (
       <main className="grid h-full place-content-center gap-3 text-center" role="status">
         {failed ? (
           <>
             {t("Не удалось защитить черновик. Доступ к записям приостановлен.")}
-            <Button onClick={() => void seal(resumeVaultId, pending.current)}>{t("Повторить блокировку")}</Button>
+            <Button onClick={() => void seal(pending.current ?? { vaultId: resumeVaultId, draft: null })}>{t("Повторить блокировку")}</Button>
           </>
         ) : (
           t("Блокировка баз…")
@@ -183,7 +268,7 @@ export default function App() {
     );
   return (
     <ToastProvider key={session}>
-      <AppShell initialVaultId={resumeVaultId} onIdle={seal} />
+      <AppShell initialVaultId={resumeVaultId} onIdle={seal} captureLockDraft={captureLockDraft} osEpoch={osStatus?.epoch ?? 0} monitoringFailed={osStatus?.monitoringFailed} />
     </ToastProvider>
   );
 }
@@ -191,11 +276,16 @@ export default function App() {
 function AppShell({
   initialVaultId,
   onIdle,
+  captureLockDraft,
+  osEpoch,
+  monitoringFailed,
 }: {
   initialVaultId: string | null;
+  captureLockDraft: { current: CaptureLockDraft | null };
+  osEpoch: number;
+  monitoringFailed?: boolean;
   onIdle: (
-    vaultId: string | null,
-    draft: EditorDraft | null,
+    form: LockDraft,
     submission?: Promise<string | null> | null,
     opening?: Promise<string | undefined> | null,
     creating?: Promise<unknown> | null,
@@ -308,9 +398,13 @@ function AppShell({
     [toast],
   );
 
-  const scheduleCheckpoint = useCallback(function schedule() {
+  const scheduleCheckpoint = useCallback(function schedule(immediate = false) {
+    if (immediate && checkpointTimer.current !== null) {
+      window.clearTimeout(checkpointTimer.current);
+      checkpointTimer.current = null;
+    }
     if (checkpointTimer.current !== null || checkpointRequest.current || expiredSession.current) return;
-    checkpointTimer.current = window.setTimeout(() => {
+    const send = () => {
       checkpointTimer.current = null;
       const draft = desiredCheckpoint.current;
       if (!draft || expiredSession.current) return;
@@ -327,7 +421,9 @@ function AppShell({
         checkpointRequest.current = false;
         if (desiredCheckpoint.current) schedule();
       });
-    }, EDITOR_CHECKPOINT_MS);
+    };
+    if (immediate) send();
+    else checkpointTimer.current = window.setTimeout(send, EDITOR_CHECKPOINT_MS);
   }, [notifyError]);
 
   const queueCheckpoint = useCallback((draft: EditorDraft) => {
@@ -349,6 +445,19 @@ function AppShell({
     lastCheckpoint.current = null;
   }, []);
   useEffect(() => cancelCheckpoint, [cancelCheckpoint]);
+  useEffect(() => {
+    if (isMock) return;
+    const flush = () => scheduleCheckpoint(true);
+    const onVisibility = () => {
+      if (document.hidden) flush();
+    };
+    window.addEventListener("blur", flush);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener("blur", flush);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [scheduleCheckpoint]);
 
   // IPC уже применил изменение. Ошибка чтения снимка не должна допускать
   // повтор мутации (особенно удаления из корзины) или отменять запись на диск.
@@ -810,7 +919,9 @@ function AppShell({
         const path = await dialogs.pickSavePath(`${name}.kdbx`, true);
         // Пользователь передумал выбирать файл — диалог остаётся открытым.
         if (!path || expiredSession.current) return null;
-        const request = keyFile ? api.createVault(path, password, name, keyFile) : api.createVault(path, password, name);
+        const request = osEpoch
+          ? api.createVault(path, password, name, keyFile, osEpoch)
+          : keyFile ? api.createVault(path, password, name, keyFile) : api.createVault(path, password, name);
         createRequest.current = request;
         const snapshot = await request;
         if (expiredSession.current) return null;
@@ -829,7 +940,7 @@ function AppShell({
         createRequest.current = null;
       }
     },
-    [applySnapshot, toast],
+    [applySnapshot, osEpoch, toast],
   );
 
   const doLock = useCallback(
@@ -1136,7 +1247,7 @@ function AppShell({
     try {
       unlockRequest.current = unlock(
         id,
-        password === undefined ? { epoch: status.epoch } : { password, keyFile },
+        password === undefined ? { epoch: status.epoch } : { password, keyFile, osEpoch },
         () => !expiredSession.current,
       );
       const serialized = await unlockRequest.current;
@@ -1263,12 +1374,33 @@ function AppShell({
     [selection, detail, updatingEntry],
   );
 
+  // This association is deliberately absent from serialized editor drafts.
+  const browserCreation = useRef<{ id: string; state: EditorState } | null>(null);
+  const openBrowserEditor = (id: string, vaultId: string, initialUrl: string) => {
+    const snapshot = snapshots[vaultId];
+    if (!snapshot || changing(vaultId) || browser.blocked || expiredSession.current || browser.request?.id !== id) return;
+    const state: EditorState = { mode: "create", vaultId, groupId: snapshot.root.id, initialUrl };
+    browserCreation.current = { id, state };
+    browser.closeReview();
+    selectVault(vaultId);
+    setEditor(state);
+  };
+  const finishBrowserCreation = useCallback((state: EditorState, entry: string | null) => {
+    const target = browserCreation.current;
+    if (!target || target.state !== state) return;
+    browserCreation.current = null;
+    // The Rust handler rechecks expiry, approval, vault and exact origin. A
+    // disconnected tab must never invalidate a successful local save.
+    void browserAccess.respond(target.id, entry, null, false).catch(() => undefined);
+  }, []);
+
   const closeEditor = useCallback(() => {
     if (!editor || submissionRef.current) return;
     cancelCheckpoint();
     const id = editor.vaultId;
     const session = snapshotsRef.current[id]?.editorSession;
     const close = () => {
+      finishBrowserCreation(editor, null);
       setEditor(null);
       setRestored(null);
     };
@@ -1334,6 +1466,7 @@ function AppShell({
         setDetail(changed);
         await reload(vaultId);
         await persistChange(vaultId, editor.mode === "create" ? t("Запись создана") : t("Запись обновлена"));
+        finishBrowserCreation(editor, expiredSession.current ? null : changed.id);
         setEditor(null);
         return null;
       })();
@@ -1698,18 +1831,35 @@ function AppShell({
   // выбора само по себе не должно перезапускать таймер бездействия.
   const idleVaultId = useRef<string | null>(null);
   idleVaultId.current = editor?.vaultId ?? selection?.vaultId ?? activeVault?.id ?? null;
+  const captureDraft = useCallback((): LockDraft => {
+    expiredSession.current = true;
+    const draft = draftRef.current;
+    const id = draft?.state.vaultId;
+    const session = id ? snapshotsRef.current[id]?.editorSession : undefined;
+    const handoff = id && session && draft ? {
+      id,
+      session,
+      // Use the submit sequence so a committed submission wins over its form.
+      sequence: submissionRef.current ? editorSequence.current : ++editorSequence.current,
+      text: draftChanged(draft) ? JSON.stringify(draft) : undefined,
+    } : undefined;
+    cancelCheckpoint();
+    return { vaultId: idleVaultId.current, draft, handoff };
+  }, [cancelCheckpoint]);
+  useEffect(() => {
+    captureLockDraft.current = captureDraft;
+    return () => { captureLockDraft.current = null; };
+  }, [captureDraft, captureLockDraft]);
   const needsIdleLock = !!actionsVault || unlocking || touchIdBusy || anyUnlocked || preferencesOpen || totpOpen || newVaultOpen || cloudOpen;
   useEffect(() => {
     if (!needsIdleLock) return;
     let deadline = Date.now() + idleLockMs;
     let expired = false;
     const expire = () => {
-      if (expired) return;
+      if (expired || expiredSession.current) return;
       expired = true;
-      expiredSession.current = true;
       onIdle(
-        idleVaultId.current,
-        draftRef.current,
+        captureDraft(),
         submissionRef.current,
         unlockRequest.current,
         createRequest.current,
@@ -1737,7 +1887,7 @@ function AppShell({
       window.removeEventListener("focus", check);
       document.removeEventListener("visibilitychange", check);
     };
-  }, [needsIdleLock, onIdle, idleLockMs]);
+  }, [needsIdleLock, onIdle, idleLockMs, captureDraft]);
 
   // --- Отрисовка ---------------------------------------------------------------
 
@@ -1809,6 +1959,11 @@ function AppShell({
           onCycleTheme={cycle}
         />
 
+        {monitoringFailed && (
+          <p role="alert" className="px-4 py-2 text-sm text-destructive">
+            {t("Windows не передаёт все события блокировки или сна. Блокируйте базы вручную перед уходом и перезапустите Passmanager.")}
+          </p>
+        )}
         <BrowserRequestBanner state={browser} />
       </div>
 
@@ -2206,7 +2361,7 @@ function AppShell({
         destructive={confirm?.destructive}
         busy={confirmBusy}
       />
-      {browser.reviewing && <BrowserRequestDialog key={browser.request?.id} state={browser} />}
+      {browser.reviewing && <BrowserRequestDialog key={browser.request?.id} state={browser} onCreate={openBrowserEditor} />}
     </div>
   );
 }

@@ -68,7 +68,7 @@ fn run_host() -> io::Result<()> {
         tokio::select! {
             biased;
             _ = closing => None,
-            result = tokio::time::timeout(Duration::from_secs(64), relay(request)) =>
+            result = tokio::time::timeout(Duration::from_secs(184), relay(request)) =>
                 Some(result.ok().and_then(Result::ok).unwrap_or_else(|| failure("unavailable"))),
         }
     });

@@ -1,14 +1,16 @@
 // Chrome copies the function into an isolated scripting world without module bindings.
-export function fillPage(action, requestId, url, credentials) {
+export function fillPage(action, requestId, url, credentials, creating = false) {
   const key = "passmanagerFillTarget";
   const previous = globalThis[key];
-  if (credentials) delete globalThis[key];
+  delete globalThis[key];
   if (window !== window.top || location.href !== url || document.visibilityState !== "visible") {
     return "stale";
   }
 
-  const registration = /(?:^|[^\p{L}\p{N}])(?:sign[\s_-]*up|register|registration|create[\s_-]*(?:an?[\s_-]*)?account|reset[\s_-]*password|change[\s_-]*password|confirm[\s_-]*password|password[\s_-]*confirm|new[\s_-]*password|password[\s_-]*new|регистрац\p{L}*|зарегистрир\p{L}*|создать\s+аккаунт|новый\s+пароль|повторите\s+пароль)(?=$|[^\p{L}\p{N}])/iu;
+  const registration = /(?:^|[^\p{L}\p{N}])(?:sign[\s_/-]*up|register|registration|create[\s_/-]*(?:an?[\s_/-]*)?account|(?:reset|change|confirm|new)[\s_/-]*(?:your[\s_/-]+)?password|password[\s_/-]*(?:reset|change|confirm|new)|регистрац\p{L}*|зарегистрир\p{L}*|создать\s+аккаунт|новый\s+пароль|повторите\s+пароль|(?:сменить|изменить|сбросить)\s+пароль)(?=$|[^\p{L}\p{N}])/iu;
   const identity = /(?:^|[^\p{L}\p{N}])(?:user(?:[\s_-]*(?:name|id))?|e[\s_-]*mail|login|логин)(?=$|[^\p{L}\p{N}])/iu;
+  const identityTypes = ["text", "email", "tel"];
+  const codeTypes = ["text", "tel", "number", "password"];
   const inputs = Array.from(document.querySelectorAll("input"));
 
   function hints(element) {
@@ -54,19 +56,74 @@ export function fillPage(action, requestId, url, credentials) {
     return null;
   }
 
+  function primaryInput() {
+    if (action === "totp") {
+      const explicitCodes = inputs.filter((input) => autocomplete(input, "one-time-code") && usable(input));
+      return explicitCodes.length === 1 ? explicitCodes[0] : null;
+    }
+    if (action !== "login") return null;
+    const passwords = inputs.filter((input) => input.type === "password" && usable(input));
+    if (passwords.length) return passwords.length === 1 ? passwords[0] : null;
+    const usernames = inputs.filter((input) =>
+      identityTypes.includes(input.type) && autocomplete(input, "username") && usable(input));
+    return usernames.length === 1 ? usernames[0] : null;
+  }
+
+  function loginFields(primary, formInputs) {
+    const passwords = formInputs.filter((input) => input.type === "password");
+    const textInputs = formInputs.filter((input) => identityTypes.includes(input.type) && usable(input));
+    // A read-only / hidden identity can change while the desktop approval is
+    // pending. Do not treat such a form as an independent password step.
+    const identities = formInputs.filter(input => input !== primary &&
+      (autocomplete(input, "username") || input.type === "email" ||
+        [...hints(input), ...(input.labels ?? [])].some(value => hasMarker(identity, value?.textContent ?? value))));
+    if (identities.some(input => !textInputs.includes(input)) ||
+        identities.length > (primary.type === "password" ? 1 : 0)) return null;
+    const explicit = textInputs.filter((input) => autocomplete(input, "username"));
+    if (primary.type !== "password") {
+      if (passwords.length || explicit.length !== 1) return null;
+      return { result: "username", targets: [primary], keys: ["username"] };
+    }
+    if (passwords.length !== 1 || primary.value ||
+        autocomplete(primary, "one-time-code") || autocomplete(primary, "username")) return null;
+
+    const candidates = explicit.length ? explicit : textInputs.filter(
+      (input) => !autocomplete(input, "one-time-code") &&
+        (input.type === "email" || [...hints(input), ...(input.labels ?? [])]
+          .some((value) => hasMarker(identity, value?.textContent ?? value))),
+    );
+    if (candidates.length === 1) {
+      return { result: "ready", targets: [candidates[0], primary], keys: ["username", "password"] };
+    }
+    if (!textInputs.length && autocomplete(primary, "current-password")) {
+      return { result: "password", targets: [primary], keys: ["password"] };
+    }
+    return null;
+  }
+
+  function codeFields(primary, formInputs) {
+    if (!codeTypes.includes(primary.type) || primary.value) return null;
+    let targets = [primary];
+    if (primary.maxLength === 1) {
+      const index = formInputs.indexOf(primary);
+      targets = formInputs.filter((input) => codeTypes.includes(input.type) && input.maxLength === 1);
+      if (targets.length < 6 || targets.length > 8 || targets.some((input, offset) =>
+        input !== formInputs[index + offset] || input.value || !usable(input) ||
+        (offset > 0 && !["", "on", "off"].includes(input.autocomplete.toLowerCase().trim())),
+      )) return null;
+    }
+    return { result: "ready", targets, keys: ["code"] };
+  }
+
   function fields() {
-    const isLogin = action === "login";
-    const primary = inputs.filter((input) => (
-      isLogin ? input.type === "password" : autocomplete(input, "one-time-code")
-    ) && usable(input));
-    if (primary.length !== 1) return null;
-    const secret = primary[0];
-    const form = secret.form;
-    if (!form || form.getAttribute("method")?.toLowerCase() !== "post" || secret.value) return null;
-    if (isLogin && autocomplete(secret, "one-time-code")) return null;
+    const primary = primaryInput();
+    const form = primary?.form;
+    if (!form || form.getAttribute("method")?.toLowerCase() !== "post") return null;
 
     const formInputs = inputs.filter((input) => input.form === form);
     if (formInputs.some((input) => autocomplete(input, "new-password"))) return null;
+    const selection = action === "login" ? loginFields(primary, formInputs) : codeFields(primary, formInputs);
+    if (!selection) return null;
     const submitters = Array.from(document.querySelectorAll("input, button")).filter(
       (control) => control.form === form && ["submit", "image"].includes(control.type),
     );
@@ -82,53 +139,64 @@ export function fillPage(action, requestId, url, credentials) {
       ...hints(form),
       location.pathname,
       ...submitActions.map((target) => target.pathname),
-      ...hints(secret),
-      ...Array.from(secret.labels ?? [], (label) => label.textContent),
+      ...Array.from(form.querySelectorAll("legend, h1, h2, h3"), (heading) => heading.textContent),
+      ...selection.targets.flatMap((input) => [
+        ...hints(input), ...Array.from(input.labels ?? [], (label) => label.textContent),
+      ]),
       ...submitters.flatMap((control) => [...hints(control), control.textContent, control.value]),
     ];
     if (labels.some((label) => hasMarker(registration, label))) return null;
-
-    let username = null;
-    if (isLogin) {
-      if (formInputs.filter((input) => input.type === "password").length !== 1) return null;
-      const textInputs = formInputs.filter(
-        (input) => ["text", "email", "tel"].includes(input.type) && usable(input),
-      );
-      const explicit = textInputs.filter((input) => autocomplete(input, "username"));
-      const candidates = explicit.length ? explicit : textInputs.filter(
-        (input) => !autocomplete(input, "one-time-code") &&
-          (input.type === "email" || [...hints(input), ...(input.labels ?? [])]
-            .some((value) => hasMarker(identity, value?.textContent ?? value))),
-      );
-      if (candidates.length !== 1) return null;
-      username = candidates[0];
-    } else if (!["text", "tel", "number", "password"].includes(secret.type)) {
-      return null;
-    }
-
-    return { form, secret, username, submitters, actions: submitActions.map((target) => target.href) };
+    const formShape = JSON.stringify([
+      labels,
+      form.getAttribute("target"), form.getAttribute("enctype"),
+      submitActions.map((target) => target.href),
+      formInputs.map((input) => [
+        ...hints(input), input.type, input.autocomplete, input.name, input.maxLength,
+        input.inputMode, input.pattern, input.readOnly, input.matches(":disabled"),
+      ]),
+      submitters.map((control) => [
+        control.type, control.getAttribute("formtarget"), control.getAttribute("formenctype"),
+      ]),
+      selection.targets.map((input) => input.value),
+    ]);
+    return { ...selection, form, formInputs, submitters, formShape };
   }
 
   const target = fields();
-  if (!credentials) {
+  if (credentials === undefined || (creating && credentials === null)) {
     if (!target) return "no_form";
-    globalThis[key] = { requestId, ...target };
+    globalThis[key] = { requestId, action, ...target };
     setTimeout(() => {
       if (globalThis[key]?.requestId === requestId) delete globalThis[key];
-    }, 70_000);
-    return "ready";
+    }, creating ? 190_000 : 70_000);
+    return target.result;
+  }
+
+  function sameElements(a, b) {
+    return a.length === b.length && a.every((element, index) => element === b[index]);
   }
 
   if (!target || previous?.requestId !== requestId || previous.form !== target.form ||
-      previous.secret !== target.secret || previous.username !== target.username ||
-      previous.submitters.length !== target.submitters.length ||
-      previous.submitters.some((control, index) => control !== target.submitters[index]) ||
-      previous.actions.length !== target.actions.length ||
-      previous.actions.some((href, index) => href !== target.actions[index])) return "stale";
+      previous.action !== action || previous.result !== target.result || previous.formShape !== target.formShape ||
+      !sameElements(previous.targets, target.targets) ||
+      !sameElements(previous.formInputs, target.formInputs) ||
+      !sameElements(previous.submitters, target.submitters)) return "stale";
 
-  const values = action === "login"
-    ? [[target.username, credentials.username], [target.secret, credentials.password]]
-    : [[target.secret, credentials.code]];
+  if (!credentials || ["username", "password", "code"].some((part) =>
+    target.keys.includes(part)
+      ? typeof credentials[part] !== "string" || !credentials[part]
+      : Object.hasOwn(credentials, part),
+  )) return "no_form";
+
+  let parts = target.keys.map((part) => credentials[part]);
+  if (action === "totp") {
+    if (!/^[0-9]+$/.test(credentials.code)) return "no_form";
+    if (target.targets.length > 1) {
+      if (credentials.code.length !== target.targets.length) return "no_form";
+      parts = Array.from(credentials.code);
+    }
+  }
+  const values = target.targets.map((input, index) => [input, parts[index]]);
   if (values.some(([input, value]) => (input.value && input.value !== value) ||
       (input.maxLength >= 0 && value.length > input.maxLength))) return "no_form";
 

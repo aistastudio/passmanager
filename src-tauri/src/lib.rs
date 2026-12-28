@@ -4,6 +4,7 @@ pub mod commands;
 pub mod dto;
 pub mod error;
 pub mod fsutil;
+mod os_session;
 pub mod password;
 mod recovery;
 pub mod store;
@@ -27,8 +28,10 @@ use vault::Registry;
 pub struct AppState {
     registry: Mutex<Registry>,
     browser: browser::Browser,
+    browser_marker: Option<PathBuf>,
     backup_retention: Mutex<usize>,
     touch_id: Option<touch_id::TouchId>,
+    os_session: os_session::SessionLock,
     store_path: Option<PathBuf>,
     sync: Mutex<SyncState>,
     session_access: Mutex<sync::session::SessionAccess>,
@@ -63,8 +66,10 @@ impl AppState {
         Self {
             registry: Mutex::new(registry),
             browser: Default::default(),
+            browser_marker: None,
             backup_retention: Mutex::new(backup_retention),
             touch_id: None,
+            os_session: Default::default(),
             store_path,
             sync: Mutex::new(sync),
             session_access: Default::default(),
@@ -81,6 +86,10 @@ impl AppState {
     pub fn registry(&self) -> MutexGuard<'_, Registry> {
         // Паника внутри команды не должна навсегда блокировать доступ к базам.
         self.registry.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn os_session_blocked(&self) -> bool {
+        self.os_session.blocked()
     }
 
     pub fn sync(&self) -> MutexGuard<'_, SyncState> {
@@ -135,10 +144,12 @@ impl AppState {
 /// Подключает все команды приложения. Вынесено отдельно, чтобы тот же набор
 /// команд можно было проверить в интеграционных тестах на тестовом рантайме.
 pub fn with_handlers<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
-    builder.invoke_handler(tauri::generate_handler![
+    builder.invoke_handler(os_session::guard(tauri::generate_handler![
         browser::browser_status,
         browser::browser_enable,
         browser::browser_revoke,
+        browser::browser_revoke_device,
+        browser::browser_revoke_grant,
         browser::browser_pending,
         browser::browser_respond,
         backups::get_backup_retention,
@@ -168,6 +179,8 @@ pub fn with_handlers<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Bu
         commands::lock_vault,
         commands::lock_all_vaults,
         commands::idle_lock,
+        os_session::os_session_status,
+        os_session::os_session_seal,
         commands::vault_snapshot,
         commands::entry_detail,
         commands::create_entry,
@@ -225,7 +238,7 @@ pub fn with_handlers<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Bu
         sync::commands::sync_all,
         sync::commands::sync_revisions,
         sync::commands::sync_restore,
-    ])
+    ]))
 }
 
 fn request_close<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
@@ -386,8 +399,10 @@ pub fn run() {
         let parent = app.get_webview_window("main").and_then(|window| window.hwnd().ok()).map(|hwnd| hwnd.0 as usize);
         #[cfg(not(windows))]
         let parent = None;
+        state.browser_marker = app.path().app_local_data_dir().ok().map(|dir| dir.join(browser::PAIRING_MARKER));
         state.touch_id = touch_id::TouchId::system(app.path().app_local_data_dir().ok(), parent);
         app.manage(state);
+        os_session::install(app.handle());
         browser::restore(app.handle());
 
         // Только фронтенд знает, есть ли правки в ещё не применённой форме.
@@ -406,6 +421,11 @@ pub fn run() {
     .build(tauri::generate_context!())
     .expect("error while building tauri application")
     .run(|app, event| {
+        if let tauri::RunEvent::Exit = event {
+            if let Some(state) = app.try_state::<AppState>() {
+                state.browser.flush_pairings(&state);
+            }
+        }
         if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
             if app.try_state::<AppState>().is_some_and(|state| !state.take_confirmed_exit(code)) {
                 api.prevent_exit();

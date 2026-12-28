@@ -4,6 +4,7 @@
  */
 import { type Account, accessTotpId, isDeviceField, isDeviceSecret, readDevice } from "./device";
 import type { Api } from "./api";
+import { urlAliasesError } from "./urlAliases";
 import type {
   AccessMatch,
   CustomField,
@@ -35,6 +36,7 @@ interface MockEntry {
   username: string;
   password: string;
   url: string;
+  urlAliases?: string[];
   notes: string;
   totp: string | null;
   tags: string[];
@@ -373,6 +375,7 @@ export function createMockApi(): Api {
     username: entry.username,
     password: entry.password,
     url: entry.url,
+    ...(entry.urlAliases?.length ? { urlAliases: [...entry.urlAliases] } : {}),
     notes: entry.notes,
     totp: entry.totp,
     tags: entry.tags,
@@ -408,11 +411,19 @@ export function createMockApi(): Api {
   };
 
   const apply = (entry: MockEntry, input: EntryInput) => {
+    if (input.urlAliases?.length) {
+      if (input.kind?.trim() !== "login") {
+        fail("invalid_input", "Дополнительные сайты доступны только для записей типа «Логин»");
+      }
+      const problem = urlAliasesError(input.url, input.urlAliases);
+      if (problem) fail("invalid_input", problem.message);
+    }
     if (input.expiresAt !== undefined) entry.expiresAt = input.expiresAt ?? undefined;
     entry.title = input.title;
     entry.username = input.username;
     entry.password = input.password;
     entry.url = input.url;
+    if (input.urlAliases !== undefined) entry.urlAliases = input.urlAliases.map((alias) => alias.trim());
     entry.notes = input.notes;
     entry.totp = input.totp && input.totp.trim() !== "" ? input.totp : null;
     entry.tags = input.tags;
@@ -601,6 +612,8 @@ export function createMockApi(): Api {
       return copy(vault.info);
     },
 
+    osSessionStatus: async () => ({ epoch: 0, revision: 0, blocked: false, sealed: true, failed: false, needsAck: false }),
+    osSessionSeal: async (epoch) => ({ epoch, revision: 0, blocked: false, sealed: true, failed: false, needsAck: false }),
     idleLock: async (id, editor) => {
       if (id && editor) {
         drafts.set(id, editor);
@@ -656,15 +669,16 @@ export function createMockApi(): Api {
       if (groupId) {
         if (!vault.groups.some((group) => group.id === groupId)) fail("not_found", "Не найдено: группа");
         if (inBin(vault, groupId)) fail("invalid", "Выберите группу вне корзины");
-        entry.groupId = groupId;
       }
-      entry.history.unshift({
+      const previous = {
         index: 0,
         modified: entry.modified,
         title: entry.title,
-      });
-      entry.history = entry.history.map((item, index) => ({ ...item, index }));
+      };
       apply(entry, input);
+      if (groupId) entry.groupId = groupId;
+      entry.history.unshift(previous);
+      entry.history = entry.history.map((item, index) => ({ ...item, index }));
       touch(vault);
       return detail(vault, entry);
     },
@@ -835,6 +849,7 @@ export function createMockApi(): Api {
           const device = entry.kind === "server" ? readDevice(entry.username, entry.password, entry.custom) : null;
           if (filters.protocol && !device) continue;
           const common = [entry.title, entry.url, entry.notes, ...entry.tags];
+          if ((entry.kind ?? "login") === "login" && entry.urlAliases) common.push(...entry.urlAliases);
           if (!device) common.push(entry.username);
           for (const field of entry.custom) {
             const name =

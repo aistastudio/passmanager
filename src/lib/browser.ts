@@ -2,13 +2,20 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { translator } from "../../i18n/language";
 
-export type BrowserStatus = { enabled: boolean; paired: number; cleanup: boolean };
+export type BrowserStatus = {
+  enabled: boolean;
+  paired: number;
+  cleanup: boolean;
+  storageUnavailable?: boolean;
+  devices?: { id: string; client: string | null; persistent: boolean; lastUsed: number }[];
+  grants?: { id: string; deviceId: string; title?: string; username?: string; origin: string; vault: string; action: "login" | "totp" | "entries"; part?: "username" | "password" | null }[];
+};
 
 type BrowserChoice = { id: string; title: string; username: string; vault: string; path: string; group: string };
 
 export type BrowserRequest = { id: string; secondsLeft: number; vaultId?: string | null } & (
-  | { action: "pair"; origin: null; choices: [] }
-  | { action: "login" | "totp"; origin: string; choices: BrowserChoice[] }
+  | { action: "pair"; client?: string | null; origin: null; choices: [] }
+  | { action: "login" | "totp" | "entries" | "create"; part?: "username" | "password" | null; fillAfterCreate?: boolean; origin: string; choices: BrowserChoice[] }
 );
 
 export const browserAccess = {
@@ -16,6 +23,8 @@ export const browserAccess = {
   status: () => invoke<BrowserStatus>("browser_status"),
   enable: (enabled: boolean) => invoke<BrowserStatus>("browser_enable", { enabled }),
   revoke: () => invoke<BrowserStatus>("browser_revoke"),
+  revokeDevice: (id: string) => invoke<BrowserStatus>("browser_revoke_device", { id }),
+  revokeGrant: (id: string) => invoke<BrowserStatus>("browser_revoke_grant", { id }),
   pending: () => invoke<BrowserRequest | null>("browser_pending"),
   respond: (id: string, choice: string | null, code: string | null, remember = false) =>
     invoke<void>("browser_respond", { id, choice, code, remember }),
@@ -36,6 +45,27 @@ export const browserText = translator({
   "Загружаем настройки доступа…": "Loading browser access settings…",
   "Не удалось загрузить настройки доступа из браузера.": "Could not load browser access settings.",
   "Не удалось изменить доступ из браузера.": "Could not change browser access.",
+  "Хранилище ключей недоступно. Проверьте сохранённые связи после разблокировки системы.": "Key storage unavailable. Check saved pairings after unlocking your system.",
+  "До перезапуска": "Session only",
+  "Повторить подключение": "Retry connection",
+  "Постоянная связь": "Persistent pairing",
+  "Последний запрос": "Last request",
+  "Отключить браузер": "Disconnect browser",
+  "Отозвать": "Revoke",
+  "Логин и пароль": "Login and password",
+  "Заполнить только логин": "Fill username only",
+  "Заполнить только пароль": "Fill password only",
+  "Показать записи в расширении": "Show entries in the extension",
+  "Добавить запись для сайта": "Add an entry for this site",
+  "Открыть редактор": "Open editor",
+  "База «{0}»": "Vault “{0}”",
+  "Разрешить показ": "Allow display",
+  "После создания логин и пароль будут переданы этой странице. Отмена или смена вкладки прервёт заполнение.": "After creation, the username and password will be sent to this page. Cancelling or switching tabs stops the fill.",
+  "Выберите группу и создайте запись. Данные не будут отправлены на страницу.": "Choose a group and create an entry. No data will be sent to the page.",
+  "До блокировки расширение увидит названия и логины отмеченных записей для этого сайта. Заполнение требует отдельного разрешения.": "Until lock, the extension can see the titles and usernames of checked entries for this site. Filling requires separate approval.",
+  "Список записей": "Entry list",
+  "Сохранить связь с {0} после перезапуска": "Keep {0} paired after restart",
+  "Разрешения на заполнение и показ записей сбрасываются при блокировке.": "Fill and entry list permissions are cleared on lock.",
   "Связать расширение Passmanager": "Pair the Passmanager extension",
   "Введите код из шести символов, который показан в открытом вами расширении Passmanager.":
     "Enter the six-character code shown in the Passmanager extension you opened.",

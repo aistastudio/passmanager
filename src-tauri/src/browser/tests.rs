@@ -1,7 +1,11 @@
 use super::*;
+use crate::error::{AppError, AppResult};
+use crate::sync::credentials::{CredentialStore, Interaction, MemoryStore};
 use crate::vault::{OpenVault, Registry, VaultKey, new_database_config};
 use keepass::db::{Database, fields};
 use serde_json::{Value, json};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tauri::test::{MockRuntime, mock_builder, mock_context, noop_assets};
 use tokio::io::DuplexStream;
 
@@ -9,6 +13,10 @@ const SITE: &str = "https://example.test";
 const TOKEN: &str = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
 
 fn app() -> tauri::App<MockRuntime> {
+    app_with_credentials(Arc::new(MemoryStore::default()))
+}
+
+fn app_with_credentials(credentials: Arc<dyn CredentialStore>) -> tauri::App<MockRuntime> {
     let mut registry = Registry::default();
     let mut db = Database::with_config(new_database_config());
     {
@@ -33,7 +41,12 @@ fn app() -> tauri::App<MockRuntime> {
         )
         .unwrap();
     let app = mock_builder()
-        .manage(AppState::new(registry, None))
+        .manage(AppState::with_credentials(
+            registry,
+            None,
+            None,
+            credentials,
+        ))
         .build(mock_context(noop_assets()))
         .unwrap();
     // In-memory transport only. No real registration or user configuration.
@@ -175,7 +188,12 @@ async fn locking_cancellation_and_revocation_invalidate_pending_requests() {
     assert_eq!(reply(client).await["error"], "denied");
     let client = send(&app, login()).await;
     let p = prompt(&app).await;
-    assert_eq!(browser_revoke(app.handle().clone(), app.state()).paired, 0);
+    assert_eq!(
+        browser_revoke(app.handle().clone(), app.state())
+            .unwrap()
+            .paired,
+        0
+    );
     assert!(browser_respond(app.state(), p.id, None, None, false).is_err());
     assert_eq!(reply(client).await["error"], "denied");
     assert_eq!(reply(send(&app, login()).await).await["error"], "unpaired");
@@ -213,11 +231,15 @@ async fn disconnected_or_expired_prompts_cannot_be_approved() {
 async fn reconnecting_a_paired_session_does_not_consume_a_slot() {
     let app = app();
     connect(&app).await;
-    app.state::<AppState>()
-        .browser
-        .access()
-        .sessions
-        .extend((0..15).map(|i| i.to_string()));
+    let state = app.state::<AppState>();
+    let mut access = state.browser.access();
+    for i in 0..15 {
+        access
+            .pairings
+            .pair(&i.to_string(), None, false, state.credentials())
+            .unwrap();
+    }
+    drop(access);
     connect(&app).await;
     assert_eq!(browser_status(app.state()).paired, 16);
     let mut new_request = pair();
@@ -419,4 +441,237 @@ async fn all_vaults_never_reuses_a_grant_and_lock_or_repair_clears_it() {
     assert_eq!(p.vault_id.as_deref(), Some("test.kdbx"));
     browser_respond(app.state(), p.id, None, None, false).unwrap();
     assert_eq!(reply(client).await["error"], "denied");
+}
+
+#[path = "site_tests.rs"]
+mod site_tests;
+
+#[derive(Default)]
+struct RecordingStore {
+    values: MemoryStore,
+    reads: AtomicUsize,
+    writes: AtomicUsize,
+    blocked: AtomicBool,
+}
+
+impl CredentialStore for RecordingStore {
+    fn get(&self, key: &str, interaction: Interaction) -> AppResult<Option<String>> {
+        assert!(interaction == Interaction::SilentIfIdle);
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        if self.blocked.load(Ordering::Relaxed) {
+            return Err(AppError::internal("Unavailable"));
+        }
+        self.values.get(key, interaction)
+    }
+
+    fn set(&self, _: &str, _: &str) -> AppResult<()> {
+        panic!("Browser credential writes must suppress OS prompts");
+    }
+
+    fn set_silent(&self, key: &str, value: &str) -> AppResult<()> {
+        self.writes.fetch_add(1, Ordering::Relaxed);
+        if self.blocked.load(Ordering::Relaxed) {
+            return Err(AppError::internal("Unavailable"));
+        }
+        self.values.set(key, value)
+    }
+
+    fn delete(&self, _: &str) {
+        panic!("The empty snapshot invalidates previously approved pairings");
+    }
+}
+
+fn configure_and_restore(app: &tauri::App<MockRuntime>, directory: &std::path::Path) {
+    let state = app.state::<AppState>();
+    let mut access = state.browser.access();
+    access.pairings.configure(directory);
+    access.pairings.restore(state.credentials());
+}
+
+async fn pair_client(
+    app: &tauri::App<MockRuntime>,
+    token: &str,
+    product: Option<&str>,
+    remember: bool,
+) -> Value {
+    let mut request = pair();
+    request["token"] = json!(token);
+    if let Some(product) = product {
+        request["client"] = json!(product);
+    }
+    let client = send(app, request).await;
+    let p = prompt(app).await;
+    assert_eq!(serde_json::to_value(&p).unwrap()["client"], json!(product));
+    let digest = crate::sync::sha256_hex(token.as_bytes());
+    browser_respond(
+        app.state(),
+        p.id,
+        None,
+        Some(digest[..6].to_owned()),
+        remember,
+    )
+    .unwrap();
+    reply(client).await
+}
+
+#[tokio::test]
+async fn only_consented_modern_pairings_survive_restart_and_grants_never_do() {
+    let directory = tempfile::tempdir().unwrap();
+    let storage = Arc::new(RecordingStore::default());
+    let app = app_with_credentials(storage.clone());
+    configure_and_restore(&app, directory.path());
+    assert_eq!(storage.reads.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        pair_client(&app, &"0".repeat(64), None, true).await,
+        json!({"ok":true})
+    );
+    assert_eq!(
+        pair_client(&app, &"1".repeat(64), Some("Edge"), false).await,
+        json!({"ok":true,"persistent":false})
+    );
+    assert_eq!(storage.writes.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        pair_client(&app, TOKEN, Some("Chrome"), true).await,
+        json!({"ok":true,"persistent":true})
+    );
+    let fill = approve_and_remember(&app, login()).await;
+    assert_eq!(storage.writes.load(Ordering::Relaxed), 1);
+    let status = browser_status(app.state());
+    assert_eq!(status.paired, 3);
+    assert_eq!(status.grants.len(), 1);
+    let saved = status.devices.iter().find(|row| row.persistent).unwrap();
+    assert!(matches!(saved.client, Some(Client::Chrome)));
+    assert!(saved.last_used > 0);
+    let display = serde_json::to_string(&status).unwrap();
+    assert!(!display.contains(TOKEN));
+    assert!(!display.contains(&crate::sync::sha256_hex(TOKEN.as_bytes())));
+    assert!(!display.contains("example-password"));
+    let bytes = std::fs::read(directory.path().join(pairing::STORE_KEY)).unwrap();
+    assert_eq!(bytes.len(), b"Passmanager browser v1\0".len() + 16);
+    assert_eq!(storage.reads.load(Ordering::Relaxed), 0);
+
+    let reopened = app_with_credentials(storage.clone());
+    configure_and_restore(&reopened, directory.path());
+    let restored = browser_status(reopened.state());
+    assert_eq!(restored.paired, 1);
+    assert_eq!(restored.devices[0].id, saved.id);
+    assert!(restored.grants.is_empty());
+    assert_eq!(storage.reads.load(Ordering::Relaxed), 1);
+    let mut request = login();
+    request["vault"] = fill["vault"].clone();
+    let client = send(&reopened, request).await;
+    let p = prompt(&reopened).await;
+    browser_respond(reopened.state(), p.id, None, None, false).unwrap();
+    assert_eq!(reply(client).await["error"], "denied");
+    for token in ["0".repeat(64), "1".repeat(64)] {
+        let mut request = login();
+        request["token"] = json!(token);
+        assert_eq!(
+            reply(send(&reopened, request).await).await["error"],
+            "unpaired"
+        );
+    }
+}
+
+#[tokio::test]
+async fn individual_grant_and_device_revocation_are_scoped_and_cancel_pending() {
+    let directory = tempfile::tempdir().unwrap();
+    let storage = Arc::new(RecordingStore::default());
+    let app = app_with_credentials(storage.clone());
+    configure_and_restore(&app, directory.path());
+    let other_token = "b".repeat(64);
+    assert_eq!(
+        pair_client(&app, TOKEN, Some("Chrome"), true).await["ok"],
+        true
+    );
+    assert_eq!(
+        pair_client(&app, &other_token, Some("Brave"), true).await["ok"],
+        true
+    );
+    let fill = approve_and_remember(&app, login()).await;
+    let mut otp = login();
+    otp["action"] = json!("totp");
+    otp["vault"] = fill["vault"].clone();
+    assert_eq!(approve_and_remember(&app, otp.clone()).await["ok"], true);
+    let rows = browser_status(app.state());
+    assert_eq!(rows.grants.len(), 2);
+    let login_grant = rows
+        .grants
+        .iter()
+        .find(|grant| grant.action == Action::Login)
+        .unwrap();
+    assert_eq!(login_grant.origin, SITE);
+    assert!(!login_grant.vault.is_empty());
+    let client = send(&app, login()).await;
+    let p = prompt(&app).await;
+    let remaining =
+        browser_revoke_grant(app.handle().clone(), app.state(), login_grant.id).unwrap();
+    assert_eq!(remaining.grants.len(), 1);
+    assert_eq!(remaining.grants[0].action, Action::Totp);
+    assert!(browser_respond(app.state(), p.id, None, None, false).is_err());
+    assert_eq!(reply(client).await["error"], "denied");
+    assert_eq!(reply(send(&app, otp).await).await["ok"], true);
+
+    let client = send(&app, login()).await;
+    let p = prompt(&app).await;
+    let remaining =
+        browser_revoke_device(app.handle().clone(), app.state(), login_grant.device_id).unwrap();
+    assert_eq!(remaining.paired, 1);
+    assert!(remaining.grants.is_empty());
+    assert!(browser_respond(app.state(), p.id, None, None, false).is_err());
+    assert_eq!(reply(client).await["error"], "denied");
+    let reopened = app_with_credentials(storage);
+    configure_and_restore(&reopened, directory.path());
+    assert_eq!(browser_status(reopened.state()).paired, 1);
+    assert_eq!(
+        reply(send(&reopened, login()).await).await["error"],
+        "unpaired"
+    );
+    let mut vaults = login();
+    vaults["action"] = json!("vaults");
+    vaults["token"] = json!(other_token);
+    assert_eq!(reply(send(&reopened, vaults).await).await["ok"], true);
+}
+
+#[tokio::test]
+async fn inaccessible_persistence_never_approves_or_restores_unverified_pairings() {
+    let directory = tempfile::tempdir().unwrap();
+    let storage = Arc::new(RecordingStore::default());
+    let app = app_with_credentials(storage.clone());
+    configure_and_restore(&app, directory.path());
+    assert_eq!(
+        pair_client(&app, TOKEN, Some("Chrome"), true).await["ok"],
+        true
+    );
+    storage.blocked.store(true, Ordering::Relaxed);
+    let denied = app_with_credentials(storage.clone());
+    configure_and_restore(&denied, directory.path());
+    assert!(browser_status(denied.state()).storage_unavailable);
+    assert_eq!(
+        reply(send(&denied, login()).await).await["error"],
+        "pairing_storage"
+    );
+    assert_eq!(
+        pair_client(&denied, &"c".repeat(64), Some("Chromium"), true).await["error"],
+        "pairing_storage"
+    );
+    assert_eq!(
+        pair_client(&denied, TOKEN, Some("Chrome"), false).await["error"],
+        "pairing_storage"
+    );
+    assert_eq!(browser_status(denied.state()).paired, 0);
+
+    let row = browser_status(app.state()).devices.pop().unwrap();
+    assert!(browser_revoke_device(app.handle().clone(), app.state(), row.id).is_err());
+    assert_eq!(
+        reply(send(&app, login()).await).await["error"],
+        "pairing_storage"
+    );
+    storage.blocked.store(false, Ordering::Relaxed);
+    let reopened = app_with_credentials(storage);
+    configure_and_restore(&reopened, directory.path());
+    assert_eq!(
+        reply(send(&reopened, login()).await).await["error"],
+        "unpaired"
+    );
 }

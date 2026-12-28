@@ -339,6 +339,7 @@ pub(crate) async fn enable_touch_id(
     epoch: String,
     language: Option<String>,
 ) -> AppResult<()> {
+    let session = state.os_session.active_epoch()?;
     let password = password.map(Zeroizing::new);
     let device = state.biometric()?;
     let attempt = device.begin(&id, &epoch, language.as_deref())?;
@@ -381,6 +382,7 @@ pub(crate) async fn enable_touch_id(
     })
     .await
     .map_err(|_| unavailable())??;
+    state.os_session.check(session)?;
     attempt.while_active(|| Ok(()))?;
     let provider = device.provider.clone();
     let (root, key, path, hash) = verified;
@@ -406,6 +408,7 @@ pub(crate) async fn enable_touch_id(
     .map_err(|_| unavailable())??;
 
     let registry = state.registry();
+    state.os_session.check(session)?;
     registry.check_generation(&id, generation)?;
     attempt.while_active(|| {
         device.save(&id, &enrollment.record)?;
@@ -421,6 +424,7 @@ pub(crate) async fn unlock_vault_touch_id(
     epoch: String,
     language: Option<String>,
 ) -> AppResult<VaultSnapshot> {
+    let session = state.os_session.active_epoch()?;
     let device = state.biometric()?;
     let attempt = device.begin(&id, &epoch, language.as_deref())?;
     let (generation, path, draft, record) = {
@@ -458,6 +462,7 @@ pub(crate) async fn unlock_vault_touch_id(
     .map_err(|_| unavailable())??;
 
     let mut registry = state.registry();
+    state.os_session.check(session)?;
     attempt.while_active(|| {
         if device.read(&id)? != record {
             return Err(invalidated());

@@ -1,24 +1,37 @@
+import { readPairing, savePairing } from "./pairing.js";
 import { fillPage } from "./fill.js";
 
 const HOST = "dev.passmanager.browser";
 const SESSION_KEY = "browserPairingToken";
 const POPUP = chrome.runtime.getURL("popup.html");
 const NATIVE_TIMEOUT = 65_000;
-const NATIVE_ERRORS = new Set(["denied", "expired", "disabled", "busy", "unavailable", "unpaired", "vault_missing"]);
+const NATIVE_ERRORS = new Set(["denied", "expired", "disabled", "busy", "unavailable", "unpaired", "vault_missing", "pairing_storage", "stale"]);
 
 let pending;
 let feedback;
 
 async function pairedToken() {
-  const token = (await chrome.storage.session.get(SESSION_KEY))[SESSION_KEY];
+  const token = (await chrome.storage.session.get(SESSION_KEY))[SESSION_KEY] ?? await readPairing().catch(() => undefined);
   return typeof token === "string" && /^[0-9a-f]{64}$/.test(token) ? token : undefined;
+}
+
+async function dropPairing() {
+  await chrome.storage.session.remove(SESSION_KEY);
+  await savePairing(null);
+}
+
+async function browserName() {
+  if (await globalThis.navigator?.brave?.isBrave?.()) return "Brave";
+  const agent = globalThis.navigator?.userAgent || "";
+  if (agent.includes("Edg/")) return "Edge";
+  return agent.includes("Chrome/") ? "Chrome" : "Chromium";
 }
 
 function nativeRequest(operation, request) {
   return new Promise((resolve) => {
     let port;
     let finished = false;
-    const timer = setTimeout(() => finish({ ok: false, error: "expired" }), NATIVE_TIMEOUT);
+    const timer = setTimeout(() => finish({ ok: false, error: "expired" }), request.action === "create" ? 185_000 : NATIVE_TIMEOUT);
 
     function finish(reply) {
       if (finished) return;
@@ -61,10 +74,16 @@ async function pair(operation) {
   const token = await pairedToken() ?? toHex(crypto.getRandomValues(new Uint8Array(32)));
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token));
   operation.code = toHex(new Uint8Array(digest)).slice(0, 6).toUpperCase();
-  const error = replyError(await nativeRequest(operation, { version: 1, action: "pair", token }));
+  const reply = await nativeRequest(operation, { version: 1, action: "pair", token, client: await browserName() });
+  const error = replyError(reply);
   if (error) return error;
   await chrome.storage.session.set({ [SESSION_KEY]: token });
-  return "paired";
+  try {
+    await savePairing(reply.persistent === true ? token : null);
+  } catch {
+    return "pair_storage_error";
+  }
+  return reply.persistent === true ? "pair_saved" : "paired";
 }
 
 function secureUrl(value) {
@@ -88,8 +107,7 @@ async function isCurrent(operation) {
 
 const validVault = (value) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 
-// Only a site-specific opaque vault identifier is persisted. Keep the token
-// session-only and fetch the list of labels afresh each time the popup opens.
+// No raw origins, labels or credentials in the stored site preference.
 async function siteKey(origin) {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(origin));
   return "vault:" + toHex(new Uint8Array(digest));
@@ -109,7 +127,7 @@ async function vaultOptions(operation, change) {
   const request = { version: 1, token, origin: url.origin, action: change ? "forget" : "vaults" };
   const reply = await nativeRequest(operation, request);
   const error = replyError(reply);
-  if (error === "unpaired") await chrome.storage.session.remove(SESSION_KEY);
+  if (error === "unpaired") await dropPairing();
   if (error) return { error };
   if (!await isCurrent(operation)) return { error: "stale" };
   if (change) {
@@ -121,7 +139,11 @@ async function vaultOptions(operation, change) {
   if (!Array.isArray(reply.vaults)) return { error: "unavailable" };
   const vaults = reply.vaults.filter(v => validVault(v?.id) && typeof v.name === "string" &&
     typeof v.locked === "boolean").map(({ id, name, locked }) => ({ id, name, locked }));
-  return { vaults, selected: await currentVault(key) };
+  const entries = Array.isArray(reply.entries) ? reply.entries.filter(item => validVault(item?.id) &&
+    vaults.some(v => v.id === item.vault && !v.locked) &&
+    typeof item.title === "string" && typeof item.username === "string")
+    .map(({ id, vault, title, username }) => ({ id, vault, title, username })) : [];
+  return { vaults, entries, selected: await currentVault(key) };
 }
 
 async function fill(operation) {
@@ -134,8 +156,22 @@ async function fill(operation) {
   if (!token) return "unpaired";
 
   const key = await siteKey(url.origin);
-  const vault = await currentVault(key);
-  if (operation.invalidated || vault !== operation.vault) return "stale";
+  const saved = await currentVault(key);
+  if (operation.invalidated || (!operation.shortcut && saved !== operation.vault)) return "stale";
+  const vault = operation.entryVault || saved;
+  if (saved && vault !== saved) return "stale";
+  const creating = operation.action === "create";
+  if (creating && !vault) return "choose_create";
+  if (operation.action === "entries") {
+    const reply = await nativeRequest(operation, {
+      version: 1, token, action: "entries", origin: url.origin, ...(vault ? { vault } : {}),
+    });
+    if (operation.invalidated) return "stale";
+    const error = replyError(reply);
+    if (error === "unpaired") await dropPairing();
+    return error || "entries_ready";
+  }
+  const action = creating ? "login" : operation.action;
   const requestId = crypto.randomUUID();
   let probe;
   try {
@@ -143,29 +179,40 @@ async function fill(operation) {
       target: { tabId: operation.tabId, frameIds: [0] },
       world: "ISOLATED",
       func: fillPage,
-      args: [operation.action, requestId, url.href],
+      args: creating ? [action, requestId, url.href, null, true] : [action, requestId, url.href],
     });
   } catch {
     return operation.invalidated ? "stale" : "no_form";
   }
   if (operation.invalidated || probe?.result === "stale") return "stale";
-  if (probe?.frameId !== 0 || !probe.documentId || probe.result !== "ready") return "no_form";
+  if (probe?.frameId !== 0 || !probe.documentId) return "no_form";
+  const part = !creating && action === "login" && ["username", "password"].includes(probe.result) ? probe.result : null;
+  if (!creating && !part && probe.result !== "ready") return "no_form";
+  const fillAfterCreate = creating && probe.result === "ready";
 
   const reply = await nativeRequest(operation, {
     version: 1,
     origin: url.origin,
     action: operation.action,
+    ...(part ? { part } : {}),
+    ...(operation.picker ? { picker: true } : {}),
+    ...(operation.entry ? { entry: operation.entry } : {}),
+    ...(fillAfterCreate ? { fillAfterCreate: true } : {}),
     ...(vault ? { vault } : {}),
     token,
   });
   if (operation.invalidated) return "stale";
   const error = replyError(reply);
-  if (error === "unpaired") await chrome.storage.session.remove(SESSION_KEY);
+  if (error === "unpaired") await dropPairing();
   if (error) return error;
 
+  if (creating && !fillAfterCreate) return reply.created === true ? "created" : "denied";
   if (vault && reply.vault !== vault) return "stale";
   let credentials;
-  if (operation.action === "login" && typeof reply.username === "string" &&
+  if (part) {
+    if (typeof reply[part] !== "string" || !reply[part] || /[\r\n]/.test(reply[part])) return "unavailable";
+    credentials = { [part]: reply[part] };
+  } else if (action === "login" && typeof reply.username === "string" &&
       typeof reply.password === "string" && !/[\r\n]/.test(reply.username) &&
       reply.password && !/[\r\n]/.test(reply.password)) {
     credentials = { username: reply.username, password: reply.password };
@@ -176,42 +223,44 @@ async function fill(operation) {
     return "unavailable";
   }
 
-  if (!await isCurrent(operation)) return "stale";
+  // The new entry already exists even if the page changed while editing.
+  const changed = creating ? "created_unfilled" : "stale";
+  if (!await isCurrent(operation)) return changed;
   try {
     // Desktop approval can completely cover the page. Return to the original
     // window without selecting another tab or relaxing the visibility check.
     const browser = await chrome.windows.get(operation.windowId);
     if (!browser.focused) {
-      if (browser.state === "minimized" || !await isCurrent(operation)) return "stale";
+      if (browser.state === "minimized" || !await isCurrent(operation)) return changed;
       await chrome.windows.update(operation.windowId, { focused: true });
     }
-    if (!await isCurrent(operation)) return "stale";
+    if (!await isCurrent(operation)) return changed;
     const [result] = await chrome.scripting.executeScript({
       target: { tabId: operation.tabId, documentIds: [probe.documentId] },
       world: "ISOLATED",
       func: fillPage,
-      args: [operation.action, requestId, url.href, credentials],
+      args: [action, requestId, url.href, credentials],
       injectImmediately: true,
     });
     if (result?.frameId === 0 && result.documentId === probe.documentId) {
       if (result.result === "filled") {
-        if (!vault && validVault(reply.vault)) {
+        if (!saved && validVault(reply.vault)) {
           await chrome.storage.local.set({ [key]: reply.vault }).catch(() => {});
         }
         return "filled";
       }
-      if (result.result === "no_form") return "no_form";
+      if (result.result === "no_form") return creating ? "created_unfilled" : "no_form";
     }
   } catch {
     // The browser may have discarded the original document during approval.
   }
-  return "stale";
+  return changed;
 }
 
 function setToolbar(tabId, status) {
   const scope = tabId === undefined ? {} : { tabId };
   const badge = status === "waiting" || status === "pairing" ? "…" :
-    status === "filled" || status === "paired" ? "OK" : "!";
+    status === "filled" || status === "paired" || status === "pair_saved" || status === "created" || status === "entries_ready" ? "OK" : "!";
   const title = chrome.i18n.getMessage(status);
   void Promise.allSettled([
     chrome.action.setBadgeBackgroundColor({ ...scope, color: "#405673" }),
@@ -235,7 +284,9 @@ async function run(operation, task) {
 }
 
 async function popupState(tabId) {
+  const active = pending;
   const paired = Boolean(await pairedToken());
+  if (active !== pending) return popupState(tabId);
   return {
     paired,
     pending: Boolean(pending),
@@ -273,7 +324,10 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     });
     return true;
   }
-  const isFill = isPage && message.type === "fill" && ["login", "totp"].includes(message.action);
+  const isFill = isPage && message.type === "fill" && ["login", "totp", "entries", "create"].includes(message.action);
+  const { entry, entryVault } = message;
+  if ((entry || entryVault) && (!validVault(entry) || !validVault(entryVault) ||
+    !["login", "totp"].includes(message.action))) return;
   if (!isPair && !isFill) return;
   if (pending) {
     respond({ status: "busy" });
@@ -283,7 +337,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     void run({ status: "pairing" }, pair);
   } else {
     const { action, tabId, windowId, url } = message;
-    void run({ action, tabId, windowId, url, vault, status: "waiting" }, fill);
+    void run({ action, tabId, windowId, url, vault, entry, entryVault, picker: message.picker === true, status: "waiting" }, fill);
   }
   respond({ accepted: true });
 });
@@ -303,3 +357,14 @@ chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
 chrome.tabs.onRemoved.addListener(invalidate);
 chrome.tabs.onDetached.addListener(invalidate);
 chrome.tabs.onReplaced.addListener((_added, removed) => invalidate(removed));
+
+// A browser command is an activeTab user gesture, like opening the popup.
+chrome.commands?.onCommand.addListener((command, tab) => {
+  const action = command === "fill-login" ? "login" : command === "fill-totp" ? "totp" : null;
+  if (!action || pending || !Number.isInteger(tab?.id) || !Number.isInteger(tab.windowId)) return;
+  if (!secureUrl(tab.url)) {
+    setToolbar(tab.id, "unsupported");
+    return;
+  }
+  void run({ action, shortcut: true, tabId: tab.id, windowId: tab.windowId, url: tab.url, status: "waiting" }, fill);
+});

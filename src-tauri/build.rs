@@ -24,8 +24,9 @@ fn macos_version(value: &str) -> (u32, u32, u32) {
     )
 }
 
-fn build_touch_id() {
+fn build_macos_native() {
     println!("cargo:rerun-if-changed=native/TouchID.swift");
+    println!("cargo:rerun-if-changed=native/SessionLock.swift");
     println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
     println!("cargo:rerun-if-env-changed=DEVELOPER_DIR");
     println!("cargo:rerun-if-env-changed=SDKROOT");
@@ -73,9 +74,10 @@ fn build_touch_id() {
         .args(["-o"])
         .arg(archive)
         .arg("native/TouchID.swift")
+        .arg("native/SessionLock.swift")
         .status()
-        .expect("failed to compile the native Touch ID provider");
-    assert!(status.success(), "Swift Touch ID provider failed to build");
+        .expect("failed to compile the macOS integrations");
+    assert!(status.success(), "macOS integrations failed to build");
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-search=native={}", swift_path.display());
     println!("cargo:rustc-link-search=native={}", sdk.join("usr/lib/swift").display());
@@ -95,7 +97,7 @@ fn main() {
     // In particular, a Windows target on a macOS host must skip Swift and its
     // framework linkage completely.
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
-        build_touch_id();
+        build_macos_native();
     }
     tauri_build::build()
 }

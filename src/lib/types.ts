@@ -100,6 +100,7 @@ export interface EntryDetail {
   username: string;
   password: string;
   url: string;
+  urlAliases?: string[];
   notes: string;
   totp: string | null;
   tags: string[];
@@ -125,6 +126,8 @@ export interface EntryInput {
   username: string;
   password: string;
   url: string;
+  /** Omit to keep existing aliases, or pass an empty list to remove them. */
+  urlAliases?: string[];
   notes: string;
   /** Тип записи: login, server, card, address, crypto, note. */
   kind?: string | null;

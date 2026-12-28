@@ -104,6 +104,8 @@ pub struct EntryDetail {
     pub username: String,
     pub password: String,
     pub url: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub url_aliases: Vec<String>,
     pub notes: String,
     /// Сырое значение TOTP (otpauth://-ссылка).
     pub totp: Option<String>,
@@ -139,6 +141,9 @@ pub struct EntryInput {
     pub password: String,
     #[serde(default)]
     pub url: String,
+    /// Omit to keep existing aliases, or pass an empty list to remove them.
+    #[serde(default)]
+    pub url_aliases: Option<Vec<String>>,
     #[serde(default)]
     pub notes: String,
     /// Тип записи: login, server, card, address, crypto, note.

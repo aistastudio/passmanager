@@ -270,3 +270,66 @@ test("запоминание разрешения требует отдельн�
   expect(remember().checked).toBe(false);
   expect(screen.getByRole<HTMLInputElement>("radio", { name: /Test account/ }).checked).toBe(false);
 });
+
+test("постоянная связь с браузером требует отдельного согласия", async () => {
+  pending = { ...pairing, client: "Brave" };
+  render(<App />);
+  await flush();
+  click("Просмотреть запрос");
+  const check = screen.getByRole<HTMLInputElement>("checkbox", { name: /Сохранить связь с Brave/ });
+  expect(check.checked).toBe(false);
+  fireEvent.click(check);
+  fireEvent.change(screen.getByLabelText("Код связывания"), { target: { value: "123abc" } });
+  click("Подтвердить связь");
+  await flush();
+  expect(browserAccess.respond).toHaveBeenCalledExactlyOnceWith("pair", null, "123abc", true);
+});
+
+test("отдельный отзыв показа логина и связи с одним браузером", async () => {
+  const status = { enabled: true, paired: 1, cleanup: false,
+    devices: [{ id: "device1", client: "Chrome", persistent: true, lastUsed: 12345000 }] };
+  vi.mocked(browserAccess.status).mockResolvedValue({ ...status,
+    grants: [{ id: "grant1", deviceId: "device1", vault: "Work", title: "Work mail", origin: login.origin, action: "entries" }] });
+  const revokeGrant = vi.spyOn(browserAccess, "revokeGrant").mockResolvedValue(status);
+  const revokeDevice = vi.spyOn(browserAccess, "revokeDevice").mockResolvedValue({ enabled: true, paired: 0, cleanup: false });
+  render(<App />);
+  await flush();
+  click("Настройки");
+  await flush();
+  expect(screen.getByText("Work mail")).toBeTruthy();
+  click("Отозвать");
+  await flush();
+  expect(revokeGrant).toHaveBeenCalledExactlyOnceWith("grant1");
+  expect(screen.queryByText("Work mail")).toBeNull();
+  click("Отключить браузер");
+  await flush();
+  expect(revokeDevice).toHaveBeenCalledExactlyOnceWith("device1");
+  expect(screen.getByText("Связанных сеансов браузера: 0")).toBeTruthy();
+});
+
+test("список разрешается только для отмеченных записей и не даёт разрешения на пароль", async () => {
+  pending = { ...login, action: "entries", choices: [...login.choices, { ...login.choices[0], id: "other", title: "Other" }] };
+  render(<App />);
+  await flush();
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "Разрешить показ" }).disabled).toBe(true);
+  fireEvent.click(screen.getByRole("checkbox", { name: /Test account/ }));
+  click("Разрешить показ");
+  await flush();
+  expect(browserAccess.respond).toHaveBeenCalledExactlyOnceWith("login", '["opaque"]', null, false);
+});
+
+test("создание из расширения открывает редактор с адресом сайта и ждёт создания записи", async () => {
+  pending = { ...login, action: "create", vaultId: "vault-personal", choices: [], fillAfterCreate: true };
+  render(<App />);
+  await flush();
+  click("Открыть редактор");
+  await flush();
+  expect((screen.getByLabelText("Сайт") as HTMLInputElement).value).toBe(login.origin);
+  expect(browserAccess.respond).not.toHaveBeenCalled();
+  fireEvent.change(screen.getByLabelText("Название"), { target: { value: "Web test" } });
+  fireEvent.change(screen.getByLabelText("Логин", { selector: "input" }), { target: { value: "demo" } });
+  fireEvent.change(screen.getByLabelText("Пароль", { selector: "input" }), { target: { value: "fake" } });
+  click("Создать");
+  await flush();
+  expect(browserAccess.respond).toHaveBeenCalledExactlyOnceWith("login", expect.any(String), null, false);
+});

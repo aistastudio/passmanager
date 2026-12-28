@@ -32,6 +32,17 @@ import type {
 
 type EditorCheckpoint = { session: string; sequence: number };
 
+export type OsEditorHandoff = EditorCheckpoint & { id: string; text?: string };
+export type OsSessionStatus = {
+  epoch: number;
+  revision: number;
+  blocked: boolean;
+  sealed: boolean;
+  failed: boolean;
+  needsAck: boolean;
+  monitoringFailed?: boolean;
+};
+
 export interface VaultCredentials {
   currentPassword: string;
   currentKeyFile?: string;
@@ -54,9 +65,9 @@ export interface Api {
   installUpdate(version: string): Promise<void>;
   listVaults(): Promise<VaultInfo[]>;
   addVault(path: string): Promise<VaultInfo>;
-  createVault(path: string, password: string, name: string, keyFile?: string): Promise<VaultSnapshot>;
+  createVault(path: string, password: string, name: string, keyFile?: string, osEpoch?: number): Promise<VaultSnapshot>;
   removeVault(id: string): Promise<VaultInfo[]>;
-  unlockVault(id: string, password: string, keyFile?: string): Promise<VaultSnapshot>;
+  unlockVault(id: string, password: string, keyFile?: string, osEpoch?: number): Promise<VaultSnapshot>;
   touchIdStatus(id: string): Promise<TouchIdStatus>;
   enableTouchId(id: string, password: string | undefined, epoch: string): Promise<void>;
   disableTouchId(id: string): Promise<void>;
@@ -64,6 +75,8 @@ export interface Api {
   cancelTouchId(): Promise<void>;
   lockVault(id: string, discardChanges?: boolean): Promise<VaultInfo>;
   idleLock(editorId?: string, editor?: string): Promise<VaultInfo[]>;
+  osSessionStatus(observedEpoch?: number): Promise<OsSessionStatus>;
+  osSessionSeal(epoch: number, editor?: OsEditorHandoff): Promise<OsSessionStatus>;
   lockAllVaults(discardChanges?: boolean): Promise<VaultInfo[]>;
   vaultSnapshot(id: string): Promise<VaultSnapshot>;
   passwordReport(): Promise<PasswordFinding[]>;
@@ -153,9 +166,11 @@ const tauriApi: Api = {
   changeVaultCredentials: (id, credentials) => invoke<VaultInfo>("change_vault_credentials", {
     id, ...credentials, currentPassword: credentials.currentPassword || null, newPassword: credentials.newPassword || null,
   }),
-  createVault: (path, password, name, keyFile) => invoke<VaultSnapshot>("create_vault", { path, password: password || null, name, keyFile }),
+  createVault: (path, password, name, keyFile, osEpoch = 0) =>
+    invoke<VaultSnapshot>("create_vault", { path, password: password || null, name, keyFile, osEpoch }),
   removeVault: (id) => invoke<VaultInfo[]>("remove_vault", { id }),
-  unlockVault: (id, password, keyFile) => invoke<VaultSnapshot>("unlock_vault", { id, password: password || null, keyFile }),
+  unlockVault: (id, password, keyFile, osEpoch = 0) =>
+    invoke<VaultSnapshot>("unlock_vault", { id, password: password || null, keyFile, osEpoch }),
   touchIdStatus: (id) => invoke<TouchIdStatus>("touch_id_status", { id }),
   enableTouchId: (id, password, epoch) => invoke<void>("enable_touch_id", { id, password, epoch, language: getLanguage() }),
   disableTouchId: (id) => invoke<void>("disable_touch_id", { id }),
@@ -163,6 +178,8 @@ const tauriApi: Api = {
   cancelTouchId: () => invoke<void>("cancel_touch_id"),
   lockVault: (id, discardChanges = false) => invoke<VaultInfo>("lock_vault", { id, discardChanges }),
   idleLock: (editorId, editor) => invoke<VaultInfo[]>("idle_lock", { editorId, editor }),
+  osSessionStatus: (observedEpoch) => invoke("os_session_status", { observedEpoch }),
+  osSessionSeal: (epoch, editor) => invoke("os_session_seal", { epoch, editor }),
   lockAllVaults: (discardChanges = false) => invoke<VaultInfo[]>("lock_all_vaults", { discardChanges }),
   vaultSnapshot: (id) => invoke<VaultSnapshot>("vault_snapshot", { id }),
   passwordReport: () => invoke<PasswordFinding[]>("password_report"),

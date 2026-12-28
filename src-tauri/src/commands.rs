@@ -46,8 +46,11 @@ pub fn unlock_vault(
     id: String,
     password: Option<String>,
     key_file: Option<String>,
+    os_epoch: Option<u64>,
 ) -> AppResult<VaultSnapshot> {
     // Расшифровка (KDF) выполняется вне блокировки, чтобы не блокировать другие базы.
+    let session = os_epoch.unwrap_or_default();
+    state.os_session.check(session)?;
     let password = password.map(Zeroizing::new);
     let (generation, path, draft) = state.registry().begin_unlock(&id)?;
     let key = vault_credentials(&path, password, key_file.as_deref())?;
@@ -55,7 +58,9 @@ pub fn unlock_vault(
         Some(draft) => draft.decrypt_with_key(key)?,
         None => (vault::open_file_with_key(&path, key)?, None, false),
     };
-    state.registry().finish_unlock(&id, generation, opened)
+    let mut registry = state.registry();
+    state.os_session.check(session)?;
+    registry.finish_unlock(&id, generation, opened)
 }
 
 #[tauri::command(async)]
@@ -134,9 +139,11 @@ pub fn create_entry(
     input: EntryInput,
     editor_checkpoint: Option<vault::EditorCheckpoint>,
 ) -> AppResult<EntryDetail> {
-    state.registry().mutate(&vault_id, editor_checkpoint, |registry| {
+    let entry = state.registry().mutate(&vault_id, editor_checkpoint, |registry| {
         registry.create_entry(&vault_id, &group_id, &input)
-    })
+    })?;
+    state.browser.note_created(&vault_id, &entry.id);
+    Ok(entry)
 }
 
 #[tauri::command(async)]
@@ -406,7 +413,10 @@ pub fn create_vault(
     password: Option<String>,
     name: String,
     key_file: Option<String>,
+    os_epoch: Option<u64>,
 ) -> AppResult<VaultSnapshot> {
+    let session = os_epoch.unwrap_or_default();
+    state.os_session.check(session)?;
     let password = password.map(Zeroizing::new).filter(|password| !password.is_empty());
     let dest = resolve_dest(Path::new(&path))?;
     if dest.exists() {
@@ -421,6 +431,7 @@ pub fn create_vault(
 
     state.ensure_unlinked_destination(&dest)?;
     let mut registry = state.registry();
+    state.os_session.check(session)?;
     if registry.has_registered_path(&dest) {
         return Err(AppError::invalid("Этот файл уже открыт в приложении"));
     }
@@ -488,6 +499,7 @@ fn managed_key_paths(state: &AppState, registry: &vault::Registry) -> Vec<PathBu
     let mut paths: Vec<_> = registry.recovery_directory().map(Path::to_owned).into_iter().collect();
     paths.extend(state.biometric_directory().map(Path::to_owned));
     paths.extend(state.sync_path.clone());
+    paths.extend(state.browser_marker.clone());
     if let Some(store) = &state.store_path {
         paths.extend([store.clone(), store.with_file_name("backups.json"), store.with_file_name("profile.lock")]);
     }
@@ -531,4 +543,17 @@ pub(crate) fn resolve_dest(path: &Path) -> AppResult<PathBuf> {
     let parent =
         fs::canonicalize(parent).map_err(|_| AppError::new("io", format!("Папка недоступна: {}", parent.display())))?;
     Ok(parent.join(name))
+}
+
+#[test]
+fn pairing_marker_cannot_be_used_as_a_vault_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join(crate::browser::PAIRING_MARKER);
+    std::fs::write(&marker, [1u8; 16]).unwrap();
+    let mut state = AppState::new(vault::Registry::default(), None);
+    state.browser_marker = Some(marker.clone());
+    let paths = managed_key_paths(&state, &state.registry());
+    let dest = dir.path().join("vault.kdbx");
+    let err = vault::VaultKey::for_new_credentials(None, Some(&marker), &dest, &paths).err().unwrap();
+    assert_eq!(err.code, "key_file_managed");
 }

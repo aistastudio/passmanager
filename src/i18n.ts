@@ -1,6 +1,7 @@
 import { translator } from "../i18n/language";
 
 export const en = {
+  "Windows не передаёт все события блокировки или сна. Блокируйте базы вручную перед уходом и перезапустите Passmanager.": "Some Windows lock or sleep notifications are unavailable. Lock vaults manually before leaving and restart Passmanager.",
   "Изменения применены": "Changes applied",
   "Давно не менялись": "Unchanged for a year",
   "Пароль без изменений год или дольше": "Password unchanged for at least a year",
@@ -492,6 +493,11 @@ export const en = {
   "Запись в корзине. Удаление отсюда окончательное.": "This entry is in the trash. Deleting it here is permanent.",
   "Восстановить в…": "Restore to…",
   "Сайт": "Website",
+  "Добавить сайт": "Add website",
+  "Дополнительный сайт {0}": "Additional website {0}",
+  "Удалить дополнительный сайт {0}": "Remove additional website {0}",
+  "Расширение сопоставляет точный HTTPS-хост и порт каждого сайта.":
+    "The extension matches the exact HTTPS host and port of each website.",
   "Ссылка": "Link",
   "Заметки": "Notes",
   "Seed-фраза": "Seed phrase",
