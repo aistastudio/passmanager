@@ -1,19 +1,12 @@
-const message = (key) => chrome.i18n.getMessage(key);
-const connect = document.getElementById("connect");
-const account = document.getElementById("account");
-const accounts = document.getElementById("account-section");
-const entries = document.getElementById("entries");
-const reload = document.getElementById("reload");
-const create = document.getElementById("create");
-const login = document.getElementById("login");
-const totp = document.getElementById("totp");
-const pairing = document.getElementById("pairing");
-const pairCode = document.getElementById("pair-code");
-const vaultSection = document.getElementById("vault-section");
-const vault = document.getElementById("vault");
-const forget = document.getElementById("forget");
-const hint = document.getElementById("vault-hint");
-const status = document.getElementById("status");
+const message = key => chrome.i18n.getMessage(key);
+const get = id => document.getElementById(id);
+const account = get("account");
+const vault = get("vault");
+const connect = get("connect");
+const status = get("status");
+const diagnose = get("diagnose");
+const reload = get("reload");
+const shortcuts = {};
 
 document.documentElement.lang = chrome.i18n.getUILanguage();
 for (const element of document.querySelectorAll("[data-i18n]")) {
@@ -21,181 +14,241 @@ for (const element of document.querySelectorAll("[data-i18n]")) {
 }
 
 let page;
+let selected = "";
+let favorite;
+let ready = false;
 let sending = false;
 let refreshId = 0;
-let vaultsReady = false;
-let vaultError = "";
-let loadingVaults = false;
-let selected = "";
+let error = "";
+let notice = "";
 let expiry;
-
-function clearMetadata() {
-  clearTimeout(expiry);
-  account.replaceChildren();
-  accounts.hidden = true;
-  vault.replaceChildren();
-  vaultsReady = false;
-}
-
-function expireMetadata() {
-  clearMetadata();
-  vaultError = "list_expired";
-  void refresh();
-}
-
-document.addEventListener("visibilitychange", () => {
-  if (document.hidden && vaultsReady) expireMetadata();
-});
-
-void chrome.commands.getAll().then(commands => {
-  for (const [button, name] of [[login, "fill-login"], [totp, "fill-totp"]]) {
-    const shortcut = commands.find(cmd => cmd.name === name)?.shortcut;
-    button.title = shortcut || message("shortcut_unset");
-  }
-});
+let lastState = {};
+let usePicker = false;
 
 function show(element, value) {
   if (element.textContent !== value) element.textContent = value;
 }
 
+function clearMetadata() {
+  clearTimeout(expiry);
+  account.replaceChildren();
+  account.hidden = true;
+  vault.replaceChildren();
+  ready = false;
+  favorite = undefined;
+  selected = "";
+  get("vault-section").hidden = true;
+}
+
+function expireMetadata() {
+  clearMetadata();
+  error = "list_expired";
+  render(lastState);
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden && ready) expireMetadata();
+});
+
+void chrome.commands.getAll().then(commands => {
+  for (const id of ["login", "totp"]) {
+    shortcuts[id] = commands.find(cmd => cmd.name === "fill-" + id)?.shortcut || message("shortcut_unset");
+    get(id).title = shortcuts[id];
+  }
+});
+
+function rowFor(item, source, ambiguous) {
+  const row = get("row").content.firstElementChild.cloneNode(true);
+  const title = item.title || item.username || message("untitled");
+  const label = [title, item.title && item.username, source].filter(Boolean).join(" · ");
+  row.querySelector(".title").textContent = title;
+  row.querySelector(".username").textContent = item.title ? item.username : "";
+  row.querySelector(".source").textContent = ambiguous ? message("ambiguous_entry") : source;
+  const starred = !!favorite && favorite === item.favorite;
+  row.classList.toggle("starred", starred);
+  const target = { entry: item.id, entryVault: item.vault };
+  const star = row.querySelector(".star");
+  star.hidden = !item.favorite || ambiguous;
+  star.title = message(starred ? "unstar" : "star");
+  star.setAttribute("aria-label", star.title + " · " + label);
+  star.setAttribute("aria-pressed", String(starred));
+  star.addEventListener("click", event => start(event, { type: "favorite", ...(starred ? {} : target) }));
+  for (const [selector, action] of [[".fill", "login"], [".otp", "totp"]]) {
+    const button = row.querySelector(selector);
+    if (action === "login") button.textContent = message("fill_short");
+    else button.hidden = item.totp === false;
+    button.title = message("fill_" + action) + (starred && shortcuts[action] ? " · " + shortcuts[action] : "");
+    button.setAttribute("aria-label", button.title + " · " + label);
+    button.addEventListener("click", event => start(event, {
+      type: "fill", action, ...(ambiguous ? { picker: true } : target),
+    }));
+  }
+  return row;
+}
+
 function populate(result) {
-  const options = [new Option(message("all_vaults"), "")];
+  clearMetadata();
   selected = result.selected;
+  favorite = result.favorite;
+  const names = new Map();
+  vault.append(new Option(message("all_vaults"), ""));
   for (const item of result.vaults) {
     const duplicate = result.vaults.some(v => v.id !== item.id && v.name === item.name);
     const label = item.name + (duplicate ? " · " + item.id.slice(0, 6) : "");
-    const option = new Option(label + (item.locked ? " · " + message("vault_locked") : ""), item.id);
-    option.dataset.locked = String(item.locked);
-    options.push(option);
+    names.set(item.id, label);
+    vault.append(new Option(label + (item.locked ? " · " + message("vault_locked") : ""), item.id));
   }
-  if (selected && !result.vaults.some(v => v.id === selected)) {
-    const missing = new Option(message("vault_missing"), selected);
-    missing.disabled = true;
-    options.push(missing);
+  const missing = selected && !names.has(selected);
+  if (missing) {
+    const option = new Option(message("vault_missing"), selected);
+    option.disabled = true;
+    vault.append(option);
   }
-  vault.replaceChildren(...options);
   vault.value = selected;
-  const optionsById = new Map(options.map(option => [option.value, option.text]));
+  vault.disabled = !result.vaults.length;
+  const locked = result.vaults.length > 0 && (selected
+    ? result.vaults.find(v => v.id === selected)?.locked
+    : result.vaults.every(v => v.locked));
   const matches = (result.entries ?? []).filter(item => !selected || item.vault === selected);
-  const labels = matches.map(item => [item.username, item.title, !selected && optionsById.get(item.vault)]
-    .filter(Boolean).join(" · "));
-  const items = matches.map((item, index) => {
-    const ambiguous = !(item.username || item.title) || labels.some((label, i) => i !== index && label === labels[index]);
-    const option = new Option(ambiguous ? message("ambiguous_entry") : labels[index], item.id);
-    option.disabled = ambiguous;
-    option.dataset.vault = item.vault;
-    return option;
-  });
-  account.replaceChildren(new Option(message("choose_entry"), ""), ...items);
-  // Only preselect the one explicitly shared account for this site.
-  if (items.length === 1 && !items[0].disabled) account.selectedIndex = 1;
-  accounts.hidden = items.length === 0;
-  vaultsReady = true;
-  clearTimeout(expiry);
+  const isStar = item => !!favorite && item.favorite === favorite;
+  matches.sort((a, b) => Number(isStar(b)) - Number(isStar(a)));
+  for (const item of matches) {
+    const ambiguous = !(item.username || item.title) || matches.some(other => other !== item &&
+      other.vault === item.vault && other.title === item.title && other.username === item.username);
+    account.append(rowFor(item, selected ? "" : names.get(item.vault), ambiguous));
+  }
+  account.hidden = !matches.length;
+  const hiddenFavorite = favorite && !matches.some(isStar);
+  get("unstar").hidden = !hiddenFavorite;
+  get("forget").hidden = !selected && !result.invalidPreference;
+  get("picker").hidden = !matches.length && !favorite;
+  const unavailable = !!missing || !result.vaults.length || !!result.invalidPreference;
+  get("vault-hint").textContent = result.invalidPreference ? message("invalid_choice") :
+    missing ? message("vault_missing") : locked ? message("vault_unlock") :
+    !result.vaults.length ? message("no_vaults") : "";
+  get("empty").textContent = hiddenFavorite ? message("favorite_hidden") :
+    matches.length || unavailable || locked ? "" : message("no_shared");
+  get("actions").hidden = !!matches.length && !hiddenFavorite;
+  usePicker = false;
+  get("login").textContent = message(hiddenFavorite ? "favorite_login" : "fill_login");
+  get("totp").textContent = message("fill_totp");
+  for (const id of ["login", "totp", "entries", "picker"]) get(id).disabled = unavailable;
+  get("create").disabled = unavailable || !selected;
+  get("create").title = selected ? "" : message("choose_create");
+  ready = true;
   expiry = setTimeout(expireMetadata, 15_000);
 }
 
-async function loadVaults() {
-  loadingVaults = true;
-  vaultError = "";
-  reload.hidden = true;
-  show(hint, message("vault_loading"));
-  try {
-    const result = await chrome.runtime.sendMessage({ type: "vaults", ...page });
-    if (result?.error || !result?.vaults) vaultError = result?.error || "unavailable";
-    else if (!document.hidden) populate(result);
-    else vaultError = "list_expired";
-  } catch {
-    vaultError = "unavailable";
-  } finally {
-    loadingVaults = false;
-    await refresh();
-  }
-}
+const issues = new Set(["host_error", "desktop_offline", "unavailable", "disabled", "pairing_storage",
+  "unpaired", "stale", "favorite_missing", "denied", "expired", "no_form", "update_desktop", "pair_storage_error"]);
 
 function render(state) {
-  if (!state.paired && vaultsReady) clearMetadata();
-  document.body.classList.toggle("paired", Boolean(state.paired));
-  connect.disabled = Boolean(state.pending) || loadingVaults;
-  vaultSection.hidden = !state.paired || !page;
-  const busy = sending || state.pending || loadingVaults;
-  vault.disabled = forget.disabled = busy || !vaultsReady;
-  reload.hidden = !vaultError;
-  reload.disabled = busy;
-  forget.hidden = !selected;
-  const option = vault.selectedOptions[0];
-  login.disabled = totp.disabled = vaultSection.hidden || vault.disabled || !option || option.disabled;
-  entries.disabled = account.disabled = login.disabled;
-  create.disabled = login.disabled || !selected;
-  create.title = selected ? "" : message("choose_create");
-  if (!vaultSection.hidden && !busy && !vaultsReady && !vaultError) void loadVaults();
-  if (vaultsReady) {
-    const hintKey = option?.disabled ? "vault_missing" : option?.dataset.locked === "true"
-      ? "vault_unlock" : selected ? "vault_selected" : "vault_hint";
-    show(hint, message(hintKey));
-  } else if (vaultError) show(hint, "");
-  show(connect, message(state.paired ? "reconnect" : "connect"));
+  lastState = state;
+  if ((!state.paired || state.pending) && ready) clearMetadata();
+  const busy = sending || state.pending;
+  diagnose.disabled = connect.disabled = reload.disabled = !!busy;
+  get("vault-section").hidden = !ready || !state.paired || !page;
   const code = /^[0-9A-F]{6}$/.test(state.pairCode) ? state.pairCode : "";
-  show(pairCode, code);
-  pairing.hidden = !code;
-  const statusKey = state.paired && !page && state.status === "paired" ? "unsupported" : state.status;
-  show(status, message(vaultError || statusKey || "unavailable"));
+  show(get("pair-code"), code);
+  get("pairing").hidden = !code;
+  connect.hidden = !!busy || (state.paired && ready && !notice);
+  connect.className = state.paired ? "link" : "primary";
+  show(connect, message(state.paired ? "reconnect" : "connect"));
+  reload.hidden = !error || !state.paired || !page;
+  const key = error || notice || (state.pending ? state.status :
+    !page && state.paired ? "unsupported" : state.status);
+  const quiet = ready && ["paired", "entries_ready", "pair_saved"].includes(key);
+  get("empty").hidden = key === "no_matches" && !favorite;
+  get("feedback").hidden = !!quiet || !key;
+  status.dataset.warning = String(issues.has(key));
+  show(status, quiet ? "" : message(key || "unavailable"));
 }
 
 async function refresh() {
+  if (sending) return;
   const id = ++refreshId;
+  let state;
   try {
-    const state = await chrome.runtime.sendMessage({ type: "state", tabId: page?.tabId });
-    if (id === refreshId && !sending) render(state);
+    state = await chrome.runtime.sendMessage({ type: "state", tabId: page?.tabId });
   } catch {
-    if (id === refreshId && !sending) render({ status: "unavailable" });
+    state = { status: "unavailable" };
   }
+  if (id !== refreshId || sending) return;
+  if (state.pending) {
+    error = notice = "";
+  }
+  if (state.paired && page && !state.pending && !ready && !error && !document.hidden) {
+    await send({ type: "vaults", ...page }, state);
+    return;
+  }
+  render(state);
 }
 
-async function start(event, request) {
-  if (!event.isTrusted || sending) return;
+async function send(request, state = lastState) {
   sending = true;
-  clearTimeout(expiry);
-  account.disabled = entries.disabled = create.disabled = login.disabled = totp.disabled =
-    connect.disabled = vault.disabled = forget.disabled = true;
-  vaultError = "";
+  refreshId++;
+  const { type } = request;
+  // Keep the popup at its current size while updating a preference.
+  // The list remains inert and its original privacy timeout still applies.
+  const retain = ready && ["favorite", "selectVault", "diagnose"].includes(type);
+  if (!retain) clearMetadata();
+  get("vault-section").inert = true;
+  error = "";
+  if (type === "diagnose") notice = "checking";
+  else if (type === "vaults") notice = notice || "vault_loading";
+  else notice = retain ? "" : type === "pair" ? "pairing" : "waiting";
+  render(state);
   try {
-    const result = await chrome.runtime.sendMessage(request);
-    if (request.type === "selectVault") {
-      if (result?.error || result?.selected !== request.vault) {
-        vault.value = selected;
-        vaultError = result?.error || "unavailable";
-      } else {
-        selected = vault.value = result.selected;
-        account.replaceChildren();
-        accounts.hidden = true;
-      }
-    } else {
-      clearMetadata();
+    let result = await chrome.runtime.sendMessage(request);
+    if (type === "selectVault" && !result?.error) {
+      result = result?.selected === request.vault
+        ? await chrome.runtime.sendMessage({ type: "vaults", ...page })
+        : { error: "stale" };
     }
+    if (result?.error) error = result.error;
+    else if (type === "diagnose") {
+      notice = result.status;
+      if (issues.has(notice)) error = notice;
+    } else if (type === "vaults" || type === "favorite" || type === "selectVault") {
+      if (!result?.vaults) error = "unavailable";
+      else if (document.hidden) error = "list_expired";
+      else populate(result);
+    } else if (result?.status) error = result.status;
   } catch {
-    vault.value = selected;
-    vaultError = "unavailable";
+    error = "unavailable";
   } finally {
+    if (type !== "diagnose" && !(type === "vaults" && notice === "connected")) notice = "";
+    if (error || type === "diagnose") clearMetadata();
+    get("vault-section").inert = false;
     sending = false;
-    if (vaultsReady) expiry = setTimeout(expireMetadata, 15_000);
     await refresh();
   }
 }
 
-reload.addEventListener("click", event => {
-  if (event.isTrusted && !loadingVaults && !sending) void loadVaults();
+function start(event, request) {
+  if (!event.isTrusted || sending || lastState.pending) return;
+  if (request.type === "pair" || request.type === "diagnose") return void send(request);
+  if (page && (ready || request.type === "vaults")) void send({ ...page, vault: selected, ...request });
+}
+
+diagnose.addEventListener("click", event => start(event, { type: "diagnose" }));
+connect.addEventListener("click", event => start(event, { type: "pair" }));
+reload.addEventListener("click", event => start(event, { type: "vaults" }));
+vault.addEventListener("change", event => start(event, { type: "selectVault", vault: vault.value }));
+get("forget").addEventListener("click", event => start(event, { type: "selectVault", vault: "" }));
+get("unstar").addEventListener("click", event => start(event, { type: "favorite" }));
+get("picker").addEventListener("click", () => {
+  usePicker = true;
+  get("actions").hidden = false;
+  get("login").textContent = message("pick_login");
+  get("totp").textContent = message("pick_totp");
+  get("picker").hidden = true;
+  get("login").focus();
 });
-vault.addEventListener("change", event => void start(event, { type: "selectVault", vault: vault.value, ...page }));
-forget.addEventListener("click", event => void start(event, { type: "selectVault", vault: "", ...page }));
-connect.addEventListener("click", (event) => void start(event, { type: "pair" }));
-for (const [button, action] of [[login, "login"], [totp, "totp"], [entries, "entries"], [create, "create"]]) {
-  button.addEventListener("click", (event) => {
-    const target = !accounts.hidden && ["login", "totp"].includes(action)
-      ? account.value ? { entry: account.value, entryVault: account.selectedOptions[0].dataset.vault } : { picker: true }
-      : {};
-    if (page) void start(event, { type: "fill", action, vault: selected, ...target, ...page });
-  });
+for (const action of ["login", "totp", "entries", "create"]) {
+  get(action).addEventListener("click", event => start(event, {
+    type: "fill", action, picker: usePicker && ["login", "totp"].includes(action),
+  }));
 }
 
 try {
@@ -203,9 +256,8 @@ try {
   const url = new URL(tab?.url);
   if (url.protocol === "https:" && !url.username && !url.password) {
     page = { tabId: tab.id, windowId: tab.windowId, url: tab.url };
-    const site = document.getElementById("site");
-    show(site, url.host);
-    site.hidden = false;
+    show(get("site"), url.host);
+    get("site").hidden = false;
   }
 } catch {
   // Connecting to the desktop app is available on every tab.

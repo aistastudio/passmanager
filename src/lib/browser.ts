@@ -15,7 +15,7 @@ type BrowserChoice = { id: string; title: string; username: string; vault: strin
 
 export type BrowserRequest = { id: string; secondsLeft: number; vaultId?: string | null } & (
   | { action: "pair"; client?: string | null; origin: null; choices: [] }
-  | { action: "login" | "totp" | "entries" | "create"; part?: "username" | "password" | null; fillAfterCreate?: boolean; origin: string; choices: BrowserChoice[] }
+  | { action: "login" | "totp" | "entries" | "create"; part?: "username" | "password" | null; fillAfterCreate?: boolean; targeted?: boolean; origin: string; choices: BrowserChoice[] }
 );
 
 export const browserAccess = {
@@ -59,10 +59,12 @@ export const browserText = translator({
   "Добавить запись для сайта": "Add an entry for this site",
   "Открыть редактор": "Open editor",
   "База «{0}»": "Vault “{0}”",
+  "Сообщить расширению": "Notify extension",
+  "Для этого сайта нет подходящих записей в выбранных открытых базах. Сообщить об этом расширению?": "No matching entries for this site in the selected unlocked vaults. Notify the extension?",
   "Разрешить показ": "Allow display",
   "После создания логин и пароль будут переданы этой странице. Отмена или смена вкладки прервёт заполнение.": "After creation, the username and password will be sent to this page. Cancelling or switching tabs stops the fill.",
   "Выберите группу и создайте запись. Данные не будут отправлены на страницу.": "Choose a group and create an entry. No data will be sent to the page.",
-  "До блокировки расширение увидит названия и логины отмеченных записей для этого сайта. Заполнение требует отдельного разрешения.": "Until lock, the extension can see the titles and usernames of checked entries for this site. Filling requires separate approval.",
+  "До блокировки расширение увидит названия, логины и наличие TOTP. Для этого сайта можно запомнить выбор аккаунта. Заполнение требует отдельного разрешения.": "Until lock, the extension can see titles, usernames and whether TOTP is available. You can remember an account for this site. Filling requires separate approval.",
   "Список записей": "Entry list",
   "Сохранить связь с {0} после перезапуска": "Keep {0} paired after restart",
   "Разрешения на заполнение и показ записей сбрасываются при блокировке.": "Fill and entry list permissions are cleared on lock.",

@@ -204,7 +204,7 @@ export function useBrowserRequest(vaults: VaultInfo[], blocked: boolean, session
   const needsUnlock = request?.vaultId ? !targetVault || targetVault.locked : !vaults.some((vault) => !vault.locked);
   const loadingChoices = request?.action !== "pair" && inbox?.vaults !== vaults;
   const canReview = !!request && !blocked && (
-    request.action === "pair" || (!needsUnlock && !loadingChoices && (request.action === "create" ? !!targetVault : request.choices.length > 0))
+    request.action === "pair" || (!needsUnlock && !loadingChoices && (request.action === "create" ? !!targetVault : request.action === "entries" || request.choices.length > 0))
   );
   const reviewing = canReview && review?.id === request?.id && (request?.action === "pair" || review?.vaults === vaults);
   useEffect(() => {
@@ -320,16 +320,21 @@ export function BrowserRequestDialog({ state, onCreate }: {
   const [code, setCode] = useState("");
   const [remember, setRemember] = useState(false);
   const [shared, setShared] = useState<string[]>([]);
-  const [selected, setSelected] = useState<string | null>(null);
+  const [selected, setSelected] = useState<string | null>(() => {
+    const target = state.request;
+    return target && (target.action === "login" || target.action === "totp") &&
+      target.targeted && target.choices.length === 1 ? target.choices[0].id : null;
+  });
   const request = state.request;
   if (!request || !state.reviewing) return null;
   const pair = request.action === "pair";
   const listing = request.action === "entries";
   const creating = request.action === "create";
+  const noMatches = listing && request.choices.length === 0;
   const validCode = /^[a-f0-9]{6}$/i.test(code);
   const validChoice = request.choices.some((choice) => choice.id === selected);
   const approved = pair ? validCode : creating ? !!request.vaultId : listing
-    ? shared.length > 0 && shared.every(id => request.choices.some(c => c.id === id)) : validChoice;
+    ? noMatches || (shared.length > 0 && shared.every(id => request.choices.some(c => c.id === id))) : validChoice;
   return (
     <Dialog
       open
@@ -348,7 +353,7 @@ export function BrowserRequestDialog({ state, onCreate }: {
             form="browser-request-form"
             disabled={!approved || state.responding}
           >
-            {pair ? t("Подтвердить связь") : creating ? t("Открыть редактор") : listing ? t("Разрешить показ") : t("Разрешить заполнение")}
+            {pair ? t("Подтвердить связь") : creating ? t("Открыть редактор") : noMatches ? t("Сообщить расширению") : listing ? t("Разрешить показ") : t("Разрешить заполнение")}
           </Button>
         </>
       )}
@@ -357,7 +362,7 @@ export function BrowserRequestDialog({ state, onCreate }: {
         event.preventDefault();
         if (!approved) return;
         if (creating && request.vaultId) onCreate(request.id, request.vaultId, request.origin);
-        else if (listing) void state.respond(JSON.stringify(shared), null);
+        else if (listing) void state.respond(JSON.stringify(noMatches ? [] : shared), null);
         else void state.respond(pair ? null : selected, pair ? code.toLowerCase() : null, remember);
       }}>
         {pair ? (
@@ -396,9 +401,11 @@ export function BrowserRequestDialog({ state, onCreate }: {
                   ? t("После создания логин и пароль будут переданы этой странице. Отмена или смена вкладки прервёт заполнение.")
                   : t("Выберите группу и создайте запись. Данные не будут отправлены на страницу.")}</p>
               </div>
+            ) : noMatches ? (
+              <p className="text-sm">{t("Для этого сайта нет подходящих записей в выбранных открытых базах. Сообщить об этом расширению?")}</p>
             ) : <>
             <p className="text-sm text-muted-foreground">{listing
-              ? t("До блокировки расширение увидит названия и логины отмеченных записей для этого сайта. Заполнение требует отдельного разрешения.")
+              ? t("До блокировки расширение увидит названия, логины и наличие TOTP. Для этого сайта можно запомнить выбор аккаунта. Заполнение требует отдельного разрешения.")
               : t("Выберите запись для этого сайта.")}</p>
             <fieldset disabled={state.responding} className="space-y-2">
               <legend className="sr-only">{t("Запись")}</legend>

@@ -37,6 +37,7 @@ pub(crate) enum Action {
     Login,
     Totp,
     Vaults,
+    Check,
     Forget,
     Entries,
     Create,
@@ -55,6 +56,8 @@ struct Message<'a> {
     vault: Option<&'a str>,
     #[serde(default, borrow)]
     entry: Option<&'a str>,
+    #[serde(default, borrow)]
+    favorite: Option<&'a str>,
     #[serde(default)]
     picker: bool,
     #[serde(default, rename = "fillAfterCreate")]
@@ -73,6 +76,7 @@ pub(crate) enum LoginPart {
 struct Request {
     picker: bool,
     entry: Option<String>,
+    favorite: Option<String>,
     fill_after_create: bool,
     part: Option<LoginPart>,
     action: Action,
@@ -96,10 +100,13 @@ fn parse(bytes: &[u8]) -> Option<Request> {
     }
     if (msg.fill_after_create && msg.action != Action::Create)
         || (msg.picker
-            && (msg.entry.is_some() || !matches!(msg.action, Action::Login | Action::Totp)))
+            && (msg.favorite.is_some()
+                || msg.entry.is_some()
+                || !matches!(msg.action, Action::Login | Action::Totp)))
         || (msg.action == Action::Create && msg.vault.is_none())
         || (msg.part.is_some() && msg.action != Action::Login)
-        || msg.entry.is_some_and(|id| {
+        || (msg.entry.is_some() && msg.favorite.is_some())
+        || msg.entry.or(msg.favorite).is_some_and(|id| {
             msg.vault.is_none()
                 || !matches!(msg.action, Action::Login | Action::Totp)
                 || id.len() != 64
@@ -123,7 +130,7 @@ fn parse(bytes: &[u8]) -> Option<Request> {
         }
     }
     match (msg.action, msg.origin) {
-        (Action::Pair, None) => (),
+        (Action::Pair | Action::Check, None) => (),
         (
             Action::Login
             | Action::Totp
@@ -138,6 +145,7 @@ fn parse(bytes: &[u8]) -> Option<Request> {
     Some(Request {
         picker: msg.picker,
         entry: msg.entry.map(str::to_owned),
+        favorite: msg.favorite.map(str::to_owned),
         part: msg.part,
         fill_after_create: msg.fill_after_create,
         action: msg.action,
@@ -245,6 +253,7 @@ pub(crate) struct Prompt {
     vault_id: Option<String>,
     part: Option<LoginPart>,
     fill_after_create: bool,
+    targeted: bool,
 }
 
 impl Browser {
@@ -345,6 +354,9 @@ impl Access {
                 "unpaired"
             }));
         }
+        if req.action == Action::Check {
+            return Some(Zeroizing::new(br#"{"ok":true}"#.to_vec()));
+        }
         self.pairings.used(&req.session, state.credentials());
         let origin = req.origin.as_deref()?;
         let same_site = |g: &Grant| g.session == req.session && g.origin == origin;
@@ -376,6 +388,17 @@ impl Access {
         if req.picker {
             return None;
         }
+        // A stored preference only narrows the target. It never replaces a
+        // live grant or a desktop approval, even after a lock or database edit.
+        if req.favorite.is_some()
+            && registry.browser_vault_open(origin, vault)
+            && !registry
+                .browser_choices(Uuid::new_v4(), origin, req.action, Some(vault))
+                .iter()
+                .any(|row| req.accepts(row.entry))
+        {
+            return Some(failure("favorite_missing"));
+        }
         let selected = if req.entry.is_some() {
             let Some(entry) = self.selected_entry(req, &registry) else {
                 return Some(failure("stale"));
@@ -390,6 +413,7 @@ impl Access {
                 && g.action == req.action
                 && g.part == req.part
                 && req.action != Action::Entries
+                && req.accepts(g.entry)
                 && selected.is_none_or(|id| g.entry == id)
         })?;
         let grant = &self.grants[index];
@@ -552,7 +576,10 @@ impl Access {
                 ) else {
                     return failure("denied");
                 };
-                if req.entry.is_some() && self.selected_entry(req, &registry) != Some(fill.entry) {
+                if !req.accepts(fill.entry)
+                    || (req.entry.is_some()
+                        && self.selected_entry(req, &registry) != Some(fill.entry))
+                {
                     return failure("stale");
                 }
                 // A different account invalidates both permissions for the site.
@@ -887,6 +914,7 @@ pub(crate) fn browser_pending(state: State<'_, AppState>) -> Option<Prompt> {
         } else {
             registry.browser_choices(pending.id, origin, request.action, request.vault.as_deref())
         };
+        rows.retain(|row| request.accepts(row.entry));
         if request.entry.is_some() {
             let selected = access.selected_entry(request, &registry);
             rows.retain(|row| Some(row.entry) == selected);
@@ -905,6 +933,7 @@ pub(crate) fn browser_pending(state: State<'_, AppState>) -> Option<Prompt> {
         choices,
         part: request.part,
         fill_after_create: request.fill_after_create,
+        targeted: request.favorite.is_some() || request.entry.is_some(),
         vault_id,
     })
 }

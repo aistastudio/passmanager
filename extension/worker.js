@@ -5,7 +5,7 @@ const HOST = "dev.passmanager.browser";
 const SESSION_KEY = "browserPairingToken";
 const POPUP = chrome.runtime.getURL("popup.html");
 const NATIVE_TIMEOUT = 65_000;
-const NATIVE_ERRORS = new Set(["denied", "expired", "disabled", "busy", "unavailable", "unpaired", "vault_missing", "pairing_storage", "stale"]);
+const NATIVE_ERRORS = new Set(["host_error", "desktop_offline", "favorite_missing", "denied", "expired", "disabled", "busy", "unavailable", "unpaired", "vault_missing", "pairing_storage", "stale"]);
 
 let pending;
 let feedback;
@@ -31,7 +31,7 @@ function nativeRequest(operation, request) {
   return new Promise((resolve) => {
     let port;
     let finished = false;
-    const timer = setTimeout(() => finish({ ok: false, error: "expired" }), request.action === "create" ? 185_000 : NATIVE_TIMEOUT);
+    const timer = setTimeout(() => finish({ ok: false, error: "expired" }), request.action === "create" ? 185_000 : ["check", "vaults"].includes(request.action) ? 6000 : NATIVE_TIMEOUT);
 
     function finish(reply) {
       if (finished) return;
@@ -51,12 +51,12 @@ function nativeRequest(operation, request) {
       port.onMessage.addListener(finish);
       port.onDisconnect.addListener(() => {
         // Chrome exposes the failure only during this callback.
-        void chrome.runtime.lastError;
-        finish({ ok: false, error: "unavailable" });
+        const failed = Boolean(chrome.runtime.lastError);
+        finish({ ok: false, error: failed ? "host_error" : "unavailable" });
       });
       port.postMessage(request);
     } catch {
-      finish({ ok: false, error: "unavailable" });
+      finish({ ok: false, error: "host_error" });
     }
   });
 }
@@ -113,9 +113,27 @@ async function siteKey(origin) {
   return "vault:" + toHex(new Uint8Array(digest));
 }
 
-async function currentVault(key) {
+async function preference(key) {
   const value = (await chrome.storage.local.get(key))[key];
-  return validVault(value) ? value : "";
+  // 0.10 stored the vault alone. Write both values atomically when starred.
+  if (validVault(value)) return { selected: value };
+  if (value === undefined) return { selected: "" };
+  if (validVault(value?.vault) && validVault(value?.favorite)) {
+    return { selected: value.vault, favorite: value.favorite };
+  }
+  return { error: "favorite_missing" };
+}
+
+async function diagnose(operation) {
+  const saved = await pairedToken();
+  // Check reachability even before pairing without sending the tab or opening a prompt.
+  const token = saved ?? toHex(crypto.getRandomValues(new Uint8Array(32)));
+  const reply = await nativeRequest(operation, { version: 1, action: "check", token });
+  const error = replyError(reply);
+  if (error === "unpaired" && saved) await dropPairing();
+  feedback = undefined;
+  return { status: error === "denied" ? "update_desktop" :
+    error === "unpaired" && !saved ? "not_paired" : error || "connected" };
 }
 
 async function vaultOptions(operation, change) {
@@ -128,6 +146,7 @@ async function vaultOptions(operation, change) {
   const reply = await nativeRequest(operation, request);
   const error = replyError(reply);
   if (error === "unpaired") await dropPairing();
+  if (operation.invalidated) return { error: "stale" };
   if (error) return { error };
   if (!await isCurrent(operation)) return { error: "stale" };
   if (change) {
@@ -142,8 +161,32 @@ async function vaultOptions(operation, change) {
   const entries = Array.isArray(reply.entries) ? reply.entries.filter(item => validVault(item?.id) &&
     vaults.some(v => v.id === item.vault && !v.locked) &&
     typeof item.title === "string" && typeof item.username === "string")
-    .map(({ id, vault, title, username }) => ({ id, vault, title, username })) : [];
-  return { vaults, entries, selected: await currentVault(key) };
+    .map(({ id, vault, title, username, favorite, totp }) => ({
+      id, vault, title, username,
+      ...(validVault(favorite) ? { favorite } : {}),
+      ...(typeof totp === "boolean" ? { totp } : {}),
+    })) : [];
+  const saved = await preference(key);
+  if (!await isCurrent(operation)) return { error: "stale" };
+  if (operation.type === "favorite") {
+    if (saved.error || saved.selected !== operation.vault) return { error: "stale" };
+    if (operation.entry) {
+      // Only a freshly validated metadata grant can nominate an account.
+      const row = entries.find(item => item.id === operation.entry && item.vault === operation.entryVault);
+      if (!row?.favorite || (saved.selected && saved.selected !== row.vault)) return { error: "stale" };
+      await chrome.storage.local.set({ [key]: { vault: row.vault, favorite: row.favorite } });
+      saved.selected = row.vault;
+      saved.favorite = row.favorite;
+    } else {
+      if (!saved.favorite) return { error: "stale" };
+      await chrome.storage.local.set({ [key]: saved.selected });
+      delete saved.favorite;
+    }
+    feedback = undefined;
+  }
+  // Keep the reset control reachable, without implicitly switching to all vaults.
+  if (saved.error) return { vaults, entries: [], selected: "", invalidPreference: true };
+  return { vaults, entries, ...saved };
 }
 
 async function fill(operation) {
@@ -156,7 +199,8 @@ async function fill(operation) {
   if (!token) return "unpaired";
 
   const key = await siteKey(url.origin);
-  const saved = await currentVault(key);
+  const { selected: saved, favorite, error: preferenceError } = await preference(key);
+  if (preferenceError) return preferenceError;
   if (operation.invalidated || (!operation.shortcut && saved !== operation.vault)) return "stale";
   const vault = operation.entryVault || saved;
   if (saved && vault !== saved) return "stale";
@@ -169,7 +213,7 @@ async function fill(operation) {
     if (operation.invalidated) return "stale";
     const error = replyError(reply);
     if (error === "unpaired") await dropPairing();
-    return error || "entries_ready";
+    return error || (reply.empty === true ? "no_matches" : "entries_ready");
   }
   const action = creating ? "login" : operation.action;
   const requestId = crypto.randomUUID();
@@ -196,7 +240,8 @@ async function fill(operation) {
     action: operation.action,
     ...(part ? { part } : {}),
     ...(operation.picker ? { picker: true } : {}),
-    ...(operation.entry ? { entry: operation.entry } : {}),
+    ...(operation.entry ? { entry: operation.entry } :
+      favorite && !operation.picker && !creating ? { favorite } : {}),
     ...(fillAfterCreate ? { fillAfterCreate: true } : {}),
     ...(vault ? { vault } : {}),
     token,
@@ -310,22 +355,43 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     typeof message.url === "string";
   const vault = message.vault ?? "";
   if (vault !== "" && !validVault(vault)) return;
-  if (isPage && (message.type === "vaults" || message.type === "selectVault")) {
+  if (message.type === "diagnose") {
+    if (pending) {
+      respond({ status: "busy" });
+      return;
+    }
+    pending = { status: "checking" };
+    void diagnose(pending).catch(() => ({ status: "unavailable" })).then(result => {
+      pending = undefined;
+      respond(result);
+    });
+    return true;
+  }
+  if (isPage && ["vaults", "selectVault", "favorite"].includes(message.type)) {
     if (pending) {
       respond({ error: "busy" });
       return;
     }
     const change = message.type === "selectVault";
-    const operation = { tabId: message.tabId, windowId: message.windowId, url: message.url, vault, status: "waiting" };
-    if (change) pending = operation;
+    const editing = change || message.type === "favorite";
+    const { entry, entryVault } = message;
+    if (message.type === "favorite" && (entry !== undefined || entryVault !== undefined) &&
+        (!validVault(entry) || !validVault(entryVault))) {
+      respond({ error: "stale" });
+      return;
+    }
+    const operation = { type: message.type, tabId: message.tabId, windowId: message.windowId,
+      url: message.url, vault, status: "waiting", entry, entryVault };
+    if (editing) pending = operation;
     void vaultOptions(operation, change).catch(() => ({ error: "unavailable" })).then(result => {
-      if (change) pending = undefined;
+      if (editing) pending = undefined;
       respond(result);
     });
     return true;
   }
   const isFill = isPage && message.type === "fill" && ["login", "totp", "entries", "create"].includes(message.action);
   const { entry, entryVault } = message;
+  if (message.picker && (entry || entryVault)) return;
   if ((entry || entryVault) && (!validVault(entry) || !validVault(entryVault) ||
     !["login", "totp"].includes(message.action))) return;
   if (!isPair && !isFill) return;
@@ -349,7 +415,10 @@ function invalidate(tabId) {
 }
 
 chrome.tabs.onUpdated.addListener((tabId, change) => {
-  if (change.url !== undefined || change.status === "loading" || change.discarded) invalidate(tabId);
+  if (change.url !== undefined || change.status === "loading" || change.discarded) {
+    if (feedback?.tabId === tabId) feedback = undefined;
+    invalidate(tabId);
+  }
 });
 chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
   if (pending && pending.windowId === windowId && pending.tabId !== tabId) invalidate(pending.tabId);

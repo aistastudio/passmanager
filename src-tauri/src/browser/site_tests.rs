@@ -20,7 +20,9 @@ async fn metadata_permission_is_independent_and_limits_the_next_picker() {
     let shown = reply(send(&app, list.clone()).await).await;
     let row = &shown["entries"][0];
     assert_eq!(row["username"], "demo");
-    assert_eq!(row.as_object().unwrap().len(), 4);
+    assert_eq!(row.as_object().unwrap().len(), 6);
+    assert_eq!(row["totp"], true);
+    assert_eq!(row["favorite"].as_str().unwrap().len(), 64);
     assert!(!shown.to_string().contains("example-password"));
     let mut request = login();
     request["entry"] = row["id"].clone();
@@ -213,4 +215,132 @@ async fn whole_form_permission_cannot_fill_a_separate_password_step() {
         browser_respond(app.state(), p.id, None, None, false).unwrap();
         assert_eq!(reply(request).await["error"], "denied");
     }
+}
+
+#[tokio::test]
+async fn connection_check_discloses_no_site_or_vault_data_and_never_prompts() {
+    let app = app();
+    let mut check = pair();
+    check["action"] = json!("check");
+    assert_eq!(
+        reply(send(&app, check.clone()).await).await["error"],
+        "unpaired"
+    );
+    connect(&app).await;
+    assert_eq!(
+        reply(send(&app, check.clone()).await).await,
+        json!({"ok":true})
+    );
+    check["origin"] = json!(SITE);
+    assert!(parse(&serde_json::to_vec(&check).unwrap()).is_none());
+    assert!(browser_pending(app.state()).is_none());
+}
+
+#[tokio::test]
+async fn favorite_restricts_every_fill_path_but_grants_no_access() {
+    let app = app();
+    connect(&app).await;
+    let state = app.state::<AppState>();
+    let group = state.registry().snapshot("test.kdbx").unwrap().root.id;
+    let input = serde_json::from_value(json!({"title":"Other","kind":"login","username":"other","password":"other-secret","url":SITE})).unwrap();
+    crate::commands::create_entry(app.state(), "test.kdbx".into(), group, input, None).unwrap();
+    let mut list = login();
+    list["action"] = json!("entries");
+    let client = send(&app, list.clone()).await;
+    let prompt_list = prompt(&app).await;
+    let ids = serde_json::to_string(
+        &prompt_list
+            .choices
+            .iter()
+            .map(|c| &c.id)
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    browser_respond(app.state(), prompt_list.id, Some(ids), None, false).unwrap();
+    assert_eq!(reply(client).await["ok"], true);
+    list["action"] = json!("vaults");
+    let rows = reply(send(&app, list.clone()).await).await;
+    let entries = rows["entries"].as_array().unwrap();
+    let demo = entries.iter().find(|r| r["username"] == "demo").unwrap();
+    let other = entries.iter().find(|r| r["username"] == "other").unwrap();
+    assert_eq!(other["totp"], false);
+    assert_ne!(demo["favorite"], other["favorite"]);
+    let mut req = login();
+    req["vault"] = demo["vault"].clone();
+    req["favorite"] = demo["favorite"].clone();
+    assert_eq!(
+        approve_and_remember(&app, req.clone()).await["username"],
+        "demo"
+    );
+    assert_eq!(
+        reply(send(&app, req.clone()).await).await["username"],
+        "demo"
+    );
+    req["favorite"] = other["favorite"].clone();
+    let client = send(&app, req.clone()).await;
+    let p = prompt(&app).await;
+    assert!(p.targeted);
+    assert_eq!(p.choices.len(), 1);
+    assert_eq!(p.choices[0].username, "other");
+    // A forged selection of another otherwise eligible entry must fail at completion.
+    let wrong = state
+        .registry()
+        .browser_choices(p.id, SITE, Action::Login, None)
+        .into_iter()
+        .find(|c| c.username == "demo")
+        .unwrap();
+    browser_respond(app.state(), p.id, Some(wrong.id), None, false).unwrap();
+    assert_eq!(reply(client).await["error"], "stale");
+    req["action"] = json!("totp");
+    assert_eq!(
+        reply(send(&app, req.clone()).await).await["error"],
+        "favorite_missing"
+    );
+    req["action"] = json!("login");
+    req["favorite"] = demo["favorite"].clone();
+    state.browser.cancel();
+    assert_eq!(reply(send(&app, list).await).await["entries"], json!([]));
+    let client = send(&app, req.clone()).await;
+    let p = prompt(&app).await;
+    assert_eq!(p.choices.len(), 1);
+    browser_respond(app.state(), p.id, None, None, false).unwrap();
+    assert_eq!(reply(client).await["error"], "denied");
+    req["favorite"] = json!("a".repeat(64));
+    assert_eq!(
+        reply(send(&app, req.clone()).await).await["error"],
+        "favorite_missing"
+    );
+    for invalid in [
+        json!({"picker":true}),
+        json!({"entry":demo["id"]}),
+        json!({"action":"entries"}),
+        json!({"vault":null}),
+        json!({"favorite":"demo"}),
+    ] {
+        let mut bad = req.clone();
+        bad.as_object_mut()
+            .unwrap()
+            .extend(invalid.as_object().unwrap().clone());
+        assert!(parse(&serde_json::to_vec(&bad).unwrap()).is_none());
+    }
+}
+
+#[tokio::test]
+async fn empty_site_result_requires_confirmation_and_never_issues_a_grant() {
+    let app = app();
+    connect(&app).await;
+    let mut list = login();
+    list["action"] = json!("entries");
+    list["origin"] = json!("https://empty.test");
+    let client = send(&app, list.clone()).await;
+    let p = prompt(&app).await;
+    assert!(p.choices.is_empty());
+    browser_respond(app.state(), p.id, Some("[]".into()), None, false).unwrap();
+    assert_eq!(reply(client).await, json!({"ok":true,"empty":true}));
+    list["origin"] = json!(SITE);
+    let client = send(&app, list).await;
+    let p = prompt(&app).await;
+    browser_respond(app.state(), p.id, Some("[]".into()), None, false).unwrap();
+    assert_eq!(reply(client).await["error"], "denied");
+    assert!(app.state::<AppState>().browser.access().grants.is_empty());
 }

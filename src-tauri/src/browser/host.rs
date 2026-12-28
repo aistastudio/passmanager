@@ -47,7 +47,9 @@ fn read_request(mut input: impl Read) -> io::Result<Packet> {
 }
 
 async fn relay(request: Packet) -> io::Result<Packet> {
-    let mut desktop = transport::connect().await?;
+    let Ok(mut desktop) = transport::connect().await else {
+        return Ok(failure("desktop_offline"));
+    };
     send(&mut desktop, &request).await?;
     drop(request);
     receive(&mut desktop, MAX_RESPONSE).await

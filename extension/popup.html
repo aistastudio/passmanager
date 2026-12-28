@@ -9,40 +9,60 @@
   </head>
   <body>
     <header>
-      <img src="icon-32.png" width="32" height="32" alt="">
-      <div>
-        <h1>Passmanager</h1>
-        <p id="site" hidden></p>
-      </div>
+      <img src="icon-32.png" width="24" height="24" alt="">
+      <strong>Passmanager</strong>
+      <button id="diagnose" class="link">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg>
+        <span data-i18n="diagnose"></span>
+      </button>
     </header>
     <main>
+      <h1 id="site" dir="ltr" hidden></h1>
       <section id="pairing" hidden aria-labelledby="pairing-instruction">
         <p id="pairing-instruction" data-i18n="pairing_instruction"></p>
         <output id="pair-code"></output>
       </section>
       <section id="vault-section" hidden>
-        <div class="vault-label">
+        <div class="line">
           <label for="vault" data-i18n="site_vault"></label>
-          <button type="button" id="forget" data-i18n="forget_site" hidden></button>
+          <button id="forget" class="link" data-i18n="forget_site" hidden></button>
         </div>
         <select id="vault" disabled></select>
         <p id="vault-hint"></p>
-        <button id="reload" type="button" data-i18n="refresh_list" hidden></button>
-        <div id="account-section" hidden>
-          <label for="account" data-i18n="account"></label>
-          <select id="account" disabled></select>
+        <div class="line heading">
+          <h2 data-i18n="accounts"></h2>
+          <button id="entries" class="link" data-i18n="show_entries" disabled></button>
         </div>
-        <div class="manage">
-          <button type="button" id="entries" data-i18n="show_entries" disabled></button>
-          <button type="button" id="create" data-i18n="create_entry" disabled></button>
+        <ul id="account" hidden></ul>
+        <p id="empty"></p>
+        <button id="unstar" class="link" data-i18n="unstar" hidden></button>
+        <div id="actions">
+          <button id="login" class="primary" data-i18n="fill_login" disabled></button>
+          <button id="totp" data-i18n="fill_totp" disabled></button>
+        </div>
+        <div id="manage">
+          <button id="create" class="link" disabled>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+            <span data-i18n="create_entry"></span>
+          </button>
+          <button id="picker" class="link" data-i18n="choose_entry" hidden></button>
         </div>
       </section>
-      <div class="actions">
-        <button id="login" type="button" data-i18n="fill_login" disabled></button>
-        <button id="totp" type="button" data-i18n="fill_totp" disabled></button>
-        <button id="connect" type="button" data-i18n="connect" disabled></button>
+      <div id="feedback">
+        <p id="status" role="status" aria-live="polite"></p>
+        <button id="reload" data-i18n="refresh_list" hidden></button>
       </div>
-      <p id="status" role="status" aria-live="polite"></p>
+      <button id="connect" class="primary" data-i18n="connect" disabled></button>
     </main>
+    <template id="row">
+      <li>
+        <button class="star" aria-pressed="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2.8 2.9 5.9 6.5 1-4.7 4.6 1.1 6.5L12 17.7l-5.8 3.1 1.1-6.5-4.7-4.6 6.5-1Z"/></svg>
+        </button>
+        <div class="identity"><bdi class="title"></bdi><bdi class="username"></bdi><bdi class="source"></bdi></div>
+        <button class="otp">TOTP</button>
+        <button class="fill"></button>
+      </li>
+    </template>
   </body>
 </html>

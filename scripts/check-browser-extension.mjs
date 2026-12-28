@@ -572,7 +572,7 @@ test("popup disambiguates vaults, withholds ambiguous selections and expires dis
   window.setInterval = () => 1;
   const vaults = ["a", "b"].map(c => ({ id: c.repeat(64), name: "Work", locked: false }));
   const entries = ["1", "2", "3"].map((c, i) => ({
-    id: c.repeat(64), vault: vaults[i % 2].id, username: "demo", title: "Test",
+    id: c.repeat(64), vault: vaults[i % 2].id, username: "demo", title: "Test", favorite: c.repeat(64), totp: i !== 1,
   }));
   window.chrome = {
     commands: { getAll: async () => [{ name: "fill-login", shortcut: "Ctrl+Shift+L" }] },
@@ -583,17 +583,156 @@ test("popup disambiguates vaults, withholds ambiguous selections and expires dis
   };
   await window.eval("(async () => {" + script + "})()");
   const get = id => window.document.getElementById(id);
-  await until(() => !get("account").disabled);
-  assert.equal(get("account").value, "");
-  assert.equal(get("account").options[1].disabled, true);
-  assert.equal(get("account").options[3].disabled, true);
-  assert.match(get("account").options[2].text, /demo.*Work.*bbbbbb/);
+  await until(() => get("account").children.length === 3);
+  const rows = get("account").children;
+  assert.equal(rows[0].querySelector(".star").hidden, true);
+  assert.equal(rows[2].querySelector(".star").hidden, true);
+  assert.equal(rows[1].querySelector(".star").hidden, false);
+  assert.equal(rows[1].querySelector(".otp").hidden, true);
+  assert.match(rows[1].textContent, /demo.*Work.*bbbbbb/);
   assert.equal(get("login").title, "Ctrl+Shift+L");
   assert.equal(get("totp").title, "shortcut_unset");
   expire();
   await until(() => !get("reload").hidden);
-  assert.equal(get("account").options.length, 0);
+  assert.equal(get("account").children.length, 0);
   assert.equal(get("vault").options.length, 0);
-  assert.equal(get("login").disabled, true);
+  assert.equal(get("vault-section").hidden, true);
   assert.equal(get("status").textContent, "list_expired");
+});
+
+test("site favorite is set only from a live grant, contains no labels, and scopes both shortcuts", async () => {
+  const app = await worker();
+  const page = { tabId: app.tab.id, windowId: app.tab.windowId, url: pageUrl };
+  const entry = { id: "c".repeat(64), vault: "d".repeat(64), favorite: "e".repeat(64),
+    username: "demo", title: "Work", totp: true };
+  const reply = { ok: true, vaults: [{ id: entry.vault, name: "Team", locked: false }], entries: [entry] };
+  const key = "vault:" + createHash("sha256").update(new URL(pageUrl).origin).digest("hex");
+  const set = () => app.send({ type: "favorite", ...page, vault: "", entry: entry.id, entryVault: entry.vault });
+  const denied = set();
+  (await until(() => app.requests[0])).port.onMessage.emit({ ...reply, entries: [] });
+  assert.equal((await denied).error, "stale");
+  assert.deepEqual(app.local, {});
+  const favorite = set();
+  const query = await until(() => app.requests[1]);
+  assert.equal(query.request.action, "vaults");
+  query.port.onMessage.emit(reply);
+  assert.equal((await favorite).favorite, entry.favorite);
+  assert.deepEqual(app.local, { [key]: { vault: entry.vault, favorite: entry.favorite } });
+  assert.deepEqual(app.injections, []);
+
+  for (const action of ["login", "totp"]) {
+    const index = app.requests.length;
+    app.chrome.commands.onCommand.emit("fill-" + action, app.tab);
+    const { request, port } = await until(() => app.requests[index]);
+    assert.deepEqual(request, { version: 1, token: sessionToken, action, origin: new URL(pageUrl).origin,
+      favorite: entry.favorite, vault: entry.vault });
+    port.onMessage.emit({ ok: false, error: "favorite_missing" });
+    assert.equal((await until(app.state, state => !state.pending)).status, "favorite_missing");
+    assert.equal(app.requests.length, index + 1);
+    assert.ok(app.injections.every(injection => injection.args.length === 3));
+  }
+
+  app.tab.url = "https://example.test/login";
+  app.chrome.commands.onCommand.emit("fill-login", app.tab);
+  const other = await until(() => app.requests[4]);
+  assert.equal(other.request.favorite, undefined);
+  assert.equal(other.request.vault, undefined);
+  other.port.onMessage.emit({ ok: false, error: "denied" });
+  await until(app.state, state => !state.pending);
+  app.tab.url = pageUrl;
+
+  const explicit = await app.send({ type: "fill", action: "login", ...page,
+    vault: entry.vault, entry: "f".repeat(64), entryVault: entry.vault });
+  assert.equal(explicit.accepted, true);
+  const once = await until(() => app.requests[5]);
+  assert.equal(once.request.entry, "f".repeat(64));
+  assert.equal(once.request.favorite, undefined);
+  once.port.onMessage.emit({ ok: false, error: "denied" });
+  await until(app.state, state => !state.pending);
+  assert.equal(app.local[key].favorite, entry.favorite);
+  const remove = app.send({ type: "favorite", ...page, vault: entry.vault });
+  (await until(() => app.requests[6])).port.onMessage.emit({ ...reply, entries: [] });
+  assert.equal((await remove).favorite, undefined);
+  assert.deepEqual(app.local, { [key]: entry.vault });
+});
+
+test("a damaged site preference blocks filling and leaves a way to reset it", async () => {
+  const app = await worker();
+  const page = { tabId: app.tab.id, windowId: app.tab.windowId, url: pageUrl };
+  const key = "vault:" + createHash("sha256").update(new URL(pageUrl).origin).digest("hex");
+  const vault = "a".repeat(64);
+  app.local[key] = { vault, favorite: "truncated" };
+  await app.fill("login", vault);
+  assert.equal((await until(app.state, state => !state.pending)).status, "favorite_missing");
+  assert.deepEqual(app.injections, []);
+  assert.deepEqual(app.requests, []);
+  const list = app.send({ type: "vaults", ...page, vault: "" });
+  const vaults = [{ id: vault, name: "Team", locked: false }];
+  (await until(() => app.requests[0])).port.onMessage.emit({ ok: true, vaults,
+    entries: [{ id: "c".repeat(64), title: "Work", username: "Demo", vault }] });
+  assert.deepEqual(await list, { vaults, entries: [], selected: "", invalidPreference: true });
+  const reset = app.send({ type: "selectVault", ...page, vault: "" });
+  (await until(() => app.requests[1])).port.onMessage.emit({ ok: true });
+  assert.equal((await reset).selected, "");
+  assert.deepEqual(app.local, {});
+});
+
+test("only explicit empty-list confirmation reports no matches", async () => {
+  const app = await worker();
+  for (const [reply, expected] of [
+    [{ ok: false, error: "denied", empty: true }, "denied"],
+    [{ ok: true }, "entries_ready"],
+    [{ ok: true, empty: true }, "no_matches"],
+  ]) {
+    const index = app.requests.length;
+    await app.fill("entries");
+    (await until(() => app.requests[index])).port.onMessage.emit(reply);
+    assert.equal((await until(app.state, state => !state.pending)).status, expected);
+  }
+  assert.deepEqual(app.injections, []);
+});
+
+test("vault reset removes a favorite only after revocation, navigation cancels a late star", async () => {
+  const app = await worker();
+  const page = { tabId: app.tab.id, windowId: app.tab.windowId, url: pageUrl };
+  const key = "vault:" + createHash("sha256").update(new URL(pageUrl).origin).digest("hex");
+  const vault = "a".repeat(64);
+  const entry = { id: "b".repeat(64), favorite: "c".repeat(64), vault, title: "Demo", username: "demo" };
+  const pref = { vault, favorite: "d".repeat(64) };
+  app.local[key] = pref;
+  const late = app.send({ type: "favorite", ...page, vault, entry: entry.id, entryVault: vault });
+  const query = await until(() => app.requests[0]);
+  app.chrome.tabs.onUpdated.emit(page.tabId, { status: "loading" });
+  query.port.onMessage.emit({ ok: true, entries: [entry], vaults: [{ id: vault, name: "Test", locked: false }] });
+  assert.ok((await late).error);
+  assert.deepEqual(app.local[key], pref);
+  const forget = app.send({ type: "selectVault", ...page, vault: "" });
+  const removal = await until(() => app.requests[1]);
+  assert.deepEqual(app.local[key], pref);
+  assert.equal(removal.request.action, "forget");
+  removal.port.onMessage.emit({ ok: true });
+  assert.equal((await forget).selected, "");
+  assert.deepEqual(app.local, {});
+});
+
+test("diagnostics are site-independent, distinguish connection failures and never initiate pairing", async () => {
+  for (const [paired, error, expected] of [
+    [false, "unpaired", "not_paired"], [true, "unpaired", "unpaired"], [true, null, "connected"],
+    [true, "desktop_offline", "desktop_offline"], [true, "pairing_storage", "pairing_storage"],
+    [true, "host_error", "host_error"], [true, "denied", "update_desktop"],
+  ]) {
+    const app = await worker({ paired });
+    const check = app.send({ type: "diagnose" });
+    const { request, port } = await until(() => app.requests[0]);
+    assert.equal(request.action, "check");
+    assert.deepEqual(Object.keys(request).sort(), ["action", "token", "version"]);
+    if (error === "host_error") {
+      app.chrome.runtime.lastError = { message: "private host details" };
+      port.onDisconnect.emit();
+    } else port.onMessage.emit(error ? { ok: false, error } : { ok: true });
+    assert.deepEqual(await check, { status: expected });
+    assert.equal((await app.state()).paired, paired && error !== "unpaired");
+    assert.deepEqual(app.injections, []);
+    assert.deepEqual(app.local, {});
+  }
 });

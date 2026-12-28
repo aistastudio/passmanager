@@ -47,7 +47,7 @@ Use **…** beside a vault to see its properties, change its encrypted name or r
 
 ## Chrome, Edge and Brave extension
 
-The 0.10 preview uses an unpacked [browser extension](extension). The desktop app opens your vault. Filling a form requires no cloud account, sync server or clipboard.
+The 0.11 preview uses an unpacked [browser extension](extension). The desktop app opens your vault. Filling a form requires no cloud account, sync server or clipboard.
 
 1. In Passmanager, choose **Settings → Browser access → Enable browser access** and close Settings.
 2. In your browser’s extensions manager, enable developer mode and choose **Load unpacked**. Select the `extension` folder containing `manifest.json`.
@@ -55,7 +55,9 @@ The 0.10 preview uses an unpacked [browser extension](extension). The desktop ap
 4. On an HTTPS login page, choose a vault under **Vault for this site** or keep **All unlocked vaults**. Click **Fill login and password**. Passmanager comes to the foreground. Check the origin, choose an entry and approve.
 5. For one-click fills, check **Don’t ask again until lock** when approving. One-time codes require separate permission.
 
-Passmanager remembers the vault for each site. Use **Choose entries to show** to share specific titles and usernames until lock. Choose **Add entry** to open the desktop editor with the current site, select a group and generate a password. Add other exact HTTPS sites to an entry when a service uses several domains.
+Passmanager remembers the vault for each site. Use **Choose entries** to share specific accounts until lock. Click **Fill** or **TOTP** beside an account. The star sets the default for this site and its keyboard shortcuts. The choice survives a restart. Fill permissions still expire on lock.
+
+Use **Check connection** to verify the desktop connection and pairing. Choose **Add entry** to open the desktop editor with the current site, select a group and generate a password. Add other exact HTTPS sites to an entry when a service uses several domains.
 
 Pairing normally ends on restart. On a trusted computer, opt in to keeping the browser paired. **Settings → Browser access** shows each browser, its last request and its permissions. Revoke a single permission or disconnect a browser there. Screen lock and sleep lock vaults and clear permissions. A saved pairing alone cannot unlock a vault.
 

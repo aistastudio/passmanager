@@ -105,7 +105,7 @@ async function openPopup(context) {
   async function click(id) {
     const [x, y] = await until(() => read(`(() => {
       const button = document.querySelector("#${id}:enabled");
-      if (!button) return;
+      if (!button || !button.checkVisibility()) return;
       const r = button.getBoundingClientRect();
       return [r.x + r.width / 2, r.y + r.height / 2];
     })()`));
@@ -157,24 +157,32 @@ async function main() {
     await until(() => popup.read('document.getElementById("pair-code").innerText.length === 6'));
     await until(() => popup.read('!!document.querySelector("#login:enabled")'));
     if (desktop) {
+      await popup.click("diagnose");
+      await until(() => popup.read('document.getElementById("status").textContent === chrome.i18n.getMessage("connected")'));
       await popup.click("entries");
-      await until(() => popup.read('document.getElementById("account").value.length === 64'));
-      assert.match(await popup.read('document.getElementById("account").selectedOptions[0].text'), /demo/);
+      await until(() => popup.read('document.querySelector("#account .title")?.textContent === "demo"'));
+      await popup.click("account .star");
+      await until(() => popup.read('!!document.querySelector("#account .starred")'));
+      const saved = await worker.evaluate(() => chrome.storage.local.get(null));
+      const [preference] = Object.values(saved);
+      assert.deepEqual(Object.keys(preference).sort(), ["favorite", "vault"]);
+      assert.match(preference.favorite, /^[0-9a-f]{64}$/);
+      assert.match(preference.vault, /^[0-9a-f]{64}$/);
     } else {
       // Emulate session storage loss on restart. The worker must recover the
       // trusted profile key, with no plaintext token in durable extension storage.
       await worker.evaluate(() => chrome.storage.session.clear());
     }
-    await popup.click("login");
+    await popup.click(desktop ? "account .fill" : "login");
     await page.waitForFunction(password => document.querySelector("[type=password]").value === password, desktop ? "example-password" : "fixture-only");
     assert.equal(await page.locator("[autocomplete=username]").inputValue(), "demo");
     assert.equal(await page.locator("[autocomplete=one-time-code]").inputValue(), "");
     await until(() => popup.read('document.getElementById("vault").value.length === 64'));
-    await popup.click("totp");
+    await popup.click(desktop ? "account .otp" : "totp");
     await page.waitForFunction(() => document.querySelector("[autocomplete=one-time-code]").value.length === 6);
     if (!desktop) assert.equal(await page.locator("[autocomplete=one-time-code]").inputValue(), "012345");
     await popup.click("forget");
-    await until(() => popup.read('document.getElementById("vault").value === "" && document.getElementById("forget").hidden'));
+    await until(() => popup.read('document.getElementById("vault").options.length > 1 && document.getElementById("vault").value === "" && document.getElementById("forget").hidden'));
     await popup.chooseWork();
     await until(() => popup.read('document.getElementById("vault").value.length === 64 && !document.getElementById("forget").hidden'));
     const preferences = await worker.evaluate(() => chrome.storage.local.get(null));

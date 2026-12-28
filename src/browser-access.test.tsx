@@ -333,3 +333,24 @@ test("создание из расширения открывает редакт
   await flush();
   expect(browserAccess.respond).toHaveBeenCalledExactlyOnceWith("login", expect.any(String), null, false);
 });
+
+test("явно указанный аккаунт выбран заранее, но не отправляется до подтверждения", async () => {
+  pending = { ...login, targeted: true };
+  render(<App />);
+  await flush();
+  expect(screen.getByRole<HTMLInputElement>("radio").checked).toBe(true);
+  expect(browserAccess.respond).not.toHaveBeenCalled();
+  click("Разрешить заполнение");
+  await flush();
+  expect(browserAccess.respond).toHaveBeenCalledExactlyOnceWith("login", "opaque", null, false);
+});
+
+test("пустой результат поиска по сайту сообщается только с согласия", async () => {
+  pending = { ...login, action: "entries", choices: [] };
+  render(<App />);
+  await flush();
+  expect(browserAccess.respond).not.toHaveBeenCalled();
+  click("Сообщить расширению");
+  await flush();
+  expect(browserAccess.respond).toHaveBeenCalledExactlyOnceWith("login", "[]", null, false);
+});

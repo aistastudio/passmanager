@@ -57,7 +57,7 @@ fn matches(entry: &Entry, origin: &str, action: Action) -> bool {
             .ok()
             .is_some_and(|uri| parse_totp(&uri).is_some()),
         Action::Create => true,
-        Action::Vaults | Action::Forget | Action::Pair => false,
+        Action::Vaults | Action::Check | Action::Forget | Action::Pair => false,
     }
 }
 
@@ -86,6 +86,7 @@ pub(crate) struct Fill {
 }
 
 pub(crate) struct GrantLabels {
+    pub totp: bool,
     pub vault: String,
     pub title: String,
     pub username: String,
@@ -103,6 +104,10 @@ impl Registry {
                 })
             })
             .collect()
+    }
+
+    pub(crate) fn browser_vault_open(&self, origin: &str, key: &str) -> bool {
+        self.vaults.iter().any(|v| v.open.is_some() && vault_ref(origin, v) == key)
     }
 
     pub(crate) fn browser_vault_id(&self, origin: &str, key: &str) -> Option<String> {
@@ -127,6 +132,7 @@ impl Registry {
         }
         let entry = active_entry(&vault.open.as_ref()?.db, entry).ok()?;
         matches(&entry, origin, action).then(|| GrantLabels {
+            totp: action == Action::Entries && matches(&entry, origin, Action::Totp),
             vault: vault.display_name().to_owned(),
             title: searchable_text(&entry, fields::TITLE)
                 .unwrap_or_default()
@@ -262,6 +268,7 @@ impl Registry {
                     .ok()?;
                 }
                 Action::Vaults
+                | Action::Check
                 | Action::Entries
                 | Action::Create
                 | Action::Forget

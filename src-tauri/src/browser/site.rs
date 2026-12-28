@@ -4,6 +4,22 @@ use super::*;
 use crate::vault::Registry;
 use serde_json::json;
 
+// The vault reference is already origin-scoped. The preference is stable
+// across KDBX edits, but cannot be used as a fill or metadata grant.
+fn preference(vault: &str, entry: keepass::db::EntryId) -> String {
+    crate::sync::sha256_hex(format!("browser-favorite-v1:{vault}:{}", entry.uuid()).as_bytes())
+}
+
+impl Request {
+    pub(super) fn accepts(&self, entry: keepass::db::EntryId) -> bool {
+        self.favorite.as_ref().is_none_or(|expected| {
+            self.vault
+                .as_deref()
+                .is_some_and(|vault| preference(vault, entry) == *expected)
+        })
+    }
+}
+
 impl Access {
     pub(super) fn site_entries(
         &self,
@@ -22,7 +38,14 @@ impl Access {
             let labels = registry.browser_grant_labels(
                 grant.request, origin, grant.action, grant.entry, &grant.handle, &grant.vault,
             )?;
-            Some(json!({"id":grant.handle,"vault":grant.vault,"title":labels.title,"username":labels.username}))
+            Some(json!({
+                "id": grant.handle,
+                "vault": grant.vault,
+                "title": labels.title,
+                "username": labels.username,
+                "favorite": preference(&grant.vault, grant.entry),
+                "totp": labels.totp,
+            }))
         }).collect()
     }
 
@@ -61,6 +84,11 @@ impl Access {
         };
         let choices =
             registry.browser_choices(request, origin, Action::Entries, req.vault.as_deref());
+        // An empty search is disclosed only after the user confirms it
+        // in desktop, never as part of the automatic vault listing.
+        if ids.is_empty() && choices.is_empty() {
+            return Zeroizing::new(br#"{"ok":true,"empty":true}"#.to_vec());
+        }
         if ids.is_empty()
             || ids.len() > 100
             || ids.len() != choices.iter().filter(|c| ids.contains(&c.id)).count()
