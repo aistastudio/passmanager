@@ -3,6 +3,7 @@ const assert = require("node:assert/strict");
 const { execFileSync, spawn, spawnSync } = require("node:child_process");
 const { createHash, createHmac } = require("node:crypto");
 const fs = require("node:fs/promises");
+const net = require("node:net");
 const os = require("node:os");
 const path = require("node:path");
 const { setTimeout: delay } = require("node:timers/promises");
@@ -152,12 +153,26 @@ async function readRegistration(profile) {
   return Promise.all(profile.registered.map(file => fs.readFile(file, "utf8")));
 }
 
+// WebView2 does not reliably write Chromium's DevToolsActivePort file.
+async function availablePort() {
+  const listener = net.createServer();
+  await new Promise((resolve, reject) => {
+    listener.once("error", reject);
+    listener.listen(0, "127.0.0.1", resolve);
+  });
+  const { port } = listener.address();
+  await new Promise(resolve => listener.close(resolve));
+  return port;
+}
+
 async function startDesktop(chromium, dir, root) {
   const env = { ...process.env };
+  let port;
   if (!mac) {
     // Limit the debugger to a temporary WebView2 profile and a dynamic loopback port.
     env.WEBVIEW2_USER_DATA_FOLDER = await fs.mkdtemp(path.join(root, "webview-"));
-    env.WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-address=127.0.0.1 --remote-debugging-port=0";
+    port = await availablePort();
+    env.WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-address=127.0.0.1 --remote-debugging-port=" + port;
     delete env.WEBVIEW2_PIPE_FOR_SCRIPT_DEBUGGER;
   }
   const child = spawn(appPath(dir), [], { env, stdio: ["ignore", "ignore", "inherit"] });
@@ -169,24 +184,27 @@ async function startDesktop(chromium, dir, root) {
   void result.catch(() => {});
   try {
     if (mac) return { child, result };
-    const portFiles = ["DevToolsActivePort", path.join("EBWebView", "DevToolsActivePort")]
-      .map(file => path.join(env.WEBVIEW2_USER_DATA_FOLDER, file));
-    const port = await Promise.race([
+    const endpoint = "http://127.0.0.1:" + port;
+    await Promise.race([
       until(async () => {
-        for (const file of portFiles) {
-          if (!await exists(file)) continue;
-          const port = /^(\d+)\r?\n/.exec(await fs.readFile(file, "utf8"))?.[1];
-          if (port) return port;
-        }
+        const response = await fetch(endpoint + "/json/version", {
+          signal: AbortSignal.timeout(1000), redirect: "error",
+        }).catch(() => null);
+        return response?.ok && (await response.json()).webSocketDebuggerUrl;
       }, "the desktop WebView2 debugger", 30000),
       result.then(({ code, signal }) => { throw Error("Desktop exited before startup: " + (code ?? signal)); }),
     ]);
-    const browser = await chromium.connectOverCDP("http://127.0.0.1:" + port, { timeout: 15000, noDefaults: true });
+    const browser = await chromium.connectOverCDP(endpoint, { timeout: 15000, noDefaults: true });
     const page = await until(() => browser.contexts().flatMap(c => c.pages())
       .find(p => /^https?:\/\/tauri\.localhost\//.test(p.url())), "the desktop window", 15000);
     page.setDefaultTimeout(15000);
     return { child, result, page };
   } catch (error) {
+    if (!mac) {
+      console.error("WebView2 profile created:", await exists(path.join(env.WEBVIEW2_USER_DATA_FOLDER, "EBWebView")));
+      const tasks = spawnSync("tasklist.exe", ["/FI", "IMAGENAME eq msedgewebview2.exe"], { encoding: "utf8", timeout: 5000 });
+      console.error("WebView2 runtime running:", tasks.stdout?.includes("msedgewebview2.exe"));
+    }
     child.kill();
     await result.catch(() => {});
     throw error;
