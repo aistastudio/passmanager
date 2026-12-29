@@ -463,6 +463,25 @@ test("returning from desktop approval focuses only the original window and reche
   }
 });
 
+test("a fill from a prior desktop session is rejected before page injection", async () => {
+  for (const valid of [true, false]) {
+    const app = await worker();
+    const fillSession = "b".repeat(64);
+    await app.fill();
+    (await until(() => app.requests[0])).port.onMessage.emit({ ok: true, ...fakeLogin, fillSession });
+    const { port, request } = await until(() => app.requests[1]);
+    assert.deepEqual(request, { version: 1, action: "check", token: sessionToken, fillSession });
+    assert.equal(app.injections.length, 1);
+    assert.equal((await app.state()).pending, true);
+    port.onMessage.emit(valid ? { ok: true, protocol: 1 } : { ok: false, error: "stale" });
+    const state = await until(app.state, current => !current.pending);
+    assert.equal(state.status, valid ? "filled" : "stale");
+    assert.equal(JSON.stringify(state).includes(fillSession), false);
+    assert.equal(app.injections.length, valid ? 2 : 1);
+    if (valid) assert.deepEqual(app.injections[1].args[3], fakeLogin);
+  }
+});
+
 test("keyboard commands probe the active tab and request only the visible login step", async () => {
   for (const part of ["username", "password"]) {
     const app = await worker();
@@ -720,6 +739,7 @@ test("diagnostics are site-independent, distinguish connection failures and neve
     [false, "unpaired", "not_paired"], [true, "unpaired", "unpaired"], [true, null, "connected"],
     [true, "desktop_offline", "desktop_offline"], [true, "pairing_storage", "pairing_storage"],
     [true, "host_error", "host_error"], [true, "denied", "update_desktop"],
+    [true, "session_changed", "session_changed"],
   ]) {
     const app = await worker({ paired });
     const check = app.send({ type: "diagnose" });
@@ -734,5 +754,59 @@ test("diagnostics are site-independent, distinguish connection failures and neve
     assert.equal((await app.state()).paired, paired && error !== "unpaired");
     assert.deepEqual(app.injections, []);
     assert.deepEqual(app.local, {});
+  }
+});
+
+test("connection compatibility is protocol-based and never forwards arbitrary reply fields", async () => {
+  for (const [metadata, expected] of [
+    [{ protocol: 1, desktopVersion: "0.12.3" }, { status: "connected", desktopVersion: "0.12.3" }],
+    [{ protocol: 2, desktopVersion: "1.0.0" }, { status: "update_extension", desktopVersion: "1.0.0" }],
+    [{ protocol: 1, desktopVersion: "untrusted label" }, { status: "update_desktop" }],
+    [{ protocol: "1", desktopVersion: "0.12.3" }, { status: "update_desktop" }],
+  ]) {
+    const app = await worker();
+    const check = app.send({ type: "diagnose" });
+    const { port } = await until(() => app.requests[0]);
+    port.onMessage.emit({ ok: true, ...metadata, token: sessionToken, vaults: ["secret"], session: "private" });
+    assert.deepEqual(await check, expected);
+    assert.equal((await app.state()).paired, true);
+    assert.deepEqual(app.injections, []);
+  }
+});
+
+test("practice tab can only request diagnostics and never sees the pairing or a real login", async () => {
+  const app = await worker();
+  const url = `chrome-extension://${extensionId}/test.html`;
+  app.chrome.runtime.getURL = name => `chrome-extension://${extensionId}/${name}`;
+  const tab = { id: extensionId, url, tab: { id: 8 }, frameId: 0 };
+  const emit = (type, sender = tab) => app.chrome.runtime.onMessage.emit(
+    { type, action: "login", url: pageUrl, windowId: 3, tabId: 8 }, sender, () => assert.fail("unexpected response"),
+  );
+  for (const type of ["pair", "state", "fill", "vaults", "selectVault", "favorite"]) emit(type);
+  emit("diagnose", { ...tab, frameId: 1 });
+  emit("diagnose", { ...tab, url: url + "?query" });
+  await setImmediate();
+  assert.equal(app.requests.length, 0);
+  const result = new Promise(resolve => app.chrome.runtime.onMessage.emit({ type: "diagnose" }, tab, resolve));
+  const { request, port } = await until(() => app.requests[0]);
+  assert.deepEqual(request, { action: "check", token: sessionToken, version: 1 });
+  port.onMessage.emit({ ok: true, username: "secret", password: "secret" });
+  assert.deepEqual(await result, { status: "connected" });
+  assert.equal(app.injections.length, 0);
+});
+
+test("practice form uses the same detector, blocks submission and keeps the HTTPS boundary", async () => {
+  const html = await readFile(new URL("../extension/test.html", import.meta.url), "utf8");
+  const url = `chrome-extension://${extensionId}/test.html`;
+  for (const target of [url, url + "?other", "http://example.test/test.html", url.replace(extensionId, "a".repeat(32))]) {
+    const practice = page(html, target);
+    if (target === url) {
+      const csp = practice.document.querySelector("meta[http-equiv]").content;
+      assert.match(csp, /form-action 'none'/);
+      assert.match(csp, /connect-src 'none'/);
+      assert.equal(practice.probe(), "ready");
+      assert.equal(practice.fill(), "filled");
+    } else assert.equal(practice.probe(), "no_form");
+    practice.dom.window.close();
   }
 });

@@ -1,5 +1,48 @@
 use super::*;
 
+#[test]
+fn installed_browser_fixture_has_matching_login_and_totp() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Browser fixture.kdbx");
+    let encoded = include_str!("../../../scripts/fixtures/installed-browser.base64");
+    let bytes = STANDARD
+        .decode(encoded.split_whitespace().collect::<String>())
+        .unwrap();
+    std::fs::write(&path, bytes).unwrap();
+    let mut registry = Registry::default();
+    let vault = registry.add(&path).unwrap();
+    assert!(
+        registry
+            .browser_choices(Uuid::new_v4(), SITE, Action::Login, None)
+            .is_empty()
+    );
+    let open = crate::vault::open_file(&path, "fixture-master-only").unwrap();
+    registry.install(&vault.id, open).unwrap();
+
+    for action in [Action::Login, Action::Totp] {
+        let request = Uuid::new_v4();
+        let choices = registry.browser_choices(request, SITE, action, None);
+        assert_eq!(choices.len(), 1);
+        assert_eq!(choices[0].title, "Browser fixture login");
+        assert_eq!(choices[0].username, "fixture-user");
+        let fill = registry
+            .browser_fill(request, SITE, action, &choices[0].id, None)
+            .unwrap();
+        let packet: Value = serde_json::from_slice(&fill.packet).unwrap();
+        assert_eq!(packet["ok"], true);
+        if action == Action::Login {
+            assert_eq!(packet["username"], "fixture-user");
+            assert_eq!(packet["password"], "fixture-login-only");
+        } else {
+            let code = packet["code"].as_str().unwrap();
+            assert_eq!(code.len(), 6);
+            assert!(code.bytes().all(|byte| byte.is_ascii_digit()));
+        }
+    }
+}
+
 #[tokio::test]
 async fn metadata_permission_is_independent_and_limits_the_next_picker() {
     let app = app();
@@ -187,12 +230,12 @@ fn approval_from_a_different_os_session_cannot_pair() {
     let app = app();
     let state = app.state::<AppState>();
     let mut access = state.browser.access();
+    let stale = state.os_session.active_epoch().unwrap().wrapping_sub(1);
     let (id, mut rx) = access
-        .begin(parse(&serde_json::to_vec(&pair()).unwrap()).unwrap())
+        .begin(parse(&serde_json::to_vec(&pair()).unwrap()).unwrap(), stale)
         .unwrap();
     access.respond(id, None, Some(code()), false).unwrap();
-    let stale = state.os_session.active_epoch().unwrap().wrapping_sub(1);
-    let response = access.finish(id, rx.try_recv().unwrap(), &state, stale);
+    let response = access.finish(id, rx.try_recv().unwrap(), &state, "");
     assert_eq!(
         serde_json::from_slice::<Value>(&response).unwrap()["error"],
         "denied"
@@ -229,7 +272,7 @@ async fn connection_check_discloses_no_site_or_vault_data_and_never_prompts() {
     connect(&app).await;
     assert_eq!(
         reply(send(&app, check.clone()).await).await,
-        json!({"ok":true})
+        json!({"ok":true,"protocol":1,"desktopVersion":env!("CARGO_PKG_VERSION")})
     );
     check["origin"] = json!(SITE);
     assert!(parse(&serde_json::to_vec(&check).unwrap()).is_none());

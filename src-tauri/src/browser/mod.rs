@@ -13,14 +13,14 @@ use crate::{
     AppState,
     vault::browser_access::{Choice, https_origin},
 };
-use pairing::{Client, Device, MAX_DEVICES, Pairings};
+use pairing::{Client, Device, MAX_DEVICES, PairError, Pairings};
 use registration::Registration;
 use serde::{Deserialize, Serialize};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 use uuid::Uuid;
@@ -65,6 +65,8 @@ struct Message<'a> {
     fill_after_create: bool,
     #[serde(default)]
     part: Option<LoginPart>,
+    #[serde(default, borrow, rename = "fillSession")]
+    fill_session: Option<&'a str>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
@@ -85,6 +87,7 @@ struct Request {
     client: Option<Client>,
     origin: Option<String>,
     vault: Option<String>,
+    fill_session: Option<String>,
 }
 
 fn parse(bytes: &[u8]) -> Option<Request> {
@@ -100,6 +103,13 @@ fn parse(bytes: &[u8]) -> Option<Request> {
         return None;
     }
     if (msg.fill_after_create && msg.action != Action::Create)
+        || msg.fill_session.is_some_and(|session| {
+            msg.action != Action::Check
+                || session.len() != 64
+                || !session
+                    .bytes()
+                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        })
         || (msg.picker
             && (msg.favorite.is_some()
                 || msg.entry.is_some()
@@ -154,6 +164,7 @@ fn parse(bytes: &[u8]) -> Option<Request> {
         client: msg.client,
         origin: msg.origin.map(str::to_owned),
         vault: msg.vault.map(str::to_owned),
+        fill_session: msg.fill_session.map(str::to_owned),
     })
 }
 
@@ -161,6 +172,7 @@ struct Pending {
     created: Option<(String, Uuid)>,
     id: Uuid,
     request: Request,
+    os_epoch: u64,
     deadline: Instant,
     wall_deadline: SystemTime,
     reply: Option<oneshot::Sender<Decision>>,
@@ -207,11 +219,21 @@ struct Access {
     repair: bool,
 }
 
-#[derive(Default)]
 pub(crate) struct Browser {
     access: Mutex<Access>,
+    invalidation: watch::Sender<Uuid>,
     // Serialize configuration changes without holding the request lock across I/O.
     lifecycle: tokio::sync::Mutex<()>,
+}
+
+impl Default for Browser {
+    fn default() -> Self {
+        Self {
+            access: Mutex::default(),
+            invalidation: watch::Sender::new(Uuid::new_v4()),
+            lifecycle: tokio::sync::Mutex::default(),
+        }
+    }
 }
 
 struct ListenerTask {
@@ -280,7 +302,7 @@ impl Browser {
     async fn stop(&self) {
         let listener = {
             let mut access = self.access();
-            access.cancel();
+            self.invalidate(&mut access);
             access.pairings.devices.clear();
             access.listener.take()
         };
@@ -291,7 +313,20 @@ impl Browser {
     }
 
     pub(crate) fn cancel(&self) {
-        self.access().cancel();
+        self.invalidate(&mut self.access());
+    }
+
+    pub(crate) fn cancel_for_lock<T>(&self, lock: impl FnOnce() -> T) -> T {
+        // Keep new requests behind the lock until the registry is sealed.
+        let mut access = self.access();
+        self.invalidate(&mut access);
+        lock()
+    }
+
+    fn invalidate(&self, access: &mut Access) {
+        access.pending = None;
+        access.grants.clear();
+        self.invalidation.send_replace(Uuid::new_v4());
     }
 
     pub(crate) fn flush_pairings(&self, state: &AppState) {
@@ -340,12 +375,7 @@ impl Access {
         }
     }
 
-    fn cancel(&mut self) {
-        self.pending = None;
-        self.grants.clear();
-    }
-
-    fn immediate(&mut self, req: &Request, state: &AppState) -> Option<Packet> {
+    fn immediate(&mut self, req: &Request, state: &AppState, marker: &str) -> Option<Packet> {
         if req.action == Action::Pair {
             return None;
         }
@@ -359,7 +389,21 @@ impl Access {
             }));
         }
         if req.action == Action::Check {
-            return Some(Zeroizing::new(br#"{"ok":true}"#.to_vec()));
+            if req
+                .fill_session
+                .as_deref()
+                .is_some_and(|session| session != marker)
+            {
+                return Some(failure("stale"));
+            }
+            return Some(Zeroizing::new(
+                serde_json::to_vec(&serde_json::json!({
+                    "ok": true,
+                    "desktopVersion": env!("CARGO_PKG_VERSION"),
+                    "protocol": 1,
+                }))
+                .unwrap(),
+            ));
         }
         self.pairings.used(&req.session, state.credentials());
         let origin = req.origin.as_deref()?;
@@ -428,6 +472,7 @@ impl Access {
             &grant.handle,
             Some(vault),
             req.part,
+            Some(marker),
         ) {
             return Some(fill.packet);
         }
@@ -435,7 +480,11 @@ impl Access {
         None
     }
 
-    fn begin(&mut self, req: Request) -> Result<(Uuid, oneshot::Receiver<Decision>), &'static str> {
+    fn begin(
+        &mut self,
+        req: Request,
+        os_epoch: u64,
+    ) -> Result<(Uuid, oneshot::Receiver<Decision>), &'static str> {
         if self.pending.is_some()
             || (req.action == Action::Pair
                 && self.pairings.devices.len() >= MAX_DEVICES
@@ -454,6 +503,7 @@ impl Access {
             created: None,
             id,
             request: req,
+            os_epoch,
             deadline: Instant::now() + lifetime,
             wall_deadline: SystemTime::now() + lifetime,
             reply: Some(reply),
@@ -498,12 +548,12 @@ impl Access {
         reply.send(decision).map_err(|_| ())
     }
 
-    fn finish(&mut self, id: Uuid, decision: Decision, state: &AppState, os_epoch: u64) -> Packet {
+    fn finish(&mut self, id: Uuid, decision: Decision, state: &AppState, marker: &str) -> Packet {
         if !self.pending.as_ref().is_some_and(|p| p.id == id) {
             return failure("denied");
         }
         let pending = self.pending.take().unwrap();
-        if state.os_session.check(os_epoch).is_err() {
+        if state.os_session.check(pending.os_epoch).is_err() {
             return failure("denied");
         }
         if pending.remaining().is_none() {
@@ -513,11 +563,19 @@ impl Access {
         match decision {
             Decision::Pair(remember) if req.action == Action::Pair => {
                 self.grants.retain(|g| g.session != req.session);
-                let Ok(persistent) =
-                    self.pairings
-                        .pair(&req.session, req.client, remember, state.credentials())
-                else {
-                    return failure("pairing_storage");
+                let persistent = match self.pairings.pair(
+                    &req.session,
+                    req.client,
+                    remember,
+                    state.credentials(),
+                    || {
+                        pending.remaining().is_some()
+                            && state.os_session.check(pending.os_epoch).is_ok()
+                    },
+                ) {
+                    Ok(persistent) => persistent,
+                    Err(PairError::Cancelled) => return failure("denied"),
+                    Err(PairError::Storage) => return failure("pairing_storage"),
                 };
                 if req.client.is_some() {
                     Zeroizing::new(
@@ -560,7 +618,7 @@ impl Access {
                 {
                     return failure("denied");
                 }
-                Self::created(req, id, &registry, entry)
+                Self::created(req, id, &registry, entry, marker)
             }
             Decision::Fill(handle, remember)
                 if self.pairings.devices.contains_key(&req.session) =>
@@ -577,6 +635,7 @@ impl Access {
                     &handle,
                     req.vault.as_deref(),
                     req.part,
+                    Some(marker),
                 ) else {
                     return failure("denied");
                 };
@@ -626,14 +685,59 @@ fn notify<R: Runtime>(app: &AppHandle<R>) {
     let _ = app.emit_to("main", "browser-request", ());
 }
 
+struct Connection {
+    os_epoch: Option<u64>,
+    os_invalidation: watch::Receiver<u64>,
+    browser_session: Uuid,
+    browser_invalidation: watch::Receiver<Uuid>,
+}
+
+impl Connection {
+    fn new(state: &AppState) -> Self {
+        let (os_epoch, os_invalidation) = state.os_session.subscribe();
+        let browser_invalidation = state.browser.invalidation.subscribe();
+        let browser_session = *browser_invalidation.borrow();
+        Self {
+            os_epoch,
+            os_invalidation,
+            browser_session,
+            browser_invalidation,
+        }
+    }
+
+    fn is_active(&self, state: &AppState) -> bool {
+        self.os_epoch
+            .is_some_and(|epoch| state.os_session.check(epoch).is_ok())
+            && *self.browser_invalidation.borrow() == self.browser_session
+    }
+
+    async fn cancelled(&mut self) {
+        tokio::select! {
+            _ = self.os_invalidation.changed() => {},
+            _ = self.browser_invalidation.wait_for(|session| *session != self.browser_session) => {},
+        }
+    }
+}
+
 async fn process<R: Runtime>(
     app: &AppHandle<R>,
     stream: &mut (impl AsyncRead + Unpin),
     epoch: u64,
-    os_epoch: u64,
+    connection: &mut Connection,
     request: Request,
 ) -> Packet {
     let state = app.state::<AppState>();
+    let Some(os_epoch) = connection.os_epoch else {
+        return failure("denied");
+    };
+    // Let the extension recognize an already-delivered reply after lock or restart.
+    let marker = crate::sync::sha256_hex(
+        format!(
+            "{}:{os_epoch}:{}",
+            connection.browser_session, request.session
+        )
+        .as_bytes(),
+    );
     let pairing = request.action == Action::Pair;
     let lifetime = if request.action == Action::Create {
         Duration::from_secs(180)
@@ -642,27 +746,30 @@ async fn process<R: Runtime>(
     };
     let (id, decision) = {
         let mut access = state.browser.access();
-        if state.os_session.check(os_epoch).is_err() {
+        if !connection.is_active(&state) {
             return failure("denied");
         }
         if access.listener.is_none() || epoch != access.epoch {
             return failure("disabled");
         }
-        if let Some(reply) = access.immediate(&request, &state) {
-            let authenticated = access.pairings.devices.contains_key(&request.session);
+        if let Some(reply) = access.immediate(&request, &state, &marker) {
+            let authenticated = request.action != Action::Check
+                && access.pairings.devices.contains_key(&request.session);
             drop(access);
             if authenticated {
                 notify(app);
             }
             return reply;
         }
-        match access.begin(request) {
+        match access.begin(request, os_epoch) {
             Ok(pair) => pair,
             Err(error) => return failure(error),
         }
     };
     notify(app);
-    if let Some(window) = app.get_webview_window("main") {
+    if connection.is_active(&state)
+        && let Some(window) = app.get_webview_window("main")
+    {
         // Taking focus closes the browser popup that displays the pairing code.
         if pairing {
             let _ = window.request_user_attention(Some(tauri::UserAttentionType::Informational));
@@ -680,44 +787,60 @@ async fn process<R: Runtime>(
     // A disconnected extension must not leave an actionable prompt behind.
     let answer = tokio::select! {
         biased;
+        _ = connection.cancelled() => Decision::Deny,
         _ = stream.read_u8() => Decision::Deny,
         result = timeout(lifetime, decision) => result.ok().and_then(Result::ok).unwrap_or(Decision::Deny),
     };
-    let reply = state.browser.access().finish(id, answer, &state, os_epoch);
+    let reply = state.browser.access().finish(id, answer, &state, &marker);
     notify(app);
     reply
 }
 
-async fn serve<R: Runtime>(
+fn serve<R: Runtime>(
     app: AppHandle<R>,
     mut stream: impl AsyncRead + AsyncWrite + Unpin,
     epoch: u64,
-) {
-    // Bind even a partially read request to the current OS session. A complete
-    // lock / unlock between reads must invalidate an old approval.
-    let os_epoch = app.state::<AppState>().os_session.active_epoch().ok();
-    let Ok(Ok(bytes)) = timeout(
-        Duration::from_secs(2),
-        host::receive(&mut stream, host::MAX_REQUEST),
-    )
-    .await
-    else {
-        return;
-    };
-    let request = parse(&bytes);
-    drop(bytes);
-    let response = match (request, os_epoch) {
-        (Some(request), Some(session)) => process(&app, &mut stream, epoch, session, request).await,
-        _ => failure("denied"),
-    };
-    let response = if !os_epoch
-        .is_some_and(|session| app.state::<AppState>().os_session.check(session).is_ok())
-    {
-        failure("denied")
-    } else {
-        response
-    };
-    let _ = timeout(Duration::from_secs(2), host::send(&mut stream, &response)).await;
+) -> impl Future<Output = ()> {
+    // Capture the session at accept time, including connections queued before
+    // the task's first poll and clients still writing the first frame.
+    let mut connection = Connection::new(&app.state::<AppState>());
+    async move {
+        let receive = timeout(
+            Duration::from_secs(2),
+            host::receive(&mut stream, host::MAX_REQUEST),
+        );
+        let bytes = tokio::select! {
+            biased;
+            _ = connection.cancelled() => return,
+            result = receive => match result { Ok(Ok(bytes)) => bytes, _ => return },
+        };
+        let request = parse(&bytes);
+        drop(bytes);
+        let diagnostic = request
+            .as_ref()
+            .is_some_and(|r| r.action == Action::Check && r.fill_session.is_none());
+        let response = match request {
+            Some(request) => process(&app, &mut stream, epoch, &mut connection, request).await,
+            None => failure("denied"),
+        };
+        let time_limit = Duration::from_secs(2);
+        if !connection.is_active(&app.state::<AppState>()) {
+            let error = if diagnostic {
+                "session_changed"
+            } else {
+                "denied"
+            };
+            let _ = timeout(time_limit, host::send(&mut stream, &failure(error))).await;
+            return;
+        }
+        // A pipe may accept the frame only partially. On cancellation drop
+        // the connection so the native host cannot read a complete old reply.
+        tokio::select! {
+            biased;
+            _ = connection.cancelled() => {},
+            _ = timeout(time_limit, host::send(&mut stream, &response)) => {},
+        }
+    }
 }
 
 fn listen<R: Runtime>(
@@ -805,6 +928,43 @@ pub(crate) fn browser_status(state: State<'_, AppState>) -> Status {
     state.browser.access().status(&state)
 }
 
+// Only the explicit retry button may request Keychain interaction. Never hold
+// the browser lock or delay OS session sealing while a system prompt is open.
+#[tauri::command]
+pub(crate) async fn browser_retry_pairings<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+) -> Result<Status, ()> {
+    let connection = Connection::new(&state);
+    let revision = {
+        let access = state.browser.access();
+        if access.listener.is_none() || !connection.is_active(&state) {
+            return Err(());
+        }
+        access.pairings.retry_revision()?
+    };
+    let store = state.credentials.clone();
+    let value = tauri::async_runtime::spawn_blocking(move || {
+        store.get(
+            pairing::STORE_KEY,
+            crate::sync::credentials::Interaction::UserInitiated,
+        )
+    })
+    .await
+    .map_err(|_| ())?
+    .map_err(|_| ())?
+    .ok_or(())?;
+    let mut access = state.browser.access();
+    if access.listener.is_none() || !connection.is_active(&state) {
+        return Err(());
+    }
+    access.pairings.finish_retry(revision, &value)?;
+    let status = access.status(&state);
+    drop(access);
+    notify(&app);
+    Ok(status)
+}
+
 #[tauri::command]
 pub(crate) async fn browser_enable<R: Runtime>(
     app: AppHandle<R>,
@@ -825,9 +985,8 @@ pub(crate) async fn browser_enable<R: Runtime>(
     let mut access = state.browser.access();
     let failed = result.is_err() && access.listener.is_none();
     access.repair = failed && enabled && access.repair;
-    access.cleanup = failed
-        && !access.repair
-        && (registration::needs_cleanup() || access.pairings.unavailable);
+    access.cleanup =
+        failed && !access.repair && (registration::needs_cleanup() || access.pairings.unavailable);
     let status = access.status(&state);
     drop(access);
     notify(&app);
@@ -840,7 +999,7 @@ pub(crate) fn browser_revoke<R: Runtime>(
     state: State<'_, AppState>,
 ) -> Result<Status, ()> {
     let mut access = state.browser.access();
-    access.cancel();
+    state.browser.invalidate(&mut access);
     let result = access.pairings.clear(state.credentials());
     let status = access.status(&state);
     drop(access);
@@ -910,6 +1069,7 @@ pub(crate) fn browser_revoke_grant<R: Runtime>(
 pub(crate) fn browser_pending(state: State<'_, AppState>) -> Option<Prompt> {
     let access = state.browser.access();
     let pending = access.pending.as_ref()?;
+    state.os_session.check(pending.os_epoch).ok()?;
     pending.reply.as_ref()?;
     let request = &pending.request;
     let (choices, vault_id) = if let Some(origin) = &request.origin {
@@ -933,6 +1093,7 @@ pub(crate) fn browser_pending(state: State<'_, AppState>) -> Option<Prompt> {
         (vec![], None)
     };
     let remaining = pending.remaining()?;
+    state.os_session.check(pending.os_epoch).ok()?;
     Some(Prompt {
         id: pending.id,
         seconds_left: remaining.as_secs() + 1,
@@ -955,5 +1116,8 @@ pub(crate) fn browser_respond(
     code: Option<String>,
     remember: bool,
 ) -> Result<(), ()> {
-    state.browser.access().respond(id, choice, code, remember)
+    let mut access = state.browser.access();
+    let pending = access.pending.as_ref().ok_or(())?;
+    state.os_session.check(pending.os_epoch).map_err(|_| ())?;
+    access.respond(id, choice, code, remember)
 }

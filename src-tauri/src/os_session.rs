@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
+use tokio::sync::watch;
 use uuid::Uuid;
 use zeroize::Zeroize;
 
@@ -24,7 +25,7 @@ const EDITOR_HANDOFF: Duration = Duration::from_millis(150);
 #[repr(u8)]
 enum Source {
     Screen = 1,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows", test))]
     Session = 2,
     Sleep = 4,
 }
@@ -79,6 +80,7 @@ impl Transition {
 pub(crate) struct SessionLock {
     transition: Mutex<Transition>,
     sealing: Mutex<()>,
+    invalidation: watch::Sender<u64>,
 }
 
 impl SessionLock {
@@ -108,6 +110,12 @@ impl SessionLock {
         Ok(())
     }
 
+    pub(crate) fn subscribe(&self) -> (Option<u64>, watch::Receiver<u64>) {
+        let transition = self.transition.lock().unwrap_or_else(|e| e.into_inner());
+        let epoch = (!transition.status.blocked).then_some(transition.status.epoch);
+        (epoch, self.invalidation.subscribe())
+    }
+
     fn observe(&self, source: Source, inactive: bool) -> (Status, bool) {
         let mut transition = self.transition.lock().unwrap_or_else(|e| e.into_inner());
         let was_active = transition.sources == 0;
@@ -128,6 +136,9 @@ impl SessionLock {
             transition.awaiting_webview = true;
         }
         transition.update();
+        if started {
+            self.invalidation.send_replace(transition.status.epoch);
+        }
         (transition.status, started)
     }
 
@@ -250,12 +261,11 @@ fn observe<R: Runtime>(app: &AppHandle<R>, source: Source, inactive: bool) {
     if started {
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
-            // Cancel prompts immediately, without blocking the native event thread.
+            // Cancel biometrics without blocking the native event thread.
             let handle = app.clone();
             tauri::async_runtime::spawn_blocking(move || {
                 let state = handle.state::<AppState>();
                 if state.os_session.status().epoch == status.epoch && state.os_session.blocked() {
-                    state.browser.cancel();
                     state.cancel_biometric(None);
                 }
             });
@@ -268,6 +278,11 @@ fn observe<R: Runtime>(app: &AppHandle<R>, source: Source, inactive: bool) {
             });
         });
     }
+}
+
+#[cfg(test)]
+pub(crate) fn simulate_screen_lock<R: Runtime>(app: &AppHandle<R>, locked: bool) {
+    observe(app, Source::Screen, locked);
 }
 
 pub(crate) fn install<R: Runtime>(app: &AppHandle<R>) {
@@ -334,6 +349,19 @@ mod tests {
         assert!(session.complete(wake.epoch, true).needs_ack);
         assert!(!session.acknowledge(wake.epoch).blocked);
         assert!(session.check(epoch).is_err());
+    }
+
+    #[test]
+    fn reconnect_does_not_clear_a_screen_lock() {
+        let session = SessionLock::default();
+        let (disconnected, started) = session.observe(Source::Session, true);
+        assert!(started && disconnected.blocked);
+        assert!(!session.observe(Source::Screen, true).1);
+        assert!(session.complete(disconnected.epoch, true).blocked);
+        let (reconnected, started) = session.observe(Source::Session, false);
+        assert!(!started && reconnected.blocked && !reconnected.needs_ack);
+        assert!(session.observe(Source::Screen, false).0.needs_ack);
+        assert!(!session.acknowledge(disconnected.epoch).blocked);
     }
 
     #[test]

@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tauri::test::{MockRuntime, mock_builder, mock_context, noop_assets};
-use tokio::io::DuplexStream;
+use tokio::io::{AsyncWriteExt, DuplexStream};
 
 const SITE: &str = "https://example.test";
 const TOKEN: &str = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
@@ -156,8 +156,20 @@ async fn requires_pairing_and_one_approval_for_one_fill() {
         .is_err()
     );
     browser_respond(app.state(), p.id, Some(selected.clone()), None, false).unwrap();
+    let mut filled = reply(client).await;
     assert_eq!(
-        reply(client).await,
+        filled
+            .as_object_mut()
+            .unwrap()
+            .remove("fillSession")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .len(),
+        64
+    );
+    assert_eq!(
+        filled,
         json!({"ok":true,"username":"demo","password":"example-password","vault":app.state::<AppState>().registry().browser_vaults(SITE)[0]["id"]})
     );
     let client = send(&app, login()).await;
@@ -200,6 +212,131 @@ async fn locking_cancellation_and_revocation_invalidate_pending_requests() {
 }
 
 #[tokio::test]
+async fn os_lock_immediately_cancels_pending_and_partial_browser_messages() {
+    let app = app();
+    connect(&app).await;
+    let inflight = send(&app, login()).await;
+    let old = prompt(&app).await;
+
+    let (mut client, server) = tokio::io::duplex(8192);
+    let pending_read = serve(app.handle().clone(), server, 0);
+    let (mut waiting_client, waiting_server) = tokio::io::duplex(8192);
+    tokio::spawn(serve(app.handle().clone(), waiting_server, 0));
+    client.write_all(&[1, 0]).await.unwrap();
+
+    crate::os_session::simulate_screen_lock(app.handle(), true);
+    assert!(browser_pending(app.state()).is_none());
+    assert!(
+        browser_respond(
+            app.state(),
+            old.id,
+            Some(old.choices[0].id.clone()),
+            None,
+            true
+        )
+        .is_err()
+    );
+    assert_eq!(reply(inflight).await["error"], "denied");
+    let diagnostic = json!({"version":1,"token":TOKEN,"action":"check"});
+    assert_eq!(
+        reply(send(&app, diagnostic).await).await["error"],
+        "session_changed"
+    );
+    assert!(
+        timeout(
+            Duration::from_secs(1),
+            host::receive(&mut waiting_client, 8192)
+        )
+        .await
+        .unwrap()
+        .is_err()
+    );
+
+    crate::os_session::simulate_screen_lock(app.handle(), false);
+    pending_read.await;
+    assert!(host::receive(&mut client, 8192).await.is_err());
+}
+
+#[tokio::test]
+async fn lock_cancels_a_secret_reply_while_the_client_is_reading_it() {
+    let app = app();
+    connect(&app).await;
+    let (mut client, server) = tokio::io::duplex(4);
+    tokio::spawn(serve(app.handle().clone(), server, 0));
+    host::send(&mut client, &serde_json::to_vec(&login()).unwrap())
+        .await
+        .unwrap();
+    let pending = prompt(&app).await;
+    browser_respond(
+        app.state(),
+        pending.id,
+        Some(pending.choices[0].id.clone()),
+        None,
+        true,
+    )
+    .unwrap();
+    let mut prefix = [0; 4];
+    timeout(Duration::from_secs(1), client.read_exact(&mut prefix))
+        .await
+        .unwrap()
+        .unwrap();
+
+    crate::os_session::simulate_screen_lock(app.handle(), true);
+    let mut packet = vec![0; u32::from_ne_bytes(prefix) as usize];
+    let result = timeout(Duration::from_secs(1), client.read_exact(&mut packet))
+        .await
+        .unwrap();
+    assert_eq!(
+        result.unwrap_err().kind(),
+        std::io::ErrorKind::UnexpectedEof
+    );
+}
+
+#[tokio::test]
+async fn fill_session_check_rejects_old_replies_and_preserves_pairing() {
+    let app = app();
+    connect(&app).await;
+    let fill = approve_and_remember(&app, login()).await;
+    let check =
+        json!({"version":1,"token":TOKEN,"action":"check","fillSession":fill["fillSession"]});
+    assert_eq!(reply(send(&app, check.clone()).await).await["ok"], true);
+
+    let state = app.state::<AppState>();
+    state.browser.cancel();
+    assert_eq!(reply(send(&app, check).await).await["error"], "stale");
+    assert!(browser_pending(app.state()).is_none());
+
+    let fill = approve_and_remember(&app, login()).await;
+    let mut check =
+        json!({"version":1,"token":TOKEN,"action":"check","fillSession":fill["fillSession"]});
+    crate::os_session::simulate_screen_lock(app.handle(), true);
+    assert_eq!(
+        reply(send(&app, check.clone()).await).await["error"],
+        "denied"
+    );
+    crate::os_session::simulate_screen_lock(app.handle(), false);
+    timeout(Duration::from_secs(2), async {
+        loop {
+            let status = crate::os_session::os_session_status(app.state(), None);
+            let status = serde_json::to_value(status).unwrap();
+            if status["needsAck"] == true {
+                crate::os_session::os_session_status(app.state(), status["epoch"].as_u64());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        reply(send(&app, check.clone()).await).await["error"],
+        "stale"
+    );
+    check.as_object_mut().unwrap().remove("fillSession");
+    assert_eq!(reply(send(&app, check).await).await["ok"], true);
+}
+
+#[tokio::test]
 async fn disconnected_or_expired_prompts_cannot_be_approved() {
     let app = app();
     let client = send(&app, pair()).await;
@@ -236,7 +373,7 @@ async fn reconnecting_a_paired_session_does_not_consume_a_slot() {
     for i in 0..15 {
         access
             .pairings
-            .pair(&i.to_string(), None, false, state.credentials())
+            .pair(&i.to_string(), None, false, state.credentials(), || true)
             .unwrap();
     }
     drop(access);
@@ -450,13 +587,18 @@ mod site_tests;
 struct RecordingStore {
     values: MemoryStore,
     reads: AtomicUsize,
+    prompts: AtomicUsize,
     writes: AtomicUsize,
     blocked: AtomicBool,
 }
 
 impl CredentialStore for RecordingStore {
     fn get(&self, key: &str, interaction: Interaction) -> AppResult<Option<String>> {
-        assert!(interaction == Interaction::SilentIfIdle);
+        if interaction == Interaction::UserInitiated {
+            self.prompts.fetch_add(1, Ordering::Relaxed);
+        } else {
+            assert!(interaction == Interaction::SilentIfIdle);
+        }
         self.reads.fetch_add(1, Ordering::Relaxed);
         if self.blocked.load(Ordering::Relaxed) {
             return Err(AppError::internal("Unavailable"));
@@ -674,4 +816,48 @@ async fn inaccessible_persistence_never_approves_or_restores_unverified_pairings
         reply(send(&reopened, login()).await).await["error"],
         "unpaired"
     );
+}
+
+#[tokio::test]
+async fn only_explicit_retry_may_prompt_for_a_saved_browser_after_upgrade() {
+    let directory = tempfile::tempdir().unwrap();
+    let storage = Arc::new(RecordingStore::default());
+    let app = app_with_credentials(storage.clone());
+    configure_and_restore(&app, directory.path());
+    assert_eq!(
+        pair_client(&app, TOKEN, Some("Chrome"), true).await["persistent"],
+        true
+    );
+    let device = browser_status(app.state()).devices[0].id;
+
+    storage.blocked.store(true, Ordering::Relaxed);
+    let reopened = app_with_credentials(storage.clone());
+    configure_and_restore(&reopened, directory.path());
+    assert!(browser_status(reopened.state()).storage_unavailable);
+    assert_eq!(
+        reply(send(&reopened, login()).await).await["error"],
+        "pairing_storage"
+    );
+    assert_eq!(storage.prompts.load(Ordering::Relaxed), 0);
+    assert!(
+        browser_retry_pairings(reopened.handle().clone(), reopened.state())
+            .await
+            .is_err()
+    );
+    assert_eq!(storage.prompts.load(Ordering::Relaxed), 1);
+    assert_eq!(browser_status(reopened.state()).paired, 0);
+
+    storage.blocked.store(false, Ordering::Relaxed);
+    let status = browser_retry_pairings(reopened.handle().clone(), reopened.state())
+        .await
+        .unwrap();
+    assert_eq!(status.devices[0].id, device);
+    assert!(!status.storage_unavailable);
+    assert!(status.grants.is_empty());
+    assert!(
+        browser_retry_pairings(reopened.handle().clone(), reopened.state())
+            .await
+            .is_err()
+    );
+    assert_eq!(storage.prompts.load(Ordering::Relaxed), 2);
 }

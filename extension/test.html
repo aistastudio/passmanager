@@ -1,0 +1,27 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Passmanager</title>
+    <link rel="stylesheet" href="popup.css">
+    <link rel="stylesheet" href="test.css">
+    <script type="module" src="test.js"></script>
+  </head>
+  <body>
+    <main>
+      <header><img src="icon-32.png" width="24" height="24" alt=""><strong>Passmanager</strong></header>
+      <h1 data-i18n="test_fill"></h1>
+      <p data-i18n="test_intro"></p>
+      <form method="post" autocomplete="off">
+        <label for="username" data-i18n="test_username"></label>
+        <input id="username" type="email" autocomplete="username" tabindex="-1">
+        <label for="password" data-i18n="test_password"></label>
+        <input id="password" type="password" autocomplete="current-password" tabindex="-1">
+      </form>
+      <button id="run" class="primary" data-i18n="test_run"></button>
+      <p role="status" id="status"></p>
+    </main>
+  </body>
+</html>

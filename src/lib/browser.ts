@@ -23,6 +23,7 @@ export const browserAccess = {
   available: () => typeof window !== "undefined" && "__TAURI_INTERNALS__" in window,
   status: () => invoke<BrowserStatus>("browser_status"),
   enable: (enabled: boolean) => invoke<BrowserStatus>("browser_enable", { enabled }),
+  retryPairings: () => invoke<BrowserStatus>("browser_retry_pairings"),
   revoke: () => invoke<BrowserStatus>("browser_revoke"),
   revokeDevice: (id: string) => invoke<BrowserStatus>("browser_revoke_device", { id }),
   revokeGrant: (id: string) => invoke<BrowserStatus>("browser_revoke_grant", { id }),
@@ -33,6 +34,18 @@ export const browserAccess = {
 };
 
 export const browserText = translator({
+  "2 из 3 · Подключите браузер по желанию": "2 of 3 · Connect a browser (optional)",
+  "3 из 3 · Проверьте автозаполнение": "3 of 3 · Test autofill",
+  "Как подключить расширение": "How to connect the extension",
+  "Откройте релизы Passmanager": "Open Passmanager releases",
+  " и распакуйте ZIP расширения Chromium в постоянную папку.": " and extract the Chromium extension ZIP to a permanent folder.",
+  "В разделе расширений Chrome, Edge или Brave включите режим разработчика, нажмите «Загрузить распакованное расширение» и выберите папку с manifest.json.": "In Chrome, Edge or Brave, open Extensions, turn on Developer mode, click “Load unpacked” and select the folder containing manifest.json.",
+  "Включите доступ ниже и закройте настройки, чтобы увидеть запрос.": "Enable browser access below and close Settings to see the request.",
+  "Откройте расширение Passmanager, нажмите «Подключить Passmanager» и введите код в приложении через «Просмотреть запрос».": "Open the Passmanager extension and click “Connect to Passmanager”. In the app, click “Review request” and enter the code.",
+  "В расширении нажмите «Проверить связь», затем «Проверить автозаполнение». Для теста используются вымышленные данные.": "In the extension, click “Check connection”, then “Test autofill”. The test uses fictional credentials.",
+  "Готово": "Done",
+  "Пропустить": "Skip",
+  "Скрыть подсказку": "Dismiss guide",
   "Доступ из браузера": "Browser access",
   "Локальная связь с расширением Passmanager для Chrome, Edge и Brave. Связанное расширение видит названия баз и состояние блокировки.":
     "Connects the Passmanager extension for Chrome, Edge and Brave to this app on your computer. The paired extension can see vault names and lock status.",
@@ -50,7 +63,7 @@ export const browserText = translator({
   "Загружаем настройки доступа…": "Loading browser access settings…",
   "Не удалось загрузить настройки доступа из браузера.": "Could not load browser access settings.",
   "Не удалось изменить доступ из браузера.": "Could not change browser access.",
-  "Хранилище ключей недоступно. Проверьте сохранённые связи после разблокировки системы.": "Key storage unavailable. Check saved pairings after unlocking your system.",
+  "Хранилище ключей недоступно. При повторном подключении система может запросить доступ к сохранённым связям.": "Key storage unavailable. Retrying may prompt you for access to saved pairings.",
   "До перезапуска": "Session only",
   "Повторить подключение": "Retry connection",
   "Постоянная связь": "Persistent pairing",

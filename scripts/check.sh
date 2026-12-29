@@ -6,8 +6,8 @@ cd "$(dirname "$0")/.."
 pnpm build
 pnpm --dir admin build
 pnpm build:web
-pnpm test
-node --test scripts/check-browser-extension.mjs
+pnpm exec vitest run --maxWorkers="${VITEST_MAX_WORKERS:-4}"
+node --test scripts/check-browser-extension.mjs scripts/check-preview-release.mjs
 if [ "$(uname -s)" = Darwin ]; then
     # Только временные программные ключи. Без диалогов Touch ID и доступа к личным базам.
     mkdir -p src-tauri/target/tests

@@ -1,4 +1,4 @@
-const message = key => chrome.i18n.getMessage(key);
+const message = (key, values) => chrome.i18n.getMessage(key, values);
 const get = id => document.getElementById(id);
 const account = get("account");
 const vault = get("vault");
@@ -139,13 +139,15 @@ function populate(result) {
   expiry = setTimeout(expireMetadata, 15_000);
 }
 
-const issues = new Set(["host_error", "desktop_offline", "unavailable", "disabled", "pairing_storage",
-  "unpaired", "stale", "favorite_missing", "denied", "expired", "no_form", "update_desktop", "pair_storage_error"]);
+const issues = new Set(["session_changed", "host_error", "desktop_offline", "unavailable", "disabled", "pairing_storage",
+  "unpaired", "stale", "favorite_missing", "denied", "expired", "no_form", "update_desktop", "update_extension", "pair_storage_error"]);
 
 function render(state) {
   lastState = state;
   if ((!state.paired || state.pending) && ready) clearMetadata();
   const busy = sending || state.pending;
+  get("test-fill").hidden = !state.paired || !!busy || !!error;
+  get("versions").hidden = !state.paired || !["connected", "update_extension"].includes(notice) || !!state.pending;
   diagnose.disabled = connect.disabled = reload.disabled = !!busy;
   get("vault-section").hidden = !ready || !state.paired || !page;
   const code = /^[0-9A-F]{6}$/.test(state.pairCode) ? state.pairCode : "";
@@ -208,6 +210,12 @@ async function send(request, state = lastState) {
     if (result?.error) error = result.error;
     else if (type === "diagnose") {
       notice = result.status;
+      if (notice === "connected" || result.desktopVersion) {
+        const version = result.desktopVersion || message("legacy_version");
+        show(get("versions"), message("versions", [chrome.runtime.getManifest().version, version])
+          + (notice === "connected" && result.desktopVersion ? " · " + message("compatible") : ""));
+        get("versions").hidden = false;
+      }
       if (issues.has(notice)) error = notice;
     } else if (type === "vaults" || type === "favorite" || type === "selectVault") {
       if (!result?.vaults) error = "unavailable";
@@ -231,6 +239,11 @@ function start(event, request) {
   if (page && (ready || request.type === "vaults")) void send({ ...page, vault: selected, ...request });
 }
 
+get("test-fill").addEventListener("click", event => {
+  if (event.isTrusted && !sending && !lastState.pending && lastState.paired) {
+    void chrome.tabs.create({ url: chrome.runtime.getURL("test.html") });
+  }
+});
 diagnose.addEventListener("click", event => start(event, { type: "diagnose" }));
 connect.addEventListener("click", event => start(event, { type: "pair" }));
 reload.addEventListener("click", event => start(event, { type: "vaults" }));

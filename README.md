@@ -47,13 +47,14 @@ Use **…** beside a vault to see its properties, change its encrypted name or r
 
 ## Chrome, Edge and Brave extension
 
-The 0.11 preview uses an unpacked [browser extension](extension). The desktop app opens your vault. Filling a form requires no cloud account, sync server or clipboard.
+The 0.12 preview uses an unpacked [browser extension](extension). The desktop app opens your vault. Filling a form requires no cloud account, sync server or clipboard.
 
-1. In Passmanager, choose **Settings → Browser access → Enable browser access** and close Settings.
+1. Open or create your first vault. Choose **Enable browser access** in the optional setup guide, or use **Settings → Browser access** and close Settings.
 2. In your browser’s extensions manager, enable developer mode and choose **Load unpacked**. Select the `extension` folder containing `manifest.json`.
 3. Click the extension icon and **Connect to Passmanager**. Review the request in the desktop app and enter the six characters shown in the extension.
-4. On an HTTPS login page, choose a vault under **Vault for this site** or keep **All unlocked vaults**. Click **Fill login and password**. Passmanager comes to the foreground. Check the origin, choose an entry and approve.
-5. For one-click fills, check **Don’t ask again until lock** when approving. One-time codes require separate permission.
+4. Choose **Check connection** to see both versions. Open **Test autofill** to try a local form with fictional data, without reading vault entries.
+5. On an HTTPS login page, choose a vault under **Vault for this site** or keep **All unlocked vaults**. Click **Fill login and password**. Passmanager comes to the foreground. Check the origin, choose an entry and approve.
+6. For one-click fills, check **Don’t ask again until lock** when approving. One-time codes require separate permission.
 
 Passmanager remembers the vault for each site. Use **Choose entries** to share specific accounts until lock. Click **Fill** or **TOTP** beside an account. The star sets the default for this site and its keyboard shortcuts. The choice survives a restart. Fill permissions still expire on lock.
 

@@ -5,7 +5,7 @@ const HOST = "dev.passmanager.browser";
 const SESSION_KEY = "browserPairingToken";
 const POPUP = chrome.runtime.getURL("popup.html");
 const NATIVE_TIMEOUT = 65_000;
-const NATIVE_ERRORS = new Set(["host_error", "desktop_offline", "favorite_missing", "denied", "expired", "disabled", "busy", "unavailable", "unpaired", "vault_missing", "pairing_storage", "stale"]);
+const NATIVE_ERRORS = new Set(["session_changed", "host_error", "desktop_offline", "favorite_missing", "denied", "expired", "disabled", "busy", "unavailable", "unpaired", "vault_missing", "pairing_storage", "stale"]);
 
 let pending;
 let feedback;
@@ -132,8 +132,16 @@ async function diagnose(operation) {
   const error = replyError(reply);
   if (error === "unpaired" && saved) await dropPairing();
   feedback = undefined;
+  if (!error) {
+    if (!saved) return { status: "not_paired" };
+    // 0.11 only acknowledged "check". Do not infer compatibility from a patch number.
+    if (reply.protocol === undefined && reply.desktopVersion === undefined) return { status: "connected" };
+    const validVersion = typeof reply.desktopVersion === "string" && /^\d{1,5}\.\d{1,5}\.\d{1,5}$/.test(reply.desktopVersion);
+    if (!validVersion || !Number.isSafeInteger(reply.protocol) || reply.protocol < 1) return { status: "update_desktop" };
+    return { status: reply.protocol === 1 ? "connected" : "update_extension", desktopVersion: reply.desktopVersion };
+  }
   return { status: error === "denied" ? "update_desktop" :
-    error === "unpaired" && !saved ? "not_paired" : error || "connected" };
+    error === "unpaired" && !saved ? "not_paired" : error };
 }
 
 async function vaultOptions(operation, change) {
@@ -280,6 +288,11 @@ async function fill(operation) {
       await chrome.windows.update(operation.windowId, { focused: true });
     }
     if (!await isCurrent(operation)) return changed;
+    if (reply.fillSession !== undefined) {
+      if (typeof reply.fillSession !== "string" || !/^[0-9a-f]{64}$/.test(reply.fillSession)) return changed;
+      const current = await nativeRequest(operation, { version: 1, action: "check", token, fillSession: reply.fillSession });
+      if (current?.ok !== true || current.protocol !== 1 || !await isCurrent(operation)) return changed;
+    }
     const [result] = await chrome.scripting.executeScript({
       target: { tabId: operation.tabId, documentIds: [probe.documentId] },
       world: "ISOLATED",
@@ -344,7 +357,13 @@ async function popupState(tabId) {
 }
 
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
-  if (sender.id !== chrome.runtime.id || sender.url !== POPUP || sender.tab || !message) return;
+  if (sender.id !== chrome.runtime.id || !message) return;
+  const popup = sender.url === POPUP && !sender.tab;
+  // The internal practice tab may check reachability only. It never sees a pairing token,
+  // vault list, page URL, account label or the desktop session marker.
+  const practice = sender.tab && sender.frameId === 0 && sender.url === chrome.runtime.getURL("test.html")
+    && message.type === "diagnose";
+  if (!popup && !practice) return;
   if (message.type === "state") {
     void popupState(message.tabId).then(respond, () => respond({ status: "unavailable" }));
     return true;

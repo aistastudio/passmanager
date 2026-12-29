@@ -2,11 +2,12 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Monitor, X } from "lucide-react";
 import { browserAccess, browserText as t, type BrowserRequest, type BrowserStatus } from "../lib/browser";
 import type { VaultInfo } from "../lib/types";
+import { SetupInstructions } from "./SetupInstructions";
 import { Button } from "./ui/Button";
 import { Dialog } from "./ui/Dialog";
 import { Field, Input } from "./ui/Input";
 
-export function BrowserPreferences() {
+function useBrowserStatus() {
   const [status, setStatus] = useState<BrowserStatus | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -57,6 +58,11 @@ export function BrowserPreferences() {
     }
   }
 
+  return { status, error, busy, update };
+}
+
+export function BrowserPreferences() {
+  const { status, error, busy, update } = useBrowserStatus();
   return (
     <section className="space-y-2 border-t border-border pt-4" aria-labelledby="browser-access-heading">
       <h3 id="browser-access-heading" className="font-medium">{t("Доступ из браузера")}</h3>
@@ -65,9 +71,13 @@ export function BrowserPreferences() {
       </p>
       {status ? (
         <>
+          <details className="text-xs">
+            <summary className="cursor-pointer font-medium">{t("Как подключить расширение")}</summary>
+            <SetupInstructions inSettings />
+          </details>
           <p aria-live="polite" className="text-xs text-muted-foreground">{t("Связанных сеансов браузера: {0}", status.paired)}</p>
           {status.storageUnavailable && <p role="alert" className="text-xs text-destructive">
-            {t("Хранилище ключей недоступно. Проверьте сохранённые связи после разблокировки системы.")}
+            {t("Хранилище ключей недоступно. При повторном подключении система может запросить доступ к сохранённым связям.")}
           </p>}
           {status.enabled && status.devices?.map(device => (
             <div key={device.id} className="space-y-2 border-t border-border py-2">
@@ -110,7 +120,7 @@ export function BrowserPreferences() {
               {status.enabled ? t("Отключить доступ") : status.repair ? t("Восстановить доступ") : t("Включить доступ")}
             </Button>
             {status.enabled && status.storageUnavailable && (
-              <Button size="sm" variant="ghost" disabled={busy} onClick={() => void update(() => browserAccess.enable(true))}>
+              <Button size="sm" variant="ghost" disabled={busy} onClick={() => void update(browserAccess.retryPairings)}>
                 {t("Повторить подключение")}
               </Button>
             )}
@@ -128,6 +138,46 @@ export function BrowserPreferences() {
         </>
       ) : !error && <p role="status" className="text-xs text-muted-foreground">{t("Загружаем настройки доступа…")}</p>}
       {error && <p role="alert" className="text-xs text-destructive">{error}</p>}
+    </section>
+  );
+}
+
+export function BrowserSetup({ onFinish }: { onFinish: () => void }) {
+  const { status, error, busy, update } = useBrowserStatus();
+  const enabled = status?.enabled;
+  const paired = enabled && status.paired > 0;
+  return (
+    <section aria-labelledby="setup-title" className="max-h-[34vh] overflow-y-auto border-b border-border bg-muted/40 px-6 py-3">
+      <div className="mx-auto flex max-w-5xl items-start justify-between gap-5">
+        <div className="min-w-0 space-y-1">
+          <h2 id="setup-title" className="text-sm font-semibold">
+            {paired ? t("3 из 3 · Проверьте автозаполнение") : t("2 из 3 · Подключите браузер по желанию")}
+          </h2>
+          {!status && !error && <p role="status" className="text-xs">{t("Загружаем настройки доступа…")}</p>}
+          {status && !enabled && <p className="text-xs text-muted-foreground">
+            {status.repair ? t("Браузер не подключён к этой копии Passmanager. Если вы переместили или переустановили приложение, восстановите доступ и проверьте связь в расширении.") :
+              t("Локальная связь с расширением Passmanager для Chrome, Edge и Brave. Связанное расширение видит названия баз и состояние блокировки.")}
+          </p>}
+          {status?.storageUnavailable && <p role="alert" className="text-xs text-destructive">
+            {t("Хранилище ключей недоступно. При повторном подключении система может запросить доступ к сохранённым связям.")}
+          </p>}
+          {enabled && (paired ? <p role="status" className="text-xs text-muted-foreground">
+            {t("В расширении нажмите «Проверить связь», затем «Проверить автозаполнение». Для теста используются вымышленные данные.")}
+          </p> : <SetupInstructions />)}
+          {error && <p role="alert" className="text-xs text-destructive">{error}</p>}
+        </div>
+        <div className="flex shrink-0 items-center gap-2">
+          {enabled && status.storageUnavailable && <Button size="sm" disabled={busy} onClick={() => void update(browserAccess.retryPairings)}>
+            {t("Повторить подключение")}
+          </Button>}
+          {status && !enabled && <Button size="sm" variant="primary" disabled={busy} onClick={() => void update(() => browserAccess.enable(true))}>
+            {status.repair ? t("Восстановить доступ") : t("Включить доступ")}
+          </Button>}
+          <Button size="sm" disabled={busy} variant={paired ? "primary" : "ghost"} onClick={onFinish}>
+            {paired ? t("Готово") : enabled ? t("Скрыть подсказку") : t("Пропустить")}
+          </Button>
+        </div>
+      </div>
     </section>
   );
 }

@@ -1,9 +1,8 @@
 import { execFileSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
-import { createReadStream } from 'node:fs'
 import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
+import { checksumContents } from './release-checksums.mjs'
 
 const releaseUrl = 'https://github.com/aistastudio/passmanager/releases'
 const { version, productName } = JSON.parse(await readFile(new URL('../src-tauri/tauri.conf.json', import.meta.url), 'utf8'))
@@ -40,15 +39,7 @@ async function configure(path) {
 }
 
 async function writeChecksums(directory, filenames) {
-  const lines = []
-  for (const filename of [...filenames].sort()) {
-    const hash = createHash('sha256')
-    for await (const chunk of createReadStream(join(directory, filename))) {
-      hash.update(chunk)
-    }
-    lines.push(`${hash.digest('hex')}  ${filename}\n`)
-  }
-  await writeFile(join(directory, 'SHA256SUMS'), lines.join(''))
+  await writeFile(join(directory, 'SHA256SUMS'), await checksumContents(directory, filenames))
 }
 
 async function collect(target, bundleDir, assetDir) {

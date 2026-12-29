@@ -8,9 +8,10 @@ use windows::Win32::System::RemoteDesktop::{
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DEVICE_NOTIFY_WINDOW_HANDLE, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMECRITICAL,
-    PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, WM_NCDESTROY, WM_POWERBROADCAST, WM_WTSSESSION_CHANGE,
-    WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
+    DEVICE_NOTIFY_WINDOW_HANDLE, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMECRITICAL, PBT_APMSUSPEND,
+    WM_NCDESTROY, WM_POWERBROADCAST, WM_WTSSESSION_CHANGE, WTS_CONSOLE_CONNECT,
+    WTS_CONSOLE_DISCONNECT, WTS_REMOTE_CONNECT, WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK,
+    WTS_SESSION_UNLOCK,
 };
 
 use super::{Observer, Source};
@@ -22,6 +23,26 @@ struct Registration {
     power: Option<HPOWERNOTIFY>,
 }
 
+fn session_event(message: u32, event: u32) -> Option<(Source, bool)> {
+    match (message, event) {
+        (WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK) => Some((Source::Screen, true)),
+        (WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK) => Some((Source::Screen, false)),
+        (WM_WTSSESSION_CHANGE, WTS_CONSOLE_DISCONNECT | WTS_REMOTE_DISCONNECT) => {
+            Some((Source::Session, true))
+        }
+        (WM_WTSSESSION_CHANGE, WTS_CONSOLE_CONNECT | WTS_REMOTE_CONNECT) => {
+            Some((Source::Session, false))
+        }
+        (WM_POWERBROADCAST, PBT_APMSUSPEND) => Some((Source::Sleep, true)),
+        // Windows sends PBT_APMRESUMESUSPEND later on user activity, after
+        // PBT_APMRESUMEAUTOMATIC has already handled the wake.
+        (WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMECRITICAL) => {
+            Some((Source::Sleep, false))
+        }
+        _ => None,
+    }
+}
+
 unsafe extern "system" fn window_event(
     hwnd: HWND,
     message: u32,
@@ -31,17 +52,7 @@ unsafe extern "system" fn window_event(
     data: usize,
 ) -> LRESULT {
     // The setup thread owns the subclass and frees its context on destruction.
-    let notification = match (message, wparam.0 as u32) {
-        (WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK) => Some((Source::Screen, true)),
-        (WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK) => Some((Source::Screen, false)),
-        (WM_POWERBROADCAST, PBT_APMSUSPEND) => Some((Source::Sleep, true)),
-        (
-            WM_POWERBROADCAST,
-            PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND | PBT_APMRESUMECRITICAL,
-        ) => Some((Source::Sleep, false)),
-        _ => None,
-    };
-    if let Some((source, inactive)) = notification {
+    if let Some((source, inactive)) = session_event(message, wparam.0 as u32) {
         let registration = unsafe { &*(data as *const Registration) };
         (registration.observer)(source, inactive);
     }
@@ -56,6 +67,29 @@ unsafe extern "system" fn window_event(
         }
     }
     unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::PBT_APMRESUMESUSPEND;
+
+    #[test]
+    fn reconnect_and_follow_up_user_activity_do_not_unlock_other_sources() {
+        assert!(matches!(
+            session_event(WM_WTSSESSION_CHANGE, WTS_REMOTE_DISCONNECT),
+            Some((Source::Session, true))
+        ));
+        assert!(matches!(
+            session_event(WM_WTSSESSION_CHANGE, WTS_CONSOLE_CONNECT),
+            Some((Source::Session, false))
+        ));
+        assert!(matches!(
+            session_event(WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC),
+            Some((Source::Sleep, false))
+        ));
+        assert!(session_event(WM_POWERBROADCAST, PBT_APMRESUMESUSPEND).is_none());
+    }
 }
 
 pub(super) fn install<R: Runtime>(app: &AppHandle<R>, observer: Observer) -> bool {

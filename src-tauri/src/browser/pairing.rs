@@ -70,6 +70,12 @@ pub(super) struct Pairings {
     last_write: Option<Instant>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum PairError {
+    Cancelled,
+    Storage,
+}
+
 impl Pairings {
     pub fn configure(&mut self, local_directory: &Path) {
         self.marker = Some(local_directory.join(STORE_KEY));
@@ -91,7 +97,28 @@ impl Pairings {
             .get(STORE_KEY, Interaction::SilentIfIdle)
             .map_err(|_| ())?
             .ok_or(())?;
-        let mut devices = decode(revision, &value).ok_or(())?;
+        self.merge_snapshot(revision, &value)
+    }
+
+    pub(super) fn retry_revision(&self) -> Result<Uuid, ()> {
+        if self.reset_required || !self.unavailable {
+            return Err(());
+        }
+        read_revision(self.marker.as_deref().ok_or(())?)?.ok_or(())
+    }
+
+    pub(super) fn finish_retry(&mut self, revision: Uuid, value: &str) -> Result<(), ()> {
+        // Revocation or replacement while the OS prompt was open wins.
+        if self.retry_revision()? != revision {
+            return Err(());
+        }
+        self.merge_snapshot(revision, value)?;
+        self.unavailable = false;
+        Ok(())
+    }
+
+    fn merge_snapshot(&mut self, revision: Uuid, value: &str) -> Result<(), ()> {
+        let mut devices = decode(revision, value).ok_or(())?;
         for (hash, device) in &self.devices {
             devices
                 .entry(hash.clone())
@@ -112,19 +139,20 @@ impl Pairings {
         client: Option<Client>,
         persistent: bool,
         store: &dyn CredentialStore,
-    ) -> Result<bool, ()> {
+        is_active: impl Fn() -> bool,
+    ) -> Result<bool, PairError> {
         let persistent = persistent && client.is_some();
         // Even a temporary pairing can be a downgrade of an existing
         // persistent token. Restore first, so that its old record is removed.
         if self.unavailable {
             self.restore(store);
             if self.unavailable {
-                return Err(());
+                return Err(PairError::Storage);
             }
         }
         let existing = self.devices.get(hash);
         if existing.is_none() && self.devices.len() >= MAX_DEVICES {
-            return Err(());
+            return Err(PairError::Storage);
         }
         let reduced = !persistent && existing.is_some_and(|device| device.persistent);
         let device = Device {
@@ -133,12 +161,31 @@ impl Pairings {
             persistent,
             last_used: now_ms(),
         };
+        if !is_active() {
+            return Err(PairError::Cancelled);
+        }
         if persistent || reduced {
-            let mut next = self.devices.clone();
+            let previous = self.devices.clone();
+            let mut next = previous.clone();
             next.insert(hash.to_owned(), device);
-            self.replace(next, store, reduced)?;
+            self.replace(next, store, reduced)
+                .map_err(|_| PairError::Storage)?;
+            if !is_active() {
+                // OS key storage can finish after a lock or sleep. Roll back
+                // with a new revision to invalidate the stale snapshot.
+                let _ = self.replace(previous, store, true);
+                return Err(PairError::Cancelled);
+            }
         } else {
-            self.devices.insert(hash.to_owned(), device);
+            let previous = self.devices.insert(hash.to_owned(), device);
+            if !is_active() {
+                if let Some(previous) = previous {
+                    self.devices.insert(hash.to_owned(), previous);
+                } else {
+                    self.devices.remove(hash);
+                }
+                return Err(PairError::Cancelled);
+            }
         }
         Ok(persistent)
     }
@@ -359,6 +406,59 @@ fn decode(revision: Uuid, value: &str) -> Option<Devices> {
 mod tests {
     use super::*;
     use crate::sync::credentials::MemoryStore;
+    use std::cell::Cell;
+
+    #[test]
+    fn persistent_pairing_rolls_back_if_the_session_ends_during_storage() {
+        let home = tempfile::tempdir().unwrap();
+        let store = MemoryStore::default();
+        let mut pairings = Pairings::default();
+        pairings.configure(home.path());
+        let existing = "a".repeat(64);
+        let stale = "b".repeat(64);
+        assert_eq!(
+            pairings.pair(&existing, Some(Client::Chrome), true, &store, || true),
+            Ok(true)
+        );
+        let active = Cell::new(true);
+        assert_eq!(
+            pairings.pair(&stale, Some(Client::Chrome), true, &store, || active
+                .replace(false)),
+            Err(PairError::Cancelled)
+        );
+        assert!(pairings.devices.contains_key(&existing));
+        assert!(!pairings.devices.contains_key(&stale));
+
+        let mut restored = Pairings::default();
+        restored.configure(home.path());
+        restored.restore(&store);
+        assert!(restored.devices.contains_key(&existing));
+        assert!(!restored.devices.contains_key(&stale));
+    }
+
+    #[test]
+    fn late_keychain_retry_cannot_restore_a_revoked_device() {
+        let home = tempfile::tempdir().unwrap();
+        let store = MemoryStore::default();
+        let mut saved = Pairings::default();
+        saved.configure(home.path());
+        let hash = "a".repeat(64);
+        saved
+            .pair(&hash, Some(Client::Chrome), true, &store, || true)
+            .unwrap();
+
+        let mut retry = Pairings::default();
+        retry.configure(home.path());
+        retry.unavailable = true;
+        let revision = retry.retry_revision().unwrap();
+        let value = store
+            .get(STORE_KEY, Interaction::UserInitiated)
+            .unwrap()
+            .unwrap();
+        saved.revoke(&hash, &store).unwrap();
+        assert!(retry.finish_retry(revision, &value).is_err());
+        assert!(retry.devices.is_empty());
+    }
 
     #[test]
     fn unrelated_files_are_never_overwritten_or_deleted_on_revoke() {

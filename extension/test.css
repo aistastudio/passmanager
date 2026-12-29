@@ -1,0 +1,8 @@
+body { width: auto; }
+main { margin: 8vh auto 0; max-width: 430px; padding: 20px; }
+header { background: none; padding: 0 0 16px; margin-bottom: 24px; }
+h1 { font-size: 26px; }
+p { color: var(--muted); line-height: 1.55; }
+label { display: block; margin: 16px 0 6px; }
+input { font: inherit; width: 100%; padding: 10px 12px; color: var(--text); background: var(--subtle); border: 1px solid var(--edge); border-radius: 6px; }
+button { width: 100%; margin: 20px 0 12px; min-height: 40px; }

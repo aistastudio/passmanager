@@ -373,3 +373,75 @@ test("пустой результат поиска по сайту сообща�
   await flush();
   expect(browserAccess.respond).toHaveBeenCalledExactlyOnceWith("login", "[]", null, false);
 });
+
+test("первый запуск ведёт от пустого списка к проверке расширения без автоматической привязки", async () => {
+  vi.spyOn(api, "listVaults").mockResolvedValueOnce([]);
+  const enable = vi.spyOn(browserAccess, "enable").mockResolvedValue({ enabled: true, paired: 0, cleanup: false });
+  const releases = vi.spyOn(api, "openUrl").mockResolvedValue(undefined);
+  render(<App />);
+  await screen.findByText("1 из 3 · Настройка Passmanager");
+  click("Выбрать файл .kdbx");
+  await screen.findByText(/2 из 3/);
+  expect(enable).not.toHaveBeenCalled();
+  expect(releases).not.toHaveBeenCalled();
+  expect(browserAccess.respond).not.toHaveBeenCalled();
+  fireEvent.click(await screen.findByRole("button", { name: "Включить доступ" }));
+  await screen.findByText(/manifest.json/);
+  expect(enable).toHaveBeenCalledExactlyOnceWith(true);
+  click("Откройте релизы Passmanager");
+  expect(releases).toHaveBeenCalledExactlyOnceWith("https://github.com/aistastudio/passmanager/releases");
+  await publish(pairing);
+  click("Просмотреть запрос");
+  expect(screen.queryByText(/2 из 3/)).toBeNull();
+  vi.mocked(browserAccess.status).mockResolvedValue({ enabled: true, paired: 1, cleanup: false });
+  fireEvent.change(screen.getByLabelText("Код связывания"), { target: { value: "abcd21" } });
+  click("Подтвердить связь");
+  await screen.findByText(/3 из 3/);
+  expect(screen.getByText(/Проверить автозаполнение/)).toBeTruthy();
+  click("Готово");
+  expect(localStorage.getItem("passmanager.firstRun.v1")).toBe("done");
+  expect(JSON.stringify(localStorage)).not.toContain("abcd21");
+  cleanup();
+  render(<App />);
+  await flush();
+  expect(screen.queryByText(/3 из 3/)).toBeNull();
+});
+
+test("при обновлении мастер не открывается, инструкции доступны через настройки", async () => {
+  render(<App />);
+  await flush();
+  expect(screen.queryByText(/из 3 ·/)).toBeNull();
+  expect(browserAccess.status).not.toHaveBeenCalled();
+  click("Настройки");
+  await screen.findByText("Как подключить расширение");
+  fireEvent.change(screen.getByLabelText("Язык"), { target: { value: "en" } });
+  expect(screen.getByText("How to connect the extension")).toBeTruthy();
+  expect(screen.getByText(/Load unpacked/)).toBeTruthy();
+});
+
+test("пропуск мастера при повторном открытии не меняет настройки связи", async () => {
+  localStorage.setItem("passmanager.firstRun.v1", "browser");
+  const enable = vi.spyOn(browserAccess, "enable");
+  render(<App />);
+  fireEvent.click(await screen.findByRole("button", { name: "Пропустить" }));
+  expect(enable).not.toHaveBeenCalled();
+  expect(localStorage.getItem("passmanager.firstRun.v1")).toBe("done");
+  expect(screen.queryByText(/2 из 3/)).toBeNull();
+});
+
+test("после обновления обращение к связке ключей требует отдельного нажатия", async () => {
+  const status = { enabled: true, paired: 0, cleanup: false, storageUnavailable: true };
+  vi.mocked(browserAccess.status).mockResolvedValue(status);
+  const retry = vi.spyOn(browserAccess, "retryPairings").mockResolvedValue({ ...status, paired: 1, storageUnavailable: false });
+  render(<App />);
+  await flush();
+  click("Настройки");
+  await screen.findByText("Повторить подключение");
+  fireEvent.focus(window);
+  await flush();
+  expect(retry).not.toHaveBeenCalled();
+  click("Повторить подключение");
+  await screen.findByText("Связанных сеансов браузера: 1");
+  expect(retry).toHaveBeenCalledTimes(1);
+  expect(screen.queryByText("Повторить подключение")).toBeNull();
+});

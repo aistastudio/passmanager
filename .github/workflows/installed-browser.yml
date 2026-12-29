@@ -1,0 +1,107 @@
+name: Installed browser integration
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/installed-browser.yml'
+      - 'extension/**'
+      - 'i18n/**'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - 'scripts/check-chromium.cjs'
+      - 'scripts/check-installed-browser.cjs'
+      - 'scripts/fixtures/**'
+      - 'src/**'
+      - 'src-tauri/**'
+      - 'vite.config.ts'
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      preview_artifacts:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: installed-browser-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Windows installer and Chromium extension
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Fetch and verify the 0.11.1 preview baseline
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $baseline = Join-Path $env:RUNNER_TEMP baseline
+          New-Item -ItemType Directory -Path $baseline | Out-Null
+          $files = @{
+            'Passmanager_0.11.1_x64-setup.exe' = 'b961409eddc8e60f9f849b4ea32c559a71f2d749133ca44a1b75fe84a437246f'
+            'Passmanager_0.11.1_chromium.zip' = 'e0e691c93176453ec62b153ac384d4c517f14f54f1957f269e1952269148abff'
+          }
+          foreach ($file in $files.Keys) {
+            gh release download v0.11.1-preview.1 --repo aistastudio/passmanager --pattern $file --dir $baseline
+            if ($LASTEXITCODE -ne 0) { throw "Could not download $file" }
+            $asset = Join-Path $baseline $file
+            if ((Get-FileHash $asset -Algorithm SHA256).Hash -ne $files[$file]) { throw "Wrong checksum for $file" }
+          }
+          Expand-Archive -LiteralPath (Join-Path $baseline 'Passmanager_0.11.1_chromium.zip') -DestinationPath (Join-Path $baseline 'extension')
+      - name: Download the assembled Preview
+        if: inputs.preview_artifacts
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: passmanager-preview
+          path: candidate
+      - name: Verify the exact release assets
+        if: inputs.preview_artifacts
+        run: node scripts/preview-release.mjs verify candidate
+      - run: npm install --global pnpm@12.30.1
+        if: ${{ !inputs.preview_artifacts }}
+      - run: pnpm install --frozen-lockfile
+        if: ${{ !inputs.preview_artifacts }}
+      - name: Set up Rust
+        if: ${{ !inputs.preview_artifacts }}
+        run: |
+          rustup toolchain install 1.94.0 --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup override set 1.94.0
+      - name: Build the candidate installer
+        if: ${{ !inputs.preview_artifacts }}
+        run: pnpm tauri build --ci --bundles nsis -- --locked
+      - name: Install Playwright and its full browser
+        run: |
+          $playwright = Join-Path $env:RUNNER_TEMP pm-playwright
+          npm install --prefix $playwright --no-audit --no-fund playwright@1.66.1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node (Join-Path $playwright 'node_modules/playwright/cli.js') install chromium --no-shell
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "NODE_PATH=$(Join-Path $playwright 'node_modules')" >> $env:GITHUB_ENV
+      - name: Stage locally built packages
+        if: ${{ !inputs.preview_artifacts }}
+        run: |
+          New-Item -ItemType Directory -Path candidate | Out-Null
+          Copy-Item 'src-tauri/target/release/bundle/nsis/*-setup.exe' candidate
+          Compress-Archive -Path 'extension/*' -DestinationPath 'candidate/extension.zip'
+      - name: Run installed pairing and upgrade checks
+        run: |
+          $baseline = Join-Path $env:RUNNER_TEMP baseline
+          $candidate = @(Get-ChildItem 'candidate' -Filter '*-setup.exe')
+          if ($candidate.Count -ne 1) { throw 'Expected one candidate NSIS installer' }
+          $zip = @(Get-ChildItem 'candidate' -Filter '*.zip')
+          if ($zip.Count -ne 1) { throw 'Expected one extension ZIP' }
+          $extension = Join-Path $env:RUNNER_TEMP 'candidate-extension'
+          Expand-Archive -LiteralPath $zip[0].FullName -DestinationPath $extension
+          node scripts/check-installed-browser.cjs --disposable-user (Join-Path $baseline 'Passmanager_0.11.1_x64-setup.exe') $candidate[0].FullName (Join-Path $baseline 'extension') $extension

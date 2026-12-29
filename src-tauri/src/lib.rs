@@ -147,6 +147,7 @@ pub fn with_handlers<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Bu
     builder.invoke_handler(os_session::guard(tauri::generate_handler![
         browser::browser_status,
         browser::browser_enable,
+        browser::browser_retry_pairings,
         browser::browser_revoke,
         browser::browser_revoke_device,
         browser::browser_revoke_grant,

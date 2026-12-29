@@ -182,6 +182,7 @@ impl Registry {
         rows
     }
 
+    #[cfg(test)]
     pub(crate) fn browser_fill(
         &self,
         request: Uuid,
@@ -190,7 +191,7 @@ impl Registry {
         choice: &str,
         only: Option<&str>,
     ) -> Option<Fill> {
-        self.browser_fill_part(request, origin, action, choice, only, None)
+        self.browser_fill_part(request, origin, action, choice, only, None, None)
     }
 
     pub(crate) fn browser_fill_part(
@@ -201,6 +202,7 @@ impl Registry {
         choice: &str,
         only: Option<&str>,
         part: Option<LoginPart>,
+        session: Option<&str>,
     ) -> Option<Fill> {
         #[derive(Serialize)]
         struct Login<'a> {
@@ -210,12 +212,16 @@ impl Registry {
             username: Option<&'a str>,
             #[serde(skip_serializing_if = "Option::is_none")]
             password: Option<&'a str>,
+            #[serde(rename = "fillSession", skip_serializing_if = "Option::is_none")]
+            session: Option<&'a str>,
         }
         #[derive(Serialize)]
         struct Otp<'a> {
             ok: bool,
             vault: &'a str,
             code: &'a str,
+            #[serde(rename = "fillSession", skip_serializing_if = "Option::is_none")]
+            session: Option<&'a str>,
         }
 
         for vault in &self.vaults {
@@ -251,6 +257,7 @@ impl Registry {
                         } else {
                             entry.get_password()
                         },
+                        session,
                     };
                     serde_json::to_writer(&mut *output, &login).ok()?;
                 }
@@ -263,6 +270,7 @@ impl Registry {
                             ok: true,
                             vault: &key,
                             code: &code,
+                            session,
                         },
                     )
                     .ok()?;

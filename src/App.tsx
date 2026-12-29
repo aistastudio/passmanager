@@ -10,7 +10,8 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { FolderOutput, Lock, LockOpen, Save } from "lucide-react";
 
 import { CloudDialog, describeSync } from "./components/CloudDialog";
-import { BrowserRequestBanner, BrowserRequestDialog, useBrowserRequest } from "./components/BrowserAccess";
+import { useFirstRun } from "./hooks/useFirstRun";
+import { BrowserSetup, BrowserRequestBanner, BrowserRequestDialog, useBrowserRequest } from "./components/BrowserAccess";
 import { EntryDetail } from "./components/EntryDetail";
 import { draftChanged, EntryEditor, type EditorDraft, type EditorState } from "./components/EntryEditor";
 import { EntryList, type ListItem } from "./components/EntryList";
@@ -319,6 +320,7 @@ function AppShell({
   const toast = useToast();
   const { theme, cycle } = useTheme();
   const searchRef = useRef<HTMLInputElement>(null);
+  const firstRun = useFirstRun();
   const [initialized, setInitialized] = useState(false);
 
   const [view, setView] = useState<View>({ kind: "welcome" });
@@ -616,6 +618,8 @@ function AppShell({
   useEffect(() => {
     if (initialized || loading) return;
     setInitialized(true);
+    // Upgrades with existing vaults must not trigger first-run setup.
+    if (firstRun.step === "vault") firstRun.advance(vaults.length > 0 ? "done" : "browser");
     if (initialVaultId && vaults.some((vault) => vault.id === initialVaultId)) {
       setView({ kind: "vault", id: initialVaultId });
     } else if (vaults.length === 0) setView({ kind: "welcome" });
@@ -1964,6 +1968,9 @@ function AppShell({
             {t("Windows не передаёт все события блокировки или сна. Блокируйте базы вручную перед уходом и перезапустите Passmanager.")}
           </p>
         )}
+        {firstRun.step === "browser" && initialized && anyUnlocked && !modalOpen && !browser.request && (
+          <BrowserSetup onFinish={() => firstRun.advance("done")} />
+        )}
         <BrowserRequestBanner state={browser} />
       </div>
 
@@ -2123,6 +2130,7 @@ function AppShell({
               </p>
             ) : view.kind === "welcome" || vaults.length === 0 ? (
               <Welcome
+                guide={firstRun.step !== "done"}
                 onOpenCloud={openCloud}
                 onAddVaults={() => void addVaults()}
                 onCreateVault={() => setNewVaultOpen(true)}

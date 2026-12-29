@@ -117,7 +117,13 @@ impl Access {
         Zeroizing::new(br#"{"ok":true}"#.to_vec())
     }
 
-    pub(super) fn created(req: &Request, request: Uuid, registry: &Registry, id: Uuid) -> Packet {
+    pub(super) fn created(
+        req: &Request,
+        request: Uuid,
+        registry: &Registry,
+        id: Uuid,
+        marker: &str,
+    ) -> Packet {
         let (Some(origin), Some(key)) = (req.origin.as_deref(), req.vault.as_deref()) else {
             return failure("denied");
         };
@@ -134,7 +140,15 @@ impl Access {
             return Zeroizing::new(br#"{"ok":true,"created":true}"#.to_vec());
         }
         registry
-            .browser_fill(request, origin, Action::Login, &choice.id, Some(key))
+            .browser_fill_part(
+                request,
+                origin,
+                Action::Login,
+                &choice.id,
+                Some(key),
+                None,
+                Some(marker),
+            )
             .map(|f| f.packet)
             .unwrap_or_else(|| failure("denied"))
     }

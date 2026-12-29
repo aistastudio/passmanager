@@ -4,7 +4,6 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { setTimeout: delay } = require("node:timers/promises");
-const { chromium } = require("playwright");
 
 const extension = path.resolve(__dirname, "../extension");
 const extensionId = "encoakhnddikoppeaccgnnoaoknkbcna";
@@ -31,13 +30,15 @@ process.stdin.on("data", chunk => {
   const msg = JSON.parse(bytes.subarray(4));
   assert.equal(msg.version, 1);
   assert.match(msg.token, /^[a-f0-9]{64}$/);
-  if (msg.action !== "pair") assert.equal(msg.origin, "https://example.test");
+  if (msg.action === "check") assert.deepEqual(Object.keys(msg).sort(), ["action", "token", "version"]);
+  else if (msg.action !== "pair") assert.equal(msg.origin, "https://example.test");
   const vault = "b".repeat(64);
   if (msg.action === "login") assert.equal(msg.vault, undefined);
   if (msg.action === "totp") assert.equal(msg.vault, vault);
   const results = {
     vaults: { ok: true, vaults: [{ id: vault, name: "Work", locked: false }] },
     forget: { ok: true },
+    check: { ok: true, desktopVersion: "0.12.0", protocol: 1 },
     pair: { ok: true, persistent: true },
     login: { ok: true, vault, username: "demo", password: "fixture-only" },
     totp: { ok: true, vault, code: "012345" }
@@ -56,14 +57,14 @@ process.stdin.on("data", chunk => {
   }));
 }
 
-async function until(read) {
-  const deadline = Date.now() + 10000;
+async function until(read, description = "Chromium", timeout = 10000) {
+  const deadline = Date.now() + timeout;
   while (Date.now() < deadline) {
     const value = await read();
     if (value) return value;
     await delay(80);
   }
-  throw Error("Timed out waiting for Chromium");
+  throw Error("Timed out waiting for " + description);
 }
 
 // The toolbar popup isn't part of Playwright's regular tab list.
@@ -72,10 +73,14 @@ async function openPopup(context) {
   const targets = async type => (await browser.send("Target.getTargets", {
     filter: [{ type }],
   })).targetInfos;
-  const tab = (await targets("tab")).find(t => t.url === site);
-  await browser.send("Extensions.triggerAction", { id: extensionId, targetId: tab.targetId });
-  const popup = await until(async () =>
-    (await targets("page")).find(t => t.url === extensionOrigin + "popup.html"));
+  const popupTarget = async () => (await targets("page"))
+    .find(t => t.url === extensionOrigin + "popup.html");
+  let popup = await popupTarget();
+  if (!popup) {
+    const tab = await until(async () => (await targets("tab")).find(t => t.url === site), "the test tab");
+    await browser.send("Extensions.triggerAction", { id: extensionId, targetId: tab.targetId });
+    popup = await until(popupTarget, "the toolbar popup");
+  }
   const { sessionId } = await browser.send("Target.attachToTarget", {
     targetId: popup.targetId, flatten: false,
   });
@@ -83,24 +88,29 @@ async function openPopup(context) {
   function send(method, params) {
     const id = ++sequence;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(Error("Popup timeout: " + method)), 5000);
+      function finish(error, result) {
+        clearTimeout(timer);
+        browser.off("Target.receivedMessageFromTarget", receive);
+        if (error) reject(error);
+        else resolve(result);
+      }
+      const timer = setTimeout(() => finish(Error("Popup timeout: " + method)), 5000);
       function receive(event) {
         if (event.sessionId !== sessionId) return;
         const message = JSON.parse(event.message);
         if (message.id !== id) return;
-        clearTimeout(timer);
-        browser.off("Target.receivedMessageFromTarget", receive);
-        if (message.error) reject(Error(message.error.message));
-        else resolve(message.result);
+        finish(message.error && Error(message.error.message), message.result);
       }
       browser.on("Target.receivedMessageFromTarget", receive);
       browser.send("Target.sendMessageToTarget", {
         sessionId, message: JSON.stringify({ id, method, params }),
-      }).catch(reject);
+      }).catch(finish);
     });
   }
   async function read(expression) {
-    return (await send("Runtime.evaluate", { expression, returnByValue: true })).result.value;
+    const evaluated = await send("Runtime.evaluate", { expression, returnByValue: true });
+    if (evaluated.exceptionDetails) throw Error(evaluated.exceptionDetails.text);
+    return evaluated.result.value;
   }
   async function click(id) {
     const [x, y] = await until(() => read(`(() => {
@@ -108,7 +118,7 @@ async function openPopup(context) {
       if (!button || !button.checkVisibility()) return;
       const r = button.getBoundingClientRect();
       return [r.x + r.width / 2, r.y + r.height / 2];
-    })()`));
+    })()`), "popup button #" + id);
     for (const type of ["mousePressed", "mouseReleased"]) {
       await send("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1 });
     }
@@ -125,6 +135,7 @@ async function openPopup(context) {
 }
 
 async function main() {
+  const { chromium } = require("playwright");
   assert.equal(process.platform, "darwin");
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "passmanager-chromium-"));
   const profile = path.join(home, "profile");
@@ -142,7 +153,7 @@ async function main() {
       ],
     });
     context.setDefaultTimeout(10000);
-    await context.route("**/*", route => route.request().url() === site
+    await context.route("**/*", route => route.request().url().startsWith(extensionOrigin) ? route.continue() : route.request().url() === site
       ? route.fulfill({
         contentType: "text/html",
         body: '<form method="post"><input autocomplete="username"><input type="password">' +
@@ -156,9 +167,10 @@ async function main() {
     await popup.click("connect");
     await until(() => popup.read('document.getElementById("pair-code").innerText.length === 6'));
     await until(() => popup.read('!!document.querySelector("#login:enabled")'));
+    await popup.click("diagnose");
+    await until(() => popup.read('document.getElementById("status").textContent === chrome.i18n.getMessage("connected")'));
+    await until(() => popup.read('!document.querySelector("#versions").hidden && document.querySelector("#versions").textContent.includes(chrome.runtime.getManifest().version)'));
     if (desktop) {
-      await popup.click("diagnose");
-      await until(() => popup.read('document.getElementById("status").textContent === chrome.i18n.getMessage("connected")'));
       await popup.click("entries");
       await until(() => popup.read('document.querySelector("#account .title")?.textContent === "demo"'));
       await popup.click("account .star");
@@ -189,13 +201,32 @@ async function main() {
     assert.deepEqual(Object.values(preferences), [await popup.read('document.getElementById("vault").value')]);
     assert.match(Object.keys(preferences)[0], /^vault:[a-f0-9]{64}$/);
     assert.equal(page.url(), site);
+    const opened = context.waitForEvent("page");
+    await popup.click("test-fill");
+    const practice = await opened;
+    await practice.waitForURL(extensionOrigin + "test.html");
+    await practice.waitForFunction(() => !!document.documentElement.lang);
+    await practice.click("#run");
+    await practice.waitForFunction(() => {
+      const status = document.getElementById("status").textContent;
+      return status && status !== chrome.i18n.getMessage("checking");
+    });
+    assert.equal(await practice.locator("#status").textContent(), await practice.evaluate(() => chrome.i18n.getMessage("test_success")));
+    assert.equal(await practice.locator("#username").inputValue(), "demo@example.test");
+    assert.equal(await practice.locator("#password").inputValue(), "passmanager-demo");
+    assert.deepEqual(await worker.evaluate(() => chrome.storage.local.get(null)), preferences);
+    console.log("Chromium diagnostics and practice form passed");
     console.log("Chromium popup,", desktop ? "Rust desktop and approved accounts," : "Native Messaging fixture,", "login, TOTP, reset and manual vault selection passed");
   } finally {
     await context?.close();
     fs.rmSync(home, { recursive: true, force: true });
   }
 }
-main().catch(error => {
-  console.error(error);
-  process.exitCode = 1;
-});
+module.exports = { extensionId, extensionOrigin, host, openPopup, site, until };
+
+if (require.main === module) {
+  main().catch(error => {
+    console.error(error);
+    process.exitCode = 1;
+  });
+}

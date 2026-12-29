@@ -1,6 +1,7 @@
 import { translator } from "../i18n/language";
 
 export const en = {
+  "1 из 3 · Настройка Passmanager": "1 of 3 · Set up Passmanager",
   "Windows не передаёт все события блокировки или сна. Блокируйте базы вручную перед уходом и перезапустите Passmanager.": "Some Windows lock or sleep notifications are unavailable. Lock vaults manually before leaving and restart Passmanager.",
   "Изменения применены": "Changes applied",
   "Давно не менялись": "Unchanged for a year",

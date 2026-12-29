@@ -4,6 +4,15 @@ on:
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+'
   workflow_dispatch:
+    inputs:
+      publish_preview:
+        description: Publish a GitHub prerelease from main after Checks passes
+        type: boolean
+        default: false
+      preview_number:
+        description: Preview number for this desktop version
+        type: string
+        default: '1'
 
 permissions:
   contents: read
@@ -109,3 +118,204 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "$GITHUB_REF_NAME" release-assets/* --verify-tag --generate-notes --repo "$GITHUB_REPOSITORY"
+
+  preview-addons:
+    name: Package browser extension and Docker Compose
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      tag: ${{ steps.preview.outputs.tag }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Prepare preview tag
+        id: preview
+        env:
+          PREVIEW_NUMBER: ${{ inputs.preview_number }}
+        run: |
+          tag=$(node scripts/preview-release.mjs tag "$PREVIEW_NUMBER")
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - name: Require successful Checks for this main commit
+        if: inputs.publish_preview
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREVIEW_TAG: ${{ steps.preview.outputs.tag }}
+        run: |
+          if [[ "$GITHUB_REPOSITORY" != aistastudio/passmanager || "$GITHUB_REF" != refs/heads/main ]]; then
+            echo "::error::Preview publication requires main in aistastudio/passmanager."
+            exit 1
+          fi
+          if ! gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/checks.yml/runs" \
+            -f branch=main -f event=push -f "head_sha=$GITHUB_SHA" -F per_page=1 \
+            | jq -e --arg sha "$GITHUB_SHA" '.workflow_runs[0] | .head_sha == $sha and .status == "completed" and .conclusion == "success"'; then
+            echo "::error::Wait for Checks to pass on main at $GITHUB_SHA."
+            exit 1
+          fi
+          version="${PREVIEW_TAG#v}"
+          notes="docs/releases/${version%-preview.*}.md"
+          if [[ ! -s "$notes" ]]; then
+            echo "::error::Add English and Russian release notes in $notes."
+            exit 1
+          fi
+      - name: Stage browser extension and Docker Compose archives
+        run: |
+          node scripts/preview-release.mjs package-addons preview-addons
+          unzip -t preview-addons/passmanager-extension-*.zip
+          mkdir "$RUNNER_TEMP/preview-compose"
+          tar -xzf preview-addons/passmanager-server-*-compose.tar.gz -C "$RUNNER_TEMP/preview-compose"
+          docker compose --project-directory "$RUNNER_TEMP/preview-compose" config --quiet
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: preview-addons
+          path: preview-addons/
+          if-no-files-found: error
+
+  preview-server:
+    name: Package sync server (${{ matrix.target }})
+    needs: preview-addons
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: aarch64-apple-darwin
+          - runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+    env:
+      CARGO_BUILD_JOBS: 3
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: npm install --global pnpm@12.30.1
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --dir admin install --frozen-lockfile
+      - name: Set up Rust and WebAssembly tooling
+        run: |
+          rustup toolchain install 1.94.0 --profile minimal --target wasm32-unknown-unknown
+          rustup override set 1.94.0
+          test "$(rustc -vV | sed -n 's/^host: //p')" = "$TARGET"
+          cargo install wasm-bindgen-cli --version 0.2.114 --locked --root ./server/target/web-tools
+      - name: Build and stage the server package
+        run: |
+          pnpm build:server
+          node scripts/preview-release.mjs stage-server "$TARGET" "server/target/passmanager-server-$TARGET.tar.gz" preview-server
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: preview-server-${{ matrix.target }}
+          path: preview-server/
+          if-no-files-found: error
+
+  assemble-preview:
+    name: Assemble and verify preview downloads
+    needs: [build, preview-addons, preview-server]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          path: preview-artifacts
+      - name: Verify installers and produce the release checksums
+        run: node scripts/preview-release.mjs assemble preview-artifacts preview-assets
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: passmanager-preview
+          path: preview-assets/
+          if-no-files-found: error
+
+  test-installed-preview:
+    needs: assemble-preview
+    uses: ./.github/workflows/installed-browser.yml
+    with:
+      preview_artifacts: true
+
+  publish-preview:
+    name: Publish GitHub prerelease
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_preview && github.ref == 'refs/heads/main' && github.repository == 'aistastudio/passmanager'
+    needs: [preview-addons, assemble-preview, test-installed-preview]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      PREVIEW_TAG: ${{ needs.preview-addons.outputs.tag }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: passmanager-preview
+          path: preview-assets
+      - name: Upload a draft for the verified commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node scripts/preview-release.mjs verify preview-assets
+          ref="refs/tags/$PREVIEW_TAG"
+          existing=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$PREVIEW_TAG" \
+            | jq -r --arg ref "$ref" '.[] | select(.ref == $ref) | .object.sha')
+          if [[ -z "$existing" ]]; then
+            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=$ref" -f "sha=$GITHUB_SHA" --silent
+          elif [[ "$existing" != "$GITHUB_SHA" ]]; then
+            echo "::error::Preview tag $PREVIEW_TAG already points to a different object."
+            exit 1
+          fi
+          version="${PREVIEW_TAG#v}"
+          gh release create "$PREVIEW_TAG" preview-assets/* --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --draft --prerelease --latest=false --title "Passmanager $version" \
+            --notes-file "docs/releases/${version%-preview.*}.md"
+      - name: Verify downloads from the draft and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$PREVIEW_TAG" --repo "$GITHUB_REPOSITORY" --pattern '*' --dir draft-downloads
+          cmp preview-assets/SHA256SUMS draft-downloads/SHA256SUMS
+          node scripts/preview-release.mjs verify draft-downloads
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$PREVIEW_TAG" --jq .sha)" = "$GITHUB_SHA"
+          gh release edit "$PREVIEW_TAG" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease --latest=false
+      - name: Verify published downloads and prerelease status
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$PREVIEW_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease \
+            | jq -e '.isPrerelease and (.isDraft | not)'
+          for attempt in 1 2 3; do
+            downloads="published-downloads-$attempt"
+            if gh release download "$PREVIEW_TAG" --repo "$GITHUB_REPOSITORY" --pattern '*' --dir "$downloads"; then
+              cmp preview-assets/SHA256SUMS "$downloads/SHA256SUMS"
+              node scripts/preview-release.mjs verify "$downloads"
+              exit 0
+            fi
+            sleep 5
+          done
+          exit 1

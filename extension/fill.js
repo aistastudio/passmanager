@@ -48,6 +48,9 @@ export function fillPage(action, requestId, url, credentials, creating = false) 
     try {
       if (raw && !raw.trim()) return null;
       const target = raw ? new URL(raw, document.baseURI) : new URL(url);
+      // Only our bundled practice page may use its own non-HTTPS URL.
+      if (url === "chrome-extension://encoakhnddikoppeaccgnnoaoknkbcna/test.html" &&
+          target.href === url && !raw) return target;
       if (target.protocol === "https:" && target.origin === location.origin &&
           !target.username && !target.password) return target;
     } catch {

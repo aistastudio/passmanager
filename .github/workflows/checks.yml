@@ -35,7 +35,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y minisign
-          node --test scripts/check-desktop-release.mjs
+          node --test scripts/check-desktop-release.mjs scripts/check-preview-release.mjs
 
   desktop:
     name: Desktop tests (${{ matrix.runner }})
@@ -86,6 +86,15 @@ jobs:
           "DATABASE_URL=postgres://postgres:root@127.0.0.1:5432/passmanager_ci" >> $env:GITHUB_ENV
       - name: Test desktop Rust and sync integration
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+      - name: Test Chromium with the native handler and a disposable vault
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          npm install --prefix "$RUNNER_TEMP/pm-playwright" --no-audit --no-fund playwright@1.66.1
+          export NODE_PATH="$RUNNER_TEMP/pm-playwright/node_modules"
+          node "$NODE_PATH/playwright/cli.js" install chromium --no-shell
+          node scripts/check-chromium.cjs
+          cargo test --locked --manifest-path src-tauri/Cargo.toml --lib chromium_desktop_roundtrip -- --ignored --nocapture
       - name: Test native Touch ID provider with temporary software keys
         if: runner.os == 'macOS'
         shell: bash

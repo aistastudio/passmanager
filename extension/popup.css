@@ -72,3 +72,5 @@ bdi { display: block; overflow-wrap: anywhere; }
 #reload, #connect { margin: 12px 0 4px; width: 100%; }
 #connect.link { margin: 4px 0 0; color: var(--muted); width: auto; }
 #pair-code { display: block; font: 600 26px/1.4 ui-monospace, monospace; color: var(--text); letter-spacing: .16em; margin: 10px 0; }
+#versions { margin-top: 6px; color: var(--muted); font-size: 12px; }
+#test-fill { margin-top: 6px; }
