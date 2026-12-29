@@ -80,6 +80,8 @@ jobs:
           rustup override set 1.94.0
       - name: Build the candidate installer
         if: ${{ !inputs.preview_artifacts }}
+        # PowerShell consumes the separator before Cargo's --locked flag.
+        shell: bash
         run: pnpm tauri build --ci --bundles nsis -- --locked
       - name: Install Playwright and its full browser
         run: |
