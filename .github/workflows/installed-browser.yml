@@ -90,7 +90,18 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node (Join-Path $playwright 'node_modules/playwright/cli.js') install chromium --no-shell
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          "NODE_PATH=$(Join-Path $playwright 'node_modules')" >> $env:GITHUB_ENV
+      - name: Prepare a non-elevated test session
+        # WebView2 ignores environment-supplied debugging flags in elevated apps.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP gsudo.portable.zip
+          gh release download v2.6.1 --repo gerardog/gsudo --pattern gsudo.portable.zip --dir $env:RUNNER_TEMP
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne '21130bf178d7b9891207f00bff56f05b6b363ce9cec7b2d084e45fb12ee51f44') {
+            throw 'Unexpected gsudo archive'
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath (Join-Path $env:RUNNER_TEMP gsudo)
       - name: Stage locally built packages
         if: ${{ !inputs.preview_artifacts }}
         run: |
@@ -106,4 +117,18 @@ jobs:
           if ($zip.Count -ne 1) { throw 'Expected one extension ZIP' }
           $extension = Join-Path $env:RUNNER_TEMP 'candidate-extension'
           Expand-Archive -LiteralPath $zip[0].FullName -DestinationPath $extension
-          node scripts/check-installed-browser.cjs --disposable-user (Join-Path $baseline 'Passmanager_0.11.1_x64-setup.exe') $candidate[0].FullName (Join-Path $baseline 'extension') $extension
+          # Keep the workspace private. Only stage the test inputs in the runner's user profile.
+          $stage = Join-Path $env:LOCALAPPDATA pm-installed-test
+          New-Item -ItemType Directory -Path $stage | Out-Null
+          Copy-Item (Get-Command node.exe).Source $stage
+          Copy-Item scripts/check-installed-browser.cjs,scripts/check-chromium.cjs $stage
+          Copy-Item scripts/fixtures $stage -Recurse
+          Copy-Item $baseline $stage -Recurse
+          Copy-Item $candidate[0].FullName (Join-Path $stage candidate.exe)
+          Copy-Item $extension $stage -Recurse
+          Copy-Item (Join-Path $env:RUNNER_TEMP pm-playwright/node_modules) $stage -Recurse
+          $gsudo = Join-Path $env:RUNNER_TEMP gsudo/x64/gsudo.exe
+          Set-Location $stage
+          $env:TEMP = $env:TMP = $stage
+          & $gsudo --integrity Medium --wait .\node.exe check-installed-browser.cjs --disposable-user baseline\Passmanager_0.11.1_x64-setup.exe candidate.exe baseline\extension candidate-extension
+          exit $LASTEXITCODE

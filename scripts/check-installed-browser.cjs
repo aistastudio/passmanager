@@ -72,6 +72,8 @@ async function cleanEnvironment() {
     const result = probe("/usr/bin/security", ["find-generic-password", "-s", credentialService, "-a", pairingMarker], [0, 44]);
     assert.notEqual(result.status, 0, "The disposable Keychain already contains Passmanager pairing state");
   } else {
+    assert.match(run("whoami.exe", ["/groups"]), /\bS-1-16-8192\b/,
+      "Run the installed test with normal user privileges (medium integrity)");
     const installers = [
       uninstallKey,
       "Software\\passmanager\\Passmanager",
