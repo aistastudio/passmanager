@@ -12,6 +12,7 @@
     "test": "vitest run",
     "build": "tsc && vite build",
     "build:local": "tsc && vite build --mode local-cloud",
+    "desktop:local": "sh scripts/build-local.sh",
     "preview": "vite preview",
     "tauri": "tauri"
   },

@@ -198,12 +198,14 @@ Passmanager сохраняет в папке данных приложения `
 В режиме разработки `pnpm tauri dev` и при явной локальной сборке адрес равен `http://localhost:18789`. Для запуска отдельного сервера на этом порту без изменения стандартного порта Compose используйте `PASSMANAGER_PORT=18789 docker compose -p passmanager-review up -d --build`.
 
 ```bash
-# Локальная .app для проверки на этой машине
-pnpm tauri build --bundles app --config '{"build":{"beforeBuildCommand":"pnpm build:local"}}'
+# Локальная сборка на macOS
+pnpm desktop:local
 
 # Релиз с адресом вашего облака
 VITE_PASSMANAGER_CLOUD_URL=https://pass.example.com pnpm tauri build
 ```
+
+Локальная сборка обновляет `build/Passmanager.app` и распакованное расширение `build/extension/`. Запускайте приложение из этой папки, чтобы путь для браузера оставался постоянным. Для обеих платформ выполните `pnpm desktop:local all`, для Windows отдельно — `pnpm desktop:local win`. Установщик сохраняется в `build/Passmanager-Setup.exe`. Для сборки Windows нужны инструменты из раздела ниже.
 
 Замените домен примера на свой перед выпуском. Адрес попадает в сборку открытым текстом. Не включайте в него секреты. Без подходящего HTTPS-адреса релиз предлагает только свой сервер. Для изменения встроенного адреса потребуется новая сборка.
 

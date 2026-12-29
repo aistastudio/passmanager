@@ -91,6 +91,8 @@ docker compose ps -a
 
 Выполните команду для своей платформы из корня репозитория.
 
+Для повседневного использования на macOS команда `pnpm desktop:local` обновляет `build/Passmanager.app` и `build/extension/` по постоянным путям. Если установлены [инструменты кросс-сборки](docs/guide.ru.md#сборка-под-windows-с-macos), команда `pnpm desktop:local all` также создаёт `build/Passmanager-Setup.exe`.
+
 | Цель | Команда |
 | --- | --- |
 | Приложение для macOS | `pnpm tauri build --bundles app` |

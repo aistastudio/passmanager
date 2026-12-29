@@ -91,6 +91,8 @@ The dashboard lists devices, vault revisions and recent sign-ins. You can revoke
 
 Run the command for your target platform from the repository root.
 
+For everyday use on macOS, `pnpm desktop:local` updates `build/Passmanager.app` and `build/extension/` in place. With the Windows cross-build tools installed, `pnpm desktop:local all` also creates `build/Passmanager-Setup.exe`.
+
 | Target | Command |
 | --- | --- |
 | macOS app | `pnpm tauri build --bundles app` |
